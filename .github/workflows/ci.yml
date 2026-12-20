@@ -164,6 +164,18 @@ jobs:
       - name: The CLA check's own tests
         run: scripts/check-cla.sh --self-test
 
+  # provision/ and monitor/: syntax, shellcheck (on the runner's image) and
+  # the helpers' tests. Nothing runs as root and nothing is installed.
+  provision:
+    name: Provisioning scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: shellcheck is there
+        run: shellcheck --version
+      - name: Tests
+        run: scripts/test-provision.sh
+
   # The workspace on the Rust version it declares (`rust-version` in
   # Cargo.toml), every target.
   msrv-linux:

@@ -1,7 +1,8 @@
 # Getting started
 
 From a fresh Raspberry Pi OS (Debian 13) to a grandmaster that reports
-honestly. Commands run on the Pi.
+honestly. Commands run on the Pi. [provisioning.md](provisioning.md) does
+the same with scripts, plus SSH, firewall, watchdog and updates.
 
 ## 1. Packages
 

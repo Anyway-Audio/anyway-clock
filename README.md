@@ -54,7 +54,11 @@ anyway-clock config --out /tmp/anyway-clock   # read them, then install them
 sudo anyway-clock status    # root reads ts2phc's journal
 ```
 
-[docs/getting-started.md](docs/getting-started.md) has the whole path.
+[docs/getting-started.md](docs/getting-started.md) has the whole path by
+hand; [docs/provisioning.md](docs/provisioning.md) scripts it, from a fresh
+Raspberry Pi OS to the running services (`sudo ./provision/provision.sh`),
+and [docs/proving.md](docs/proving.md) is the acceptance procedure before
+the clock leads a network.
 
 ## Status
 
@@ -70,6 +74,8 @@ against recorded output and a ptp4l in a private network namespace.
 ## Docs
 
 - [docs/getting-started.md](docs/getting-started.md): install and first run
+- [docs/provisioning.md](docs/provisioning.md): the scripted install, and keeping a site's settings in a private repository
+- [docs/proving.md](docs/proving.md): five steps before it leads a network
 - [docs/design.md](docs/design.md): why a companion now, what would justify a Rust servo later
 - [docs/metrics.md](docs/metrics.md): every metric
 - [docs/aes70-face.md](docs/aes70-face.md): the next step, a clock on the routing page
