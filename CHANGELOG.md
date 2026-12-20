@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Fixes before the first TimeHAT run: the rendered chrony.conf has
+  `rtcsync`, and names the card's clock by `[chrony] phc` (default the
+  interface; chrony before 4.7, as in Debian 13, takes only a device
+  path). Provisioning installs a udev link `/dev/ptp-<port>` for it and
+  makes chrony wait for it. The NIC check reads newer ethtool's
+  "Hardware timestamp provider index" line (ethtool 6.14). The PTP port's
+  static address comes up without a second reboot when it has no gateway.
+  Notes from the TimeHAT project: `mmio-hi`, the GNSS port and speed, and
+  channel 0 only with the 6.18.66 driver zip.
+
 - Provisioning: `provision/provision.sh` (and `--pre-hat`) takes a fresh
   Raspberry Pi OS to the running clock: SSH by key, packages, host name,
   journal, watchdog, firewall, unattended updates, the TimeHAT boot lines

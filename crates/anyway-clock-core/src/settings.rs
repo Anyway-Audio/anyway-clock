@@ -177,6 +177,7 @@ struct ChronyFile {
     servers: Option<Vec<String>>,
     allow: Option<Vec<String>>,
     leapsectz: Option<String>,
+    phc: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -218,6 +219,11 @@ pub struct Chrony {
     pub allow: Vec<String>,
     /// The time zone file chrony reads leap seconds from.
     pub leapsectz: String,
+    /// The card's clock as chrony's `refclock PHC` names it: a device path
+    /// (`/dev/ptp1`, or a stable link such as `/dev/ptp-eth1`), or the
+    /// interface name, which chrony accepts from 4.7 on. Default: the
+    /// interface.
+    pub phc: String,
 }
 
 /// Where linuxptp is.
@@ -431,16 +437,25 @@ impl Settings {
             servers: None,
             allow: None,
             leapsectz: None,
+            phc: None,
         });
         let chrony = Chrony {
             servers: c.servers.unwrap_or_else(|| vec!["pool.ntp.org".into()]),
             allow: c.allow.unwrap_or_default(),
             leapsectz: c.leapsectz.unwrap_or_else(|| "right/UTC".into()),
+            phc: c.phc.unwrap_or_else(|| f.interface.clone()),
         };
         for s in chrony.servers.iter().chain(chrony.allow.iter()) {
             check_name("chrony entry", s)?;
         }
         check_name("chrony.leapsectz", &chrony.leapsectz)?;
+        check_name("chrony.phc", &chrony.phc)?;
+        if chrony.phc.contains('/') && !chrony.phc.starts_with("/dev/") {
+            return Err(Error(format!(
+                "chrony.phc {:?}: a path under /dev/ or an interface name",
+                chrony.phc
+            )));
+        }
         let l = f.linuxptp.unwrap_or(LinuxptpFile {
             uds: None,
             uds_ro: None,
@@ -555,6 +570,8 @@ mod tests {
             "[gnss]\npulse_width_ns = 0\n",
             "[gnss]\ntty = \"/dev/tty AMA0\"\n",
             "[chrony]\nallow = [\"10.0.0.0/8\\nrogue\"]\n",
+            "[chrony]\nphc = \"/tmp/ptp0\"\n",
+            "[chrony]\nphc = \"/dev/ptp0 poll 9\"\n",
             "[gnss]\nlock_limit_ns = 0\n",
             "[gnss]\nlock_limit_ns = 1000001\n",
             "[gnss]\nreceiver_accuracy_ns = -1.0\n",

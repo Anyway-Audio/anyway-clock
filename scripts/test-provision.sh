@@ -89,6 +89,22 @@ enable_uart=1' || true
     if install_if_changed 0644 "$work/src" "$work/dst/x"; then ok "install_if_changed installs"; else bad "install_if_changed installs"; fi
     if install_if_changed 0644 "$work/src" "$work/dst/x"; then bad "install_if_changed twice"; else ok "install_if_changed twice"; fi
 
+    # ethtool -T: the old line, the new one (ethtool 6.14), and none.
+    same "phc_index, old ethtool" "$(printf 'Capabilities:\n\thardware-raw-clock\nPTP Hardware Clock: 1\n' | phc_index)" 1
+    same "phc_index, new ethtool" "$(printf 'Capabilities:\n\thardware-raw-clock\nHardware timestamp provider index: 0\nHardware timestamp provider qualifier: Precise (IEEE 1588 quality)\n' | phc_index)" 0
+    same "phc_index, no clock" "$(printf 'PTP Hardware Clock: none\n' | phc_index)" ""
+
+    printf 'profile = "timehat"\n[chrony]\nservers = ["pool.ntp.org"]\n\n[linuxptp]\npmc = "/usr/sbin/pmc"\n' > "$work/c1.toml"
+    clock_with_phc "$work/c1.toml" /dev/ptp-eth1 "$work/c1.out"
+    same "clock_with_phc in [chrony]" "$(awk '/^\[chrony\]/{c=1;next} /^\[/{c=0} c && /^phc = "\/dev\/ptp-eth1"/{n++} END{print n+0}' "$work/c1.out")" 1
+    same "clock_with_phc keeps the rest" "$(grep -c 'pmc = ' "$work/c1.out")" 1
+    printf 'profile = "timehat"\n' > "$work/c2.toml"
+    clock_with_phc "$work/c2.toml" /dev/ptp-eth1 "$work/c2.out"
+    same "clock_with_phc adds [chrony]" "$(grep -c '^\[chrony\]$' "$work/c2.out"),$(grep -c '^phc = ' "$work/c2.out")" "1,1"
+    printf '[chrony]\nphc = "/dev/ptp7"\n' > "$work/c3.toml"
+    clock_with_phc "$work/c3.toml" /dev/ptp-eth1 "$work/c3.out"
+    same "clock_with_phc keeps a stated phc" "$(cat "$work/c3.out")" "$(cat "$work/c3.toml")"
+
     if is_placeholder CHANGEME && is_placeholder "" && ! is_placeholder x; then ok is_placeholder; else bad is_placeholder; fi
 
     if ANYWAY_CLOCK_BIN="$work/none" PATH=/nonexistent REPO_ROOT="$work" anyway_clock_bin >/dev/null; then

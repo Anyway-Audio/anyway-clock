@@ -96,6 +96,38 @@ clock_with_iface() {
         { print }' "$src" > "$dst"
 }
 
+# The PTP hardware clock index in `ethtool -T` output (stdin), or nothing.
+# ethtool before 6.12 or so prints "PTP Hardware Clock: 1"; newer ones
+# (6.14 on Debian 13) print "Hardware timestamp provider index: 1".
+phc_index() {
+    awk -F': *' '
+        /^[[:space:]]*(PTP Hardware Clock|Hardware timestamp provider index):/ {
+            v = $2
+            sub(/[[:space:]]+$/, "", v)
+            if (v ~ /^[0-9]+$/) print v
+            exit
+        }'
+}
+
+# Give clock.toml's [chrony] table `phc = "<path>"` unless it names one:
+# chrony before 4.7 takes only a device path for `refclock PHC`.
+clock_with_phc() {
+    local src="$1" path="$2" dst="$3"
+    awk -v p="$path" '
+        function emit() { print "phc = \"" p "\"   # added by provisioning"; done = 1 }
+        /^[[:space:]]*\[/ {
+            if (inc && !has && !done) emit()
+            inc = ($0 ~ /^[[:space:]]*\[chrony\][[:space:]]*(#.*)?$/)
+            seen = seen || inc
+        }
+        inc && /^[[:space:]]*phc[[:space:]]*=/ { has = 1 }
+        { print }
+        END {
+            if (inc && !has && !done) emit()
+            else if (!seen) { print ""; print "[chrony]"; emit() }
+        }' "$src" > "$dst"
+}
+
 # The anyway-clock program: ANYWAY_CLOCK_BIN from site.env, else a release
 # build in this repository, else one on PATH.
 anyway_clock_bin() {

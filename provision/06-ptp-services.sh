@@ -33,8 +33,35 @@ before="$(fingerprint)"
 
 install -d -m 0755 "$ETC_DIR"
 tmp="$(mktemp)"
-trap 'rm -f "$tmp"' EXIT
+tmp2="$(mktemp)"
+trap 'rm -f "$tmp" "$tmp2"' EXIT
 clock_with_iface "$SITE_CLOCK" "$iface" "$tmp"
+
+# chrony before 4.7 (Debian 13 has 4.6) takes only a device path for
+# `refclock PHC`, and /dev/ptpN numbers follow the probe order. A udev link
+# named after the port, keyed on the port's PCI address, is stable across
+# boots; chrony waits for it.
+if [ "$profile" = timehat ]; then
+    pci="$(basename "$(readlink -f "/sys/class/net/$iface/device")")"
+    link="/dev/ptp-$iface"
+    rule=/etc/udev/rules.d/70-anyway-clock-phc.rules
+    printf '# Written by anyway-clock provision/06-ptp-services.sh: a stable name\n# for the clock of %s (chrony.conf names it).\nSUBSYSTEM=="ptp", KERNELS=="%s", SYMLINK+="ptp-%s", TAG+="systemd"\n' \
+        "$iface" "$pci" "$iface" > "$tmp2"
+    if install_if_changed 0644 "$tmp2" "$rule"; then
+        udevadm control --reload
+        udevadm trigger --action=add --subsystem-match=ptp
+        udevadm settle --timeout=10 || true
+        log "udev: $link for the clock of $iface ($pci)"
+    fi
+    [ -e "$link" ] || warn "$link is missing; chrony cannot read the card's clock until it exists"
+    unit="$(systemd-escape --path "$link").device"
+    printf '# Written by anyway-clock provision/06-ptp-services.sh.\n[Unit]\nWants=%s\nAfter=%s\n\n[Service]\nRestart=on-failure\nRestartSec=5\n' \
+        "$unit" "$unit" > "$tmp2"
+    install_if_changed 0644 "$tmp2" /etc/systemd/system/chrony.service.d/10-anyway-clock-phc.conf &&
+        log "chrony waits for $link"
+    cp "$tmp" "$tmp2"
+    clock_with_phc "$tmp2" "$link" "$tmp"
+fi
 install_if_changed 0644 "$tmp" "$ETC_DIR/clock.toml" && log "settings installed: $ETC_DIR/clock.toml"
 # Renders and checks the settings in one go: a bad file stops here.
 /usr/local/bin/anyway-clock config --config "$ETC_DIR/clock.toml" --out "$ETC_DIR"

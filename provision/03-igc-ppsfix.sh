@@ -4,8 +4,14 @@
 #
 # Build and install the patched igc driver with DKMS (timehat profile).
 # The TimeHAT project publishes a zip per kernel series; this repository
-# does not contain it. Without the patch, ts2phc's pulse request on the
-# i226 is refused ("Operation not supported"; community report, UNVERIFIED).
+# does not contain it. The stock igc takes a pulse input only with both
+# edges, and its 1PPS output is not aligned to the second; the patch keeps
+# the rising edge only and aligns the output (the project's README).
+# DKMS installs it under updates/, which depmod prefers to the stock module
+# (igc_patched checks that modinfo names it).
+# The 6.18.66 zip (6.18.45 and later) still drops the timestamps of the
+# second channel (AUX1; fixed so far only in the 6.12.62 zip): keep
+# gnss.pps_channel = 0.
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 require_root
