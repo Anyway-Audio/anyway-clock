@@ -29,7 +29,7 @@ class 248.
    `anyway-ts2phc.service`), with linuxptp's `testptp -d /dev/ptpN -L
    <pin>,1` or the card's documentation. UNVERIFIED whether the i226 needs
    it.
-5. `sudo anyway-clock status`: `Honest locked`.
+5. `sudo anyway-clock status`: `Honest    locked to GNSS`.
 6. The receiver's pulse width equals `gnss.pulse_width_ns` in clock.toml.
    The i226 stamps both edges and ts2phc keeps the one the width says is
    leading: a wrong width shows as offsets near half a second, or flapping.
@@ -72,7 +72,7 @@ Leave it untouched for 24 hours. The recorder logs one line every 10 s:
 sudo journalctl -t anyway-clock-record --since -24h --no-pager -o cat > /tmp/record.txt
 wc -l < /tmp/record.txt                         # about 8640
 grep -vc '^rc=0 ' /tmp/record.txt               # lines that were not a pass
-grep -c 'port MASTER, leading' /tmp/record.txt  # every line
+grep -c 'port master, leading' /tmp/record.txt  # every line
 systemctl show -p NRestarts anyway-ts2phc anyway-ptp4l anyway-clock
 ```
 

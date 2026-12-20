@@ -11,6 +11,9 @@
 # re-run any number of times. If it asks for a reboot, reboot and run it
 # again; the second pass starts the services.
 #
+# The services start on the domain clock.toml names: set a free proving
+# domain there first (docs/proving.md).
+#
 # --pre-hat: SSH keys only, packages, hostname, base system (journald,
 # watchdog, firewall, chrony on NTP), unattended upgrades, the recorder's
 # files. Never touches config.txt, never builds the igc driver, never
@@ -68,7 +71,10 @@ if [ -e "$RUN_DIR/reboot-needed" ]; then
     exit 0
 fi
 
-for s in 04-nic-check 06-ptp-services 07-monitoring; do
+# 06 runs the NIC check itself and installs everything either way, but
+# starts the services only when it passes.
+run 04-nic-check || warn "NIC check failed: the services are installed but not started"
+for s in 06-ptp-services 07-monitoring; do
     run "$s"
 done
 echo

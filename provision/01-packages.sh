@@ -22,9 +22,9 @@ PKGS=(linuxptp chrony ethtool nftables tzdata jq curl ca-certificates
       unattended-upgrades apt-listchanges network-manager)
 if [ "$profile" = timehat ]; then
     PKGS+=(dkms unzip)
-    # The headers package is named differently by image; take the first
-    # that exists.
-    for h in linux-headers-rpi-2712 raspberrypi-kernel-headers "linux-headers-$(uname -r)"; do
+    # Headers for the running kernel (the DKMS build is for `uname -r`);
+    # the image-wide meta packages only when that one is not offered.
+    for h in "linux-headers-$(uname -r)" linux-headers-rpi-2712 raspberrypi-kernel-headers; do
         if apt-cache show "$h" >/dev/null 2>&1; then
             PKGS+=("$h")
             break

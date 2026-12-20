@@ -17,6 +17,15 @@ if [ "$cur" != "$CLOCK_HOSTNAME" ]; then
 else
     log "hostname already $CLOCK_HOSTNAME"
 fi
+# sudo resolves its own host name: keep the 127.0.1.1 line on the new name.
+if grep -q '^127\.0\.1\.1[[:space:]]' /etc/hosts; then
+    if ! grep -qE "^127\.0\.1\.1[[:space:]]+${CLOCK_HOSTNAME}([[:space:]]|\$)" /etc/hosts; then
+        sed -i "s/^127\.0\.1\.1[[:space:]].*/127.0.1.1\t${CLOCK_HOSTNAME}/" /etc/hosts
+        log "/etc/hosts: 127.0.1.1 is $CLOCK_HOSTNAME"
+    fi
+else
+    printf '127.0.1.1\t%s\n' "$CLOCK_HOSTNAME" >> /etc/hosts
+fi
 # Images made with Raspberry Pi Imager carry a hostname in cloud-init's
 # user-data; stop cloud-init from setting it back.
 if [ -d /etc/cloud/cloud.cfg.d ]; then
@@ -34,13 +43,18 @@ if [ "${NET_APPLY:-no}" != "yes" ]; then
     exit 0
 fi
 is_placeholder "${PTP_ADDR_CIDR:-}" && die "set PTP_ADDR_CIDR in site.env"
-iface="$(resolve_iface)" || die "PTP interface not found; run after the hardware is in and the Pi rebooted"
+if ! iface="$(resolve_iface)"; then
+    # On the timehat profile the i226 appears only after the overlay and a
+    # reboot; the run after that writes the profile.
+    warn "PTP interface not found yet: no static address this run (it is written once the port exists)"
+    exit 0
+fi
 
 name="anyway-clock-${iface}"
 args=(ipv4.method manual ipv4.addresses "$PTP_ADDR_CIDR" ipv6.method disabled
       connection.autoconnect yes 802-3-ethernet.auto-negotiate yes)
-[ -n "${PTP_GATEWAY:-}" ] && args+=(ipv4.gateway "$PTP_GATEWAY")
-[ -n "${PTP_DNS:-}" ] && args+=(ipv4.dns "$PTP_DNS")
+# Empty values clear what an earlier run set.
+args+=(ipv4.gateway "${PTP_GATEWAY:-}" ipv4.dns "${PTP_DNS:-}")
 if nmcli -t -f NAME connection show | grep -qx "$name"; then
     nmcli connection modify "$name" "${args[@]}"
 else

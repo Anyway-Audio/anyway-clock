@@ -33,19 +33,15 @@ unzip -q "$zip" -d "$work/src"
 conf="$(find "$work/src" -name dkms.conf | head -1)"
 [ -n "$conf" ] || die "no dkms.conf in the zip"
 cd "$(dirname "$conf")"
-dkms add . 2>&1 | tail -2 || true
+# A source of the same version left by an earlier zip would be built in
+# place of this one: remove it first.
+dkms remove "igc/${IGC_DKMS_VERSION}" --all >/dev/null 2>&1 || true
+rm -rf "/usr/src/igc-${IGC_DKMS_VERSION}"
+dkms add .
 dkms build --force igc -v "$IGC_DKMS_VERSION"
 dkms install --force igc -v "$IGC_DKMS_VERSION"
-
-# Make sure the DKMS module is the one the initramfs loads: keep the stock
-# module as .bak and put the DKMS build in its place. UNVERIFIED step.
-stock="$(modinfo -n igc 2>/dev/null || true)"
-dkmsko="/lib/modules/$(uname -r)/updates/dkms/igc.ko.xz"
-if [ -f "$dkmsko" ] && [ -n "$stock" ] && [ "$stock" != "$dkmsko" ] && [ -f "$stock" ]; then
-    [ -f "${stock}.bak" ] || cp -p "$stock" "${stock}.bak"
-    cp -p "$dkmsko" "$stock"
-fi
 depmod -a
 update-initramfs -u -k "$(uname -r)"
+igc_patched || warn "modinfo does not yet name the DKMS igc for $(uname -r); check after the reboot"
 need_reboot
 log "patched igc installed; reboot, then run provision.sh again"

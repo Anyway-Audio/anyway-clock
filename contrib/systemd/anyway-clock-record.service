@@ -13,3 +13,7 @@ ExecStart=/usr/local/sbin/anyway-clock-record
 NoNewPrivileges=yes
 ProtectHome=yes
 PrivateTmp=yes
+# pmc binds its reply socket where ptp4l, outside this unit's private /tmp,
+# can reach it: in /run (as anyway-clock.service does).
+RuntimeDirectory=anyway-clock-record
+Environment=XDG_RUNTIME_DIR=/run/anyway-clock-record

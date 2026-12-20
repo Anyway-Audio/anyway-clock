@@ -89,7 +89,7 @@ enable_uart=1' || true
     if install_if_changed 0644 "$work/src" "$work/dst/x"; then ok "install_if_changed installs"; else bad "install_if_changed installs"; fi
     if install_if_changed 0644 "$work/src" "$work/dst/x"; then bad "install_if_changed twice"; else ok "install_if_changed twice"; fi
 
-    is_placeholder CHANGEME && is_placeholder "" && ! is_placeholder x && ok is_placeholder || bad is_placeholder
+    if is_placeholder CHANGEME && is_placeholder "" && ! is_placeholder x; then ok is_placeholder; else bad is_placeholder; fi
 
     if ANYWAY_CLOCK_BIN="$work/none" PATH=/nonexistent REPO_ROOT="$work" anyway_clock_bin >/dev/null; then
         bad "anyway_clock_bin fails when there is none"
@@ -104,9 +104,9 @@ cat > "$work/fake-clock" <<'SH'
 #!/bin/sh
 cat <<'OUT'
 anyway-clock  profile timehat  interface eth1  domain 0
-PTP       port MASTER, leading
+PTP       port master, leading
 Announces priority1 128 priority2 128, class 6, accuracy 0x22, variance 0xFFFF
-Honest    locked: class 6, accuracy 0x22, variance 0xFFFF
+Honest    locked to GNSS: class 6, accuracy 0x22, variance 0xFFFF
           class 6: locked to a primary reference; accuracy within 250 ns
 Role      auto (lock for a pin: locked to GNSS)
 
@@ -117,7 +117,7 @@ exit 1
 SH
 chmod +x "$work/fake-clock"
 same "recorder line" "$(ANYWAY_CLOCK="$work/fake-clock" "$top/monitor/anyway-clock-record" --print)" \
-    "rc=1 | PTP port MASTER, leading | Announces priority1 128 priority2 128, class 6, accuracy 0x22, variance 0xFFFF | Honest locked: class 6, accuracy 0x22, variance 0xFFFF | WARN chrony not following the card's clock"
+    "rc=1 | PTP port master, leading | Announces priority1 128 priority2 128, class 6, accuracy 0x22, variance 0xFFFF | Honest locked to GNSS: class 6, accuracy 0x22, variance 0xFFFF | WARN chrony not following the card's clock"
 
 if [ "$fails" -ne 0 ]; then
     echo "test-provision: $fails failed"

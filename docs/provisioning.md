@@ -1,7 +1,7 @@
 # Provisioning
 
-`provision/` turns a fresh Raspberry Pi OS Lite (64-bit, Bookworm or
-later) into the clock, in one flow. Each step is a shell script you can
+`provision/` turns a fresh Raspberry Pi OS Lite (64-bit, Debian 13) into
+the clock, in one flow. Each step is a shell script you can
 read and run alone; every one is idempotent, so running it again is always
 safe. They are the scripted form of [getting-started.md](getting-started.md);
 where they overlap with `anyway-clock config`, they call it.
@@ -29,7 +29,9 @@ an upstream: see "Keeping a site in git" below.
 
 1. Flash Raspberry Pi OS Lite 64-bit (set the admin account, turn on SSH),
    fit the hardware, boot, log in over SSH, clone this repository.
-2. Fill in `site/site.env` and `site/clock.toml`.
+2. Fill in `site/site.env` and `site/clock.toml`. Set `domain` to a free
+   proving domain: the services start serving on it, and examples/ say 0.
+   Move to the production domain after [proving.md](proving.md).
 3. Build `anyway-clock` for the Pi: `cargo build --release --locked` on the
    Pi, or a cross build for `aarch64-unknown-linux-gnu` copied over, named
    in `ANYWAY_CLOCK_BIN`.
@@ -51,7 +53,7 @@ files. It needs no reboot and serves no PTP.
 |---|---|---|
 | `08-security.sh` | unattended security updates (no automatic reboot, kernel held); SSH by key only, after checking the key is installed | pre-HAT |
 | `01-packages.sh` | linuxptp, chrony, ethtool, nftables and the rest; dkms and kernel headers on timehat | pre-HAT |
-| `05-identity-network.sh` | host name (and keeps cloud-init from resetting it); the PTP port's static address when `NET_APPLY=yes` | pre-HAT |
+| `05-identity-network.sh` | host name (and `/etc/hosts`, and keeps cloud-init from resetting it); the PTP port's static address when `NET_APPLY=yes` and the port exists | pre-HAT (the address once the port exists) |
 | `09-base-system.sh` | persistent journal with a cap, hardware watchdog, chrony, the firewall | pre-HAT |
 | `02-overlay.sh` | timehat: the PCIe x1 and UART lines in a marked block of `config.txt` | full |
 | `03-igc-ppsfix.sh` | timehat: downloads the zip you named, checks its SHA-256, builds and installs it with DKMS | full |
@@ -72,10 +74,13 @@ What runs afterwards:
 ## Updates
 
 Security updates install by themselves and the Pi never reboots by itself.
-The kernel and firmware are held: the patched igc is built per kernel. To
-move to a new kernel, upgrade it by hand, set the matching zip in
-`site.env`, run `provision.sh` (it rebuilds the driver), reboot, run it
-again and check `anyway-clock status`.
+The kernel and firmware are held: the patched igc is built per kernel, for
+the running one. To move to a new kernel: upgrade it by hand, set the
+matching zip in `site.env`, reboot (the i226 has no pulse input until the
+next steps), run `provision.sh` (it builds the driver for the new kernel and
+asks for a reboot), reboot, run it again and check `anyway-clock status`.
+Re-running provisioning restarts the services only when something they
+read has changed.
 
 ## Keeping a site in git
 

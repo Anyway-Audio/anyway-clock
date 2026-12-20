@@ -21,6 +21,16 @@ if [ "$(readlink -f "$bin")" != /usr/local/bin/anyway-clock ]; then
 fi
 log "$(/usr/local/bin/anyway-clock version)"
 
+# Fingerprint of everything a service reads, before and after, so a re-run
+# that changes nothing restarts nothing (a restart drops the grandmaster
+# and starts it again at class 248).
+fingerprint() {
+    cat /usr/local/bin/anyway-clock "$ETC_DIR"/clock.toml "$ETC_DIR"/ptp4l.conf \
+        "$ETC_DIR"/ts2phc.conf /etc/systemd/system/anyway-*.service \
+        /etc/systemd/system/anyway-clock.service.d/*.conf 2>/dev/null | sha256sum
+}
+before="$(fingerprint)"
+
 install -d -m 0755 "$ETC_DIR"
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
@@ -61,9 +71,18 @@ systemctl daemon-reload
 systemctl enable "${units[@]/%/.service}" chrony.service >/dev/null
 
 if "$(dirname "$0")/04-nic-check.sh" >/dev/null 2>&1; then
-    systemctl restart "${units[@]/%/.service}"
-    [ "$chrony_changed" -eq 1 ] && systemctl restart chrony.service
-    log "services (re)started: ${units[*]} (domain from $ETC_DIR/clock.toml)"
+    after="$(fingerprint)"
+    stopped=0
+    for u in "${units[@]}"; do
+        systemctl is-active --quiet "$u.service" || stopped=1
+    done
+    if [ "$before" != "$after" ] || [ "$stopped" -eq 1 ]; then
+        systemctl restart "${units[@]/%/.service}"
+        log "services (re)started: ${units[*]} (domain from $ETC_DIR/clock.toml)"
+    else
+        log "nothing changed: services left running"
+    fi
+    if [ "$chrony_changed" -eq 1 ]; then systemctl restart chrony.service; fi
 else
     warn "NIC check failed: services enabled but NOT started. Fix, then run again."
 fi

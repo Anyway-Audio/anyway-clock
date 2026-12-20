@@ -144,11 +144,11 @@ need_reboot() { mkdir -p "$RUN_DIR" && : > "$RUN_DIR/reboot-needed"; }
 # True when the DKMS-built igc is installed for the running kernel and is
 # what the system loads.
 igc_patched() {
-    local k dk f
+    local k f
     k="$(uname -r)"
     dkms status igc 2>/dev/null | grep -q "${k}.*installed" || return 1
-    dk="/lib/modules/${k}/updates/dkms/igc.ko.xz"
-    [ -f "$dk" ] || return 1
-    f="$(modinfo -n igc 2>/dev/null)" || return 1
-    [ "$f" = "$dk" ] || cmp -s "$f" "$dk"
+    # The module the kernel loads must be the DKMS one (igc.ko, .ko.xz or
+    # .ko.zst under updates/dkms).
+    f="$(modinfo -k "$k" -n igc 2>/dev/null)" || return 1
+    case "$f" in "/lib/modules/${k}/updates/dkms/igc.ko"*) return 0 ;; *) return 1 ;; esac
 }
