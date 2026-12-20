@@ -104,7 +104,9 @@ or a figure in (a) to (d).
 | `.../status.rs` | reading everything and judging it |
 | `.../metrics.rs` | the Prometheus text |
 | `tools/anyway-clock-cli` | the program: commands, `serve`, the HTTP listener |
-| `contrib/systemd` | units for ptp4l, ts2phc and `anyway-clock serve` |
+| `contrib/systemd` | units for ptp4l, ts2phc, `anyway-clock serve` and the recorder |
+| `provision/` | the scripted install ([provisioning.md](provisioning.md)); the site's own values in `site/` |
+| `monitor/anyway-clock-record` | one `status` line in the journal every 10 s, for [proving.md](proving.md) |
 
 ## Standards
 

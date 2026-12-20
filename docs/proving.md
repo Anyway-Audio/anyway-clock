@@ -1,0 +1,168 @@
+# Proving a grandmaster
+
+Five steps before a clock built with this repository leads a network that
+people rely on. Run them on a **proving domain**: a PTP domain number that
+no device on your network uses (any of 1 to 127 that you have checked is
+free). Move it to the domain your followers use only after all five have
+passed and been recorded, and only when whoever runs the network agrees.
+
+Run every check as root (`sudo`): ts2phc's journal and ptp4l's read-write
+socket need it. Record the results in the table at the end.
+
+The steps are written for the timehat profile. On plain-pi, skip the GNSS
+parts of steps 1 to 3: there is no pulse, and the clock stays honestly at
+class 248.
+
+## Step 1: GNSS lock and pulse present
+
+1. `sudo ./provision/04-nic-check.sh` passes: patched igc, `ethtool -T`
+   shows hardware-transmit, hardware-receive and hardware-raw-clock, a PTP
+   hardware clock, and the GNSS serial port.
+2. The antenna sees the sky. Wait for the receiver's first fix (a cold
+   start can take minutes).
+3. `sudo journalctl -u anyway-ts2phc -f` shows one `offset ... s0/s1/s2`
+   line a second. Lines present: the pulse arrives. No lines, or
+   "Operation not supported": the driver or the pin (fix it before going
+   on).
+4. If ts2phc does not set the card's pin itself, set it to external
+   timestamp input before ts2phc starts (an `ExecStartPre` in a drop-in for
+   `anyway-ts2phc.service`), with linuxptp's `testptp -d /dev/ptpN -L
+   <pin>,1` or the card's documentation. UNVERIFIED whether the i226 needs
+   it.
+5. `sudo anyway-clock status`: `Honest locked`.
+6. The receiver's pulse width equals `gnss.pulse_width_ns` in clock.toml.
+   The i226 stamps both edges and ts2phc keeps the one the width says is
+   leading: a wrong width shows as offsets near half a second, or flapping.
+
+Pass: locked for 30 minutes, no `s0`/`s1` after the first minute.
+
+## Step 2: the card's clock within N ns of the pulse
+
+Target **N = 100 ns peak** after a 10 minute warm-up, from ts2phc's servo
+offset over at least an hour. Record the RMS as well. 100 ns is a starting
+target, not a measured figure for the i226: if the real spread is much
+better or worse, change N in your record and say why. Do not loosen N just
+to pass.
+
+```sh
+sudo journalctl -u anyway-ts2phc --since -1h --no-pager -o cat \
+  | sed -n 's/.*offset[[:space:]]*\(-\{0,1\}[0-9]*\)[[:space:]]*s2.*/\1/p' \
+  | awk '{a=($1<0?-$1:$1); if(a>m)m=a; s+=$1*$1; n++}
+         END{printf "n=%d max=%d ns rms=%.1f ns\n", n, m, sqrt(s/n)}'
+```
+
+This is the card against the pulse only. Error against UTC adds the
+antenna cable and the receiver: set `gnss.correction_ns` (about 5 ns a
+metre of cable) and state the receiver's figure as
+`gnss.receiver_accuracy_ns`; until then the clock announces an unknown
+accuracy (0xFE) even when locked, which is the truth. Checking absolute
+error needs a second reference (a counter on the card's pulse output, or a
+known-good grandmaster compared on a follower); without one, say so in the
+record and state precision only.
+
+Pass: peak at most N and no excursion above N after warm-up; with
+`anyway-clock serve --apply-quality` running, ptp4l announces class 6
+within a minute of the lock (`anyway-clock status`, the `Announces` line).
+
+## Step 3: 24 hours as grandmaster on the proving domain
+
+Leave it untouched for 24 hours. The recorder logs one line every 10 s:
+
+```sh
+sudo journalctl -t anyway-clock-record --since -24h --no-pager -o cat > /tmp/record.txt
+wc -l < /tmp/record.txt                         # about 8640
+grep -vc '^rc=0 ' /tmp/record.txt               # lines that were not a pass
+grep -c 'port MASTER, leading' /tmp/record.txt  # every line
+systemctl show -p NRestarts anyway-ts2phc anyway-ptp4l anyway-clock
+```
+
+Pass, over the 24 hours: every line leading and `rc=0` (or each exception
+explained, such as a deliberate antenna test); no ts2phc `s0`/`s1` after
+warm-up; no service restarts.
+
+Also pull the antenna lead once, for 30 s, early in the run: the honest
+state goes locked, then holdover (class 7, while within `gnss.holdover_s`),
+then locked again after the relock.
+
+## Step 4: a follower measures offset and jitter
+
+One machine on the LAN follows the clock **on the proving domain**: a Linux
+machine with a hardware-timestamping card running linuxptp as a client,
+with the same domain, UDPv4, E2E and the same message rates as clock.toml's
+`timing`. Record at least an hour of its offset from the master and path
+delay, and the switch path between them (a switch that is not PTP-aware
+adds jitter).
+
+Pass (starting thresholds, set from the first measurement): follower
+offset RMS under 1 us and peak under 5 us on a quiet LAN, no multi-second
+excursions. Check what the real followers need: AES67 and ST 2059-2 devices
+are often far more tolerant than this.
+
+## Step 5: the best-master choice against the clocks already there
+
+Analysis, plus a trial on the proving domain. Nothing here touches the
+production domain.
+
+**What the best-master choice compares** (IEEE 1588-2019 9.3.4, Figure 34),
+lower wins, in order: priority1, clockClass, clockAccuracy,
+offsetScaledLogVariance, priority2, clockIdentity. priority1 comes first.
+
+**What this clock announces.**
+
+- **priority1 128 for a TCXO or OCXO appliance, locked or not.** With or
+  without GNSS it is a better clock than a device on a plain crystal, so it
+  outranks devices that announce 249 or 250 (many AVIO-class devices
+  announce 249). Losing the lock does not hand the lead back to them, and
+  there is no lock-dependent priority. A plain-crystal Pi takes 250.
+  `anyway-clock pin primary|backup` forces 1 or 2, taken only once locked.
+- **The quality is the truth:** class 6 while locked, 7 in holdover, 248
+  otherwise; the accuracy and variance only from figures stated in
+  clock.toml, else unknown (0xFE, 0xFFFF). It starts at 248 and is raised
+  only when `serve --apply-quality` sees the lock.
+
+**What happens when it joins the production domain.**
+
+- If it compares better than the current grandmaster, that clock hears a
+  better Announce and stops leading, and every follower moves to this one.
+  If the two disagree in time, followers step or slew by the difference,
+  and media equipment may glitch. So first measure the difference between
+  the current grandmaster and this clock from a follower, and record it.
+- If it compares worse, it stays quiet: with `free_running 1` ptp4l follows
+  the better clock in the protocol but never steers the card's clock,
+  which ts2phc keeps on GNSS. Confirm this on the proving domain with a
+  second, better master (UNVERIFIED until done).
+- If it stops altogether, followers time out after `announceReceiptTimeout`
+  Announce intervals (3 s with the media timing) and choose the next best
+  clock.
+
+**Before the move:** read the current grandmaster's priority1, priority2,
+class and accuracy (`pmc` from a follower, or its own interface). If its
+priority1 is below 128 it keeps the lead; changing that is a decision for
+whoever runs the network, not for this clock. Announce, Sync and Delay_Req
+rates must match within a domain (AES-R16-2021 4.8.2, 4.8.3); a mismatch is
+the likeliest cause of follower trouble. ptp4l here sends no SMPTE
+synchronisation metadata TLVs: note any follower that needs them.
+
+Pass: the analysis is filled in with the real values, the trial confirms
+the behaviour above, and the measured time difference is recorded.
+
+## Moving to the production domain
+
+After steps 1 to 5 and the network owner's agreement:
+
+1. Pick a quiet moment and tell whoever uses the network.
+2. Set `domain` in clock.toml, commit it with the date and who agreed, and
+   run `sudo ./provision/provision.sh`, then `sudo anyway-clock status`.
+3. Watch one follower for 30 minutes. To go back, set the proving domain
+   and run provisioning again.
+
+## Record
+
+| Step | Date | Result | Figures and notes |
+| --- | --- | --- | --- |
+| 1 GNSS lock, pulse | | | |
+| 2 Card's clock (N = 100 ns) | | | max / rms |
+| 3 24 h on the proving domain | | | restarts, exceptions |
+| 4 LAN follower | | | offset rms / peak, path delay |
+| 5 Best-master analysis and trial | | | current grandmaster's values, time difference |
+| Agreement to move | | | who, when |

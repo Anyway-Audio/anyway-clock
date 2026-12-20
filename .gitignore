@@ -3,3 +3,5 @@
 .superpowers/
 .DS_Store
 __pycache__/
+# A machine's own settings (docs/provisioning.md); never in this repository.
+/site/

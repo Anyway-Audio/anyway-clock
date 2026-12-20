@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+#
+# Shared helpers for the provisioning steps. Source it; do not run it.
+# shellcheck shell=bash
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# The site folder: site.env (this machine's account, key, address, driver)
+# and clock.toml (anyway-clock's settings). Not part of this repository:
+# copy provision/site.example.env and examples/<profile>.toml into it.
+SITE_DIR="${ANYWAY_SITE_DIR:-${REPO_ROOT}/site}"
+SITE_ENV="${SITE_DIR}/site.env"
+SITE_CLOCK="${SITE_DIR}/clock.toml"
+# Used by the scripts that source this file.
+# shellcheck disable=SC2034
+FILES="${REPO_ROOT}/provision/files"
+# shellcheck disable=SC2034
+UNITS="${REPO_ROOT}/contrib/systemd"
+# shellcheck disable=SC2034
+ETC_DIR=/etc/anyway-clock
+RUN_DIR=/run/anyway-clock-provision
+
+log()  { printf '[%s] %s\n' "$(basename "$0")" "$*"; }
+warn() { printf '[%s] WARNING: %s\n' "$(basename "$0")" "$*" >&2; }
+die()  { printf '[%s] ERROR: %s\n' "$(basename "$0")" "$*" >&2; exit 1; }
+
+require_root() { [ "$(id -u)" -eq 0 ] || die "run as root (sudo)"; }
+
+load_site_env() {
+    [ -r "$SITE_ENV" ] || die "missing $SITE_ENV (copy provision/site.example.env there)"
+    [ -r "$SITE_CLOCK" ] || die "missing $SITE_CLOCK (copy examples/timehat.toml or examples/plain-pi.toml there)"
+    # shellcheck disable=SC1090
+    . "$SITE_ENV"
+}
+
+# True when a value is unset, empty or still the CHANGEME placeholder.
+is_placeholder() { [ -z "${1:-}" ] || [ "${1:-}" = "CHANGEME" ]; }
+
+# A top-level string key of clock.toml (before the first [table]), or
+# nothing. Enough for `profile` and `interface`; anyway-clock itself reads
+# the file in full.
+clock_key() {
+    awk -v k="$1" -v q="'" '
+        /^[[:space:]]*\[/ { exit }
+        $0 ~ "^[[:space:]]*" k "[[:space:]]*=" {
+            v = $0
+            sub(/^[^=]*=[[:space:]]*/, "", v)
+            sub(/[[:space:]]*#.*$/, "", v)
+            gsub("^[\"" q "]|[\"" q "]$", "", v)
+            print v
+            exit
+        }' "$SITE_CLOCK"
+}
+
+# timehat or plain-pi.
+site_profile() {
+    local p
+    p="$(clock_key profile)"
+    case "$p" in
+        timehat|plain-pi) printf '%s\n' "$p" ;;
+        *) die "profile '${p}' in $SITE_CLOCK: timehat or plain-pi" ;;
+    esac
+}
+
+# The PTP interface. `interface = "auto"` in clock.toml means the one bound
+# to the igc driver (the TimeHAT's i226); provisioning writes the name it
+# finds into the installed copy.
+resolve_iface() {
+    local want p n
+    want="$(clock_key interface)"
+    if [ -n "$want" ] && [ "$want" != "auto" ]; then
+        printf '%s\n' "$want"
+        return 0
+    fi
+    for p in "${SYS_CLASS_NET:-/sys/class/net}"/*; do
+        n="$(basename "$p")"
+        if [ -L "$p/device/driver" ] && [ "$(basename "$(readlink -f "$p/device/driver")")" = "igc" ]; then
+            printf '%s\n' "$n"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Write clock.toml with `interface = "auto"` replaced by a real name.
+clock_with_iface() {
+    local src="$1" iface="$2" dst="$3"
+    awk -v i="$iface" '
+        !done && /^[[:space:]]*\[/ { done = 1 }
+        !done && /^[[:space:]]*interface[[:space:]]*=[[:space:]]*"auto"/ {
+            print "interface = \"" i "\"   # auto: found by provisioning"
+            done = 1
+            next
+        }
+        { print }' "$src" > "$dst"
+}
+
+# The anyway-clock program: ANYWAY_CLOCK_BIN from site.env, else a release
+# build in this repository, else one on PATH.
+anyway_clock_bin() {
+    local b
+    for b in "${ANYWAY_CLOCK_BIN:-}" "${REPO_ROOT}/target/release/anyway-clock" "$(command -v anyway-clock 2>/dev/null || true)"; do
+        if [ -n "$b" ] && [ -x "$b" ]; then
+            printf '%s\n' "$b"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Write a marked block into a file, replacing any earlier copy (idempotent).
+# Returns 0 when the file changed, 1 when it was already so.
+set_block() {
+    local file="$1" tag="$2" body="$3" begin end tmp
+    begin="# BEGIN anyway-clock ${tag}"
+    end="# END anyway-clock ${tag}"
+    tmp="$(mktemp)"
+    if [ -f "$file" ]; then
+        awk -v b="$begin" -v e="$end" '$0==b{skip=1;next} $0==e{skip=0;next} !skip' "$file" > "$tmp"
+    fi
+    printf '%s\n%s\n%s\n' "$begin" "$body" "$end" >> "$tmp"
+    if ! cmp -s "$tmp" "$file" 2>/dev/null; then
+        cp "$tmp" "$file"
+        rm -f "$tmp"
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
+# Install a file only when it differs. Returns 0 when it changed.
+install_if_changed() {
+    local mode="$1" src="$2" dst="$3"
+    if cmp -s "$src" "$dst" 2>/dev/null; then
+        return 1
+    fi
+    install -D -m "$mode" "$src" "$dst"
+}
+
+# A marker so provision.sh can say a reboot is needed.
+need_reboot() { mkdir -p "$RUN_DIR" && : > "$RUN_DIR/reboot-needed"; }
+
+# True when the DKMS-built igc is installed for the running kernel and is
+# what the system loads.
+igc_patched() {
+    local k dk f
+    k="$(uname -r)"
+    dkms status igc 2>/dev/null | grep -q "${k}.*installed" || return 1
+    dk="/lib/modules/${k}/updates/dkms/igc.ko.xz"
+    [ -f "$dk" ] || return 1
+    f="$(modinfo -n igc 2>/dev/null)" || return 1
+    [ "$f" = "$dk" ] || cmp -s "$f" "$dk"
+}

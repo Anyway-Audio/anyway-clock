@@ -1,0 +1,105 @@
+# Provisioning
+
+`provision/` turns a fresh Raspberry Pi OS Lite (64-bit, Bookworm or
+later) into the clock, in one flow. Each step is a shell script you can
+read and run alone; every one is idempotent, so running it again is always
+safe. They are the scripted form of [getting-started.md](getting-started.md);
+where they overlap with `anyway-clock config`, they call it.
+
+## The site folder
+
+Everything particular to one machine lives in a folder of its own, outside
+this repository's files: `site/` at the top of the checkout (it is in
+`.gitignore`), or the folder `ANYWAY_SITE_DIR` names.
+
+| File | What | Start from |
+|---|---|---|
+| `site/site.env` | the account and SSH key, the host name, the PTP port's address, the igc driver zip, `anyway-clock serve` options | [provision/site.example.env](../provision/site.example.env) |
+| `site/clock.toml` | anyway-clock's settings: profile, interface, domain, priorities, receiver | [examples/timehat.toml](../examples/timehat.toml) or [examples/plain-pi.toml](../examples/plain-pi.toml) |
+| `site/pre-provision` | optional: an executable your site runs first; a failure stops the run | |
+
+`interface = "auto"` in `site/clock.toml` means the port bound to the igc
+driver (the TimeHAT's i226). Provisioning writes the name it finds into the
+installed copy, `/etc/anyway-clock/clock.toml`.
+
+A private repository of your own can carry `site/` and pull this one in as
+an upstream: see "Keeping a site in git" below.
+
+## The flow
+
+1. Flash Raspberry Pi OS Lite 64-bit (set the admin account, turn on SSH),
+   fit the hardware, boot, log in over SSH, clone this repository.
+2. Fill in `site/site.env` and `site/clock.toml`.
+3. Build `anyway-clock` for the Pi: `cargo build --release --locked` on the
+   Pi, or a cross build for `aarch64-unknown-linux-gnu` copied over, named
+   in `ANYWAY_CLOCK_BIN`.
+4. `sudo ./provision/provision.sh`. On the timehat profile the first run
+   writes the boot overlay and builds the patched igc, then asks for a
+   reboot.
+5. `sudo reboot`, then `sudo ./provision/provision.sh` again: the NIC
+   check, the rendered configs, the services.
+6. `sudo anyway-clock status`, then [proving.md](proving.md).
+
+Before the hardware is in, `sudo ./provision/provision.sh --pre-hat` runs
+only the steps that need none: SSH by key, packages, host name, journal,
+watchdog, firewall, unattended upgrades, chrony on NTP, the recorder's
+files. It needs no reboot and serves no PTP.
+
+## The steps
+
+| Step | Does | Stage |
+|---|---|---|
+| `08-security.sh` | unattended security updates (no automatic reboot, kernel held); SSH by key only, after checking the key is installed | pre-HAT |
+| `01-packages.sh` | linuxptp, chrony, ethtool, nftables and the rest; dkms and kernel headers on timehat | pre-HAT |
+| `05-identity-network.sh` | host name (and keeps cloud-init from resetting it); the PTP port's static address when `NET_APPLY=yes` | pre-HAT |
+| `09-base-system.sh` | persistent journal with a cap, hardware watchdog, chrony, the firewall | pre-HAT |
+| `02-overlay.sh` | timehat: the PCIe x1 and UART lines in a marked block of `config.txt` | full |
+| `03-igc-ppsfix.sh` | timehat: downloads the zip you named, checks its SHA-256, builds and installs it with DKMS | full |
+| `04-nic-check.sh` | hardware timestamps and a PTP clock on the port; on timehat the patched igc and the GNSS serial port | full |
+| `06-ptp-services.sh` | installs the program and the settings, renders the configs with `anyway-clock config`, replaces chrony.conf, installs and starts the units in `contrib/systemd` | full |
+| `07-monitoring.sh` | the recorder: one `anyway-clock status` line in the journal every 10 s | both |
+
+What runs afterwards:
+
+| Unit | What |
+|---|---|
+| `anyway-ts2phc` | timehat: steers the i226's clock to the GNSS pulse |
+| `anyway-ptp4l` | serves PTP from the card's clock (`free_running 1` on timehat) |
+| `chrony` | the system clock: the card's clock (`refclock PHC`, TAI to UTC) on timehat, NTP on plain-pi |
+| `anyway-clock` | `serve --apply-quality`: the honest quality, the pinned role, metrics if asked |
+| `anyway-clock-record.timer` | the record line (`journalctl -t anyway-clock-record`) |
+
+## Updates
+
+Security updates install by themselves and the Pi never reboots by itself.
+The kernel and firmware are held: the patched igc is built per kernel. To
+move to a new kernel, upgrade it by hand, set the matching zip in
+`site.env`, run `provision.sh` (it rebuilds the driver), reboot, run it
+again and check `anyway-clock status`.
+
+## Keeping a site in git
+
+A GitHub fork of a public repository is public, so a site with real
+addresses belongs in a private repository that takes this one as an
+upstream:
+
+```sh
+git remote add upstream https://github.com/Anyway-Audio/anyway-clock.git
+git remote set-url --push upstream DISABLED   # never push the site here
+git fetch upstream && git merge upstream/main
+```
+
+Commit `site/` there (remove `site/` from that repository's `.gitignore`
+copy, or `git add -f`). Upstream never ships a `site/` folder, so merging
+it touches nothing of yours.
+
+## Sources
+
+The steps were written from the manuals of the programs they drive
+(ptp4l(8), ts2phc(8), chrony.conf(5), nft(8), sshd_config(5),
+systemd-system.conf(5), journald.conf(5), NetworkManager's nmcli(1)) and
+the Raspberry Pi firmware's overlays README. The facts that the i226 needs
+a patched igc for the pulse, that the TimeHAT project publishes it per
+kernel series, and that the pulse comes in on pin 2 come from the TimeHAT
+project; no code, configuration or text of it is used ([NOTICE](../NOTICE)).
+Items tagged UNVERIFIED in the scripts have not been checked on a TimeHAT.

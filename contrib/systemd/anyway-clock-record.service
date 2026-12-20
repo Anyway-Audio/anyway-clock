@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+#
+# One record line from `anyway-clock status` (see monitor/anyway-clock-record).
+# Root, as `status` reads ts2phc's journal.
+[Unit]
+Description=Anyway Clock record line
+After=anyway-ptp4l.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/anyway-clock-record
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes

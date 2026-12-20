@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+#
+# A record line every 10 seconds: about 8640 a day.
+[Unit]
+Description=Anyway Clock record line every 10 seconds
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=10
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
