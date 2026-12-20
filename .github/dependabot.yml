@@ -1,9 +1,34 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Chase Fiore
 
+# Dependabot's version updates. Cargo: every workspace with a Cargo.lock of
+# its own, weekly; minor and patch updates come as one grouped pull request
+# per workspace, each major as a pull request of its own. Our own crates
+# (anyway-*) are left out: they pin each other exactly and only the release
+# process moves them. Dependabot's commits cannot be signed off; CI's
+# sign-off and CLA checks exempt them only in pull requests Dependabot
+# itself opened.
 version: 2
 updates:
+  - package-ecosystem: "cargo"
+    directories:
+      - "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: "anyway-*"
+    groups:
+      cargo-minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "monthly"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
