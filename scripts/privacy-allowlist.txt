@@ -74,3 +74,6 @@ match fd00::9 tools/anyway-clock-cli/src/http.rs 1 -- an invented address or nam
 match fd01::9 tools/anyway-clock-cli/src/http.rs 1 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
 match fe80::1 tools/anyway-clock-cli/src/http.rs 3 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
 match fe80::2 tools/anyway-clock-cli/src/http.rs 1 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
+
+# The commercial-enquiry address, owner-approved on 2026-12-17 (also on anyway.audio).
+match licensing@anyway.audio COMMERCIAL.md 2 -- the commercial-licensing contact address, owner-approved
