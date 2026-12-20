@@ -1,0 +1,2 @@
+expect: home folder
+built in /home/alice/src/paradiso

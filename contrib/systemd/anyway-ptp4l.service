@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+#
+# ptp4l with the config `anyway-clock config --out /etc/anyway-clock` wrote.
+[Unit]
+Description=PTP grandmaster (ptp4l, configured by anyway-clock)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/sbin/ptp4l -f /etc/anyway-clock/ptp4l.conf
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

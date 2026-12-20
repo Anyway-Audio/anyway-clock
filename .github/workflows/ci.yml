@@ -1,0 +1,199 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+
+# What CONTRIBUTING.md asks for before a pull request. Linux only: Anyway
+# Clock runs on Linux (a Raspberry Pi first), beside linuxptp.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps
+      # The tests read recorded pmc, chronyc, gpsd and journal output; gpsd
+      # and the metrics listener are tried on loopback. No ptp4l runs.
+      - name: Tests
+        run: cargo test --workspace --locked --no-fail-fast
+
+  # The library and the program for a Raspberry Pi (64-bit ARM): checked,
+  # not run.
+  arm64:
+    name: Check for aarch64 Linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+          targets: aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Check
+        run: cargo check --workspace --locked --target aarch64-unknown-linux-gnu
+
+  sign-off:
+    name: Commits are signed off
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - name: Every commit of the pull request carries Signed-off-by
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          OPENER: ${{ github.event.pull_request.user.login }}
+        run: |
+          missing=0
+          for commit in $(git rev-list --no-merges "$BASE..$HEAD"); do
+            # Dependabot cannot sign off. Its commits are exempt only in a
+            # pull request Dependabot itself opened, and only when the
+            # commit's author is Dependabot.
+            if [ "$OPENER" = "dependabot[bot]" ] && [ "$(git show -s --format=%ae "$commit")" = "49699333+dependabot[bot]@users.noreply.github.com" ]; then
+              continue
+            fi
+            if ! git show -s --format=%B "$commit" | grep -q '^Signed-off-by: .\+ <.\+>$'; then
+              echo "::error::no Signed-off-by line: $(git show -s --format='%h %s' "$commit")"
+              missing=1
+            fi
+          done
+          if [ "$missing" = 1 ]; then
+            echo "Sign commits off with 'git commit -s' (see CONTRIBUTING.md)."
+            exit 1
+          fi
+
+  # A reminder and a record, not proof of identity: whoever opened a pull
+  # request, and each author of its commits, should have signed the
+  # Contributor Licence Agreement (CLA.md) by adding a line to
+  # CLA-SIGNATURES. Only pull requests opened by the maintainer or by
+  # Dependabot (GitHub's record of the opener, not a commit's email
+  # address) are exempt. GitHub's API names each commit's author from its
+  # email address, which anyone can set, so a maintainer confirms each new
+  # signature (CONTRIBUTING.md). The check script comes from the base branch,
+  # so a pull request cannot change it; CLA-SIGNATURES comes from the pull
+  # request, where a new contributor signs. pull_request only (never
+  # pull_request_target): the token is read-only and no code of the pull
+  # request runs. Not a required check until the owner adds it, after
+  # counsel; the name is meant to stay.
+  cla:
+    name: CLA signatures
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - name: Every commit author is in CLA-SIGNATURES (a reminder, not proof)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CLA_PR_OPENER: ${{ github.event.pull_request.user.login }}
+        run: |
+          if [ ! -f scripts/check-cla.sh ]; then
+            echo "::notice::the base branch has no scripts/check-cla.sh yet; nothing to check"
+            exit 0
+          fi
+          gh api "repos/$REPO/pulls/$PR/commits" --paginate \
+            --jq '.[] | [.sha, (.author.login // "")] | @tsv' > "$RUNNER_TEMP/authors.tsv"
+          # The pull request's CLA-SIGNATURES, read as data only.
+          git fetch --no-tags --depth=1 origin "+refs/pull/$PR/head:refs/remotes/pr/head"
+          if [ "$(git rev-parse refs/remotes/pr/head)" != "$HEAD_SHA" ]; then
+            echo "::error::the pull request moved while this ran; run it again"
+            exit 1
+          fi
+          git show refs/remotes/pr/head:CLA-SIGNATURES > "$RUNNER_TEMP/cla-signatures"
+          CLA_SIGNATURES="$RUNNER_TEMP/cla-signatures" \
+            CLA_BASE_SIGNATURES="$GITHUB_WORKSPACE/CLA-SIGNATURES" \
+            bash scripts/check-cla.sh < "$RUNNER_TEMP/authors.tsv"
+
+  # No private network detail (private addresses, MACs and clock identities
+  # that are not synthetic, home folders, mail addresses) in the tracked
+  # files. Generic patterns only here: the private deny-list is never in CI
+  # (the maintainer runs it by hand; it is never committed).
+  privacy:
+    name: Privacy scan and licence notices
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+      # The scan is Python 3.11 or later (the runner's python3), standard
+      # library only.
+      - name: The scan's own tests
+        run: scripts/test-privacy-scan.sh
+      - name: Tracked files
+        run: scripts/privacy-scan.sh
+      - name: Every source file carries the licence header
+        run: scripts/check-licence-notice.sh
+      - name: The CLA check's own tests
+        run: scripts/check-cla.sh --self-test
+
+  # The workspace on the Rust version it declares (`rust-version` in
+  # Cargo.toml), every target.
+  msrv-linux:
+    name: MSRV, Linux (1.88)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: "1.88"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: The workspace on 1.88, every target
+        run: cargo check --workspace --all-targets --locked
+
+  # cargo-deny against deny.toml: advisories (RustSec: a vulnerability, an
+  # unmaintained or unsound crate, a yanked version), licences (deny.toml's
+  # list, read against every crate in Cargo.lock), bans (duplicate versions
+  # warn) and sources (crates.io only). Blocking. A new advisory can turn
+  # it red with no change here.
+  deny:
+    name: Dependency audit (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: cargo-deny 0.22.3
+        run: cargo install --locked cargo-deny@0.22.3
+      - name: This workspace
+        run: cargo deny --locked check
+

@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+
+# What scripts/privacy-scan.sh may find and pass. One entry per line:
+#   path PATH -- reason                skip the file at PATH (exact path)
+#   match TOKEN GLOB COUNT -- reason   TOKEN occurs exactly COUNT times in
+#                                      the files GLOB matches
+# GLOB is a shell pattern on the path from the repository's top (`*`
+# crosses `/`); TOKEN is written as the scan reports it. A count that is
+# not met exactly, more or fewer, is a finding: a new occurrence of an
+# allowed token fails until its entry is updated. Each entry needs its
+# reason. Prefer a documentation address (192.0.2.0/24, 198.51.100.0/24,
+# 203.0.113.0/24, 2001:db8::/32) or example.com in new text over a new
+# entry here.
+
+# This list: its tokens are the ones allowed.
+path scripts/privacy-allowlist.txt -- this list: its tokens are the ones allowed
+
+# The cases planted for the scan's own test, file by file: a new file in
+# the fixtures folder is scanned until it is listed here.
+path scripts/privacy-scan-fixtures/allow-count-high.txt -- planted case for scripts/test-privacy-scan.sh
+path scripts/privacy-scan-fixtures/allow-match.txt -- planted case for scripts/test-privacy-scan.sh
+path scripts/privacy-scan-fixtures/allow-no-reason.txt -- planted case for scripts/test-privacy-scan.sh
+path scripts/privacy-scan-fixtures/clean/allowed.txt -- planted case for scripts/test-privacy-scan.sh
+path scripts/privacy-scan-fixtures/deny/denylist.txt -- planted case for scripts/test-privacy-scan.sh
+path scripts/privacy-scan-fixtures/deny/planted.txt -- planted case for scripts/test-privacy-scan.sh
+path scripts/privacy-scan-fixtures/found/eui-bytes.txt -- planted case for scripts/test-privacy-scan.sh
+path scripts/privacy-scan-fixtures/found/eui-dash.txt -- planted case for scripts/test-privacy-scan.sh
+path scripts/privacy-scan-fixtures/found/eui-hex.txt -- planted case for scripts/test-privacy-scan.sh
+path scripts/privacy-scan-fixtures/found/eui-ptp4l.txt -- planted case for scripts/test-privacy-scan.sh
+path scripts/privacy-scan-fixtures/found/home-linux.txt -- planted case for scripts/test-privacy-scan.sh
+path scripts/privacy-scan-fixtures/found/home-mac.txt -- planted case for scripts/test-privacy-scan.sh
+path scripts/privacy-scan-fixtures/found/home-windows-escaped.txt -- planted case for scripts/test-privacy-scan.sh
+path scripts/privacy-scan-fixtures/found/home-windows.txt -- planted case for scripts/test-privacy-scan.sh
+path scripts/privacy-scan-fixtures/found/host-home.txt -- planted case for scripts/test-privacy-scan.sh
+path scripts/privacy-scan-fixtures/found/host-internal.txt -- planted case for scripts/test-privacy-scan.sh
+path scripts/privacy-scan-fixtures/found/host-lan.txt -- planted case for scripts/test-privacy-scan.sh
+path scripts/privacy-scan-fixtures/found/host-local.txt -- planted case for scripts/test-privacy-scan.sh
+path scripts/privacy-scan-fixtures/found/ipv4-172.txt -- planted case for scripts/test-privacy-scan.sh
+path scripts/privacy-scan-fixtures/found/ipv4-cgnat.txt -- planted case for scripts/test-privacy-scan.sh
+path scripts/privacy-scan-fixtures/found/ipv4-home.txt -- planted case for scripts/test-privacy-scan.sh
+path scripts/privacy-scan-fixtures/found/ipv4-link-local.txt -- planted case for scripts/test-privacy-scan.sh
+path scripts/privacy-scan-fixtures/found/ipv4-rust.txt -- planted case for scripts/test-privacy-scan.sh
+path scripts/privacy-scan-fixtures/found/ipv4-ten.txt -- planted case for scripts/test-privacy-scan.sh
+path scripts/privacy-scan-fixtures/found/ipv6-link-local.txt -- planted case for scripts/test-privacy-scan.sh
+path scripts/privacy-scan-fixtures/found/ipv6-rust.txt -- planted case for scripts/test-privacy-scan.sh
+path scripts/privacy-scan-fixtures/found/ipv6-ula.txt -- planted case for scripts/test-privacy-scan.sh
+path scripts/privacy-scan-fixtures/found/mac-colon.txt -- planted case for scripts/test-privacy-scan.sh
+path scripts/privacy-scan-fixtures/found/mac-dash.txt -- planted case for scripts/test-privacy-scan.sh
+path scripts/privacy-scan-fixtures/found/mail.txt -- planted case for scripts/test-privacy-scan.sh
+
+match 10.20.30.40 scripts/test-privacy-scan.sh 3 -- planted case the scan's own test writes and expects
+match 192.168.1.50 scripts/test-privacy-scan.sh 2 -- planted case the scan's own test appends and expects
+match jane.doe@mailhost.net scripts/test-privacy-scan.sh 1 -- planted case the scan's own test expects
+
+# The metrics listener's tests (tools/anyway-clock-cli/src/http.rs).
+match 10.0.0.1 tools/anyway-clock-cli/src/http.rs 5 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
+match 100.64.0.1 tools/anyway-clock-cli/src/http.rs 1 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
+match 10.9.9.9 tools/anyway-clock-cli/src/http.rs 1 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
+match 169.254.2.30 tools/anyway-clock-cli/src/http.rs 3 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
+match 169.254.2.31 tools/anyway-clock-cli/src/http.rs 1 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
+match 172.16.0.1 tools/anyway-clock-cli/src/http.rs 1 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
+match 192.168.0.010 tools/anyway-clock-cli/src/http.rs 1 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
+match 192.168.0.1 tools/anyway-clock-cli/src/http.rs 1 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
+match 192.168.0.10 tools/anyway-clock-cli/src/http.rs 3 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
+match 192.168.0.77 tools/anyway-clock-cli/src/http.rs 1 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
+match 192.168.1.77 tools/anyway-clock-cli/src/http.rs 1 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
+match a.b.local tools/anyway-clock-cli/src/http.rs 1 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
+match -a.local tools/anyway-clock-cli/src/http.rs 1 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
+match b.local tools/anyway-clock-cli/src/http.rs 1 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
+match clock.local tools/anyway-clock-cli/src/http.rs 1 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
+match fd00::1 tools/anyway-clock-cli/src/http.rs 2 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
+match fd00::9 tools/anyway-clock-cli/src/http.rs 1 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
+match fd01::9 tools/anyway-clock-cli/src/http.rs 1 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
+match fe80::1 tools/anyway-clock-cli/src/http.rs 3 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
+match fe80::2 tools/anyway-clock-cli/src/http.rs 1 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused

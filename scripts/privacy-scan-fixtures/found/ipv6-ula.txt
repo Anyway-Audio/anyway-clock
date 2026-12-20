@@ -1,0 +1,2 @@
+expect: private IPv6 address
+an overlay peer at fd12:3456:789a::5

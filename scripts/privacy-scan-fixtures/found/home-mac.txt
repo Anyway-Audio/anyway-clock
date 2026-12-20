@@ -1,0 +1,2 @@
+expect: home folder
+log at /Users/bob/Library/Logs/paradiso.log

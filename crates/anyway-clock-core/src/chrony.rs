@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
+
+//! chrony, through `chronyc -c` (comma-separated output): the system
+//! clock's state (`tracking`) and its sources (`sources`).
+
+use std::fmt;
+use std::time::Duration;
+
+use crate::run::Command;
+
+/// What `chronyc -c tracking` says.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tracking {
+    /// The reference ID, as hex (`50484330` is "PHC0").
+    pub reference_id: String,
+    /// The reference's name or address (empty when none).
+    pub reference: String,
+    /// The system clock's stratum (0 when not synchronised).
+    pub stratum: u8,
+    /// The system clock's offset as chronyc's CSV gives it, in seconds.
+    /// Positive means the system clock is behind (slow): chronyc's text
+    /// form says "slow of NTP time" for a positive value.
+    pub system_time_s: f64,
+    /// The last measured offset, seconds.
+    pub last_offset_s: f64,
+    /// The RMS of recent offsets, seconds.
+    pub rms_offset_s: f64,
+    /// The frequency error of the system clock, ppm (positive: fast).
+    pub frequency_ppm: f64,
+    /// Skew, ppm.
+    pub skew_ppm: f64,
+    /// Root delay, seconds.
+    pub root_delay_s: f64,
+    /// Root dispersion, seconds.
+    pub root_dispersion_s: f64,
+    /// The leap status text: "Normal", "Insert second", "Delete second",
+    /// "Not synchronised".
+    pub leap_status: String,
+}
+
+impl Tracking {
+    /// True when chrony has a reference and is synchronised.
+    pub fn synchronised(&self) -> bool {
+        self.leap_status != "Not synchronised" && self.stratum > 0
+    }
+
+    /// The system clock less its reference, seconds (negative: slow).
+    pub fn system_offset_s(&self) -> f64 {
+        -self.system_time_s
+    }
+}
+
+/// A line chronyc printed that could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseError(pub String);
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "chronyc: cannot read {:?}", self.0)
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+fn num<T: std::str::FromStr>(field: Option<&str>, line: &str) -> Result<T, ParseError> {
+    field
+        .and_then(|f| f.trim().parse().ok())
+        .ok_or_else(|| ParseError(line.to_string()))
+}
+
+/// Reads the first line of `chronyc -c tracking`.
+pub fn parse_tracking(text: &str) -> Result<Tracking, ParseError> {
+    let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let f: Vec<&str> = line.split(',').collect();
+    if f.len() < 14 {
+        return Err(ParseError(line.to_string()));
+    }
+    Ok(Tracking {
+        reference_id: f[0].to_string(),
+        reference: f[1].to_string(),
+        stratum: num(Some(f[2]), line)?,
+        system_time_s: num(Some(f[4]), line)?,
+        last_offset_s: num(Some(f[5]), line)?,
+        rms_offset_s: num(Some(f[6]), line)?,
+        frequency_ppm: num(Some(f[7]), line)?,
+        skew_ppm: num(Some(f[9]), line)?,
+        root_delay_s: num(Some(f[10]), line)?,
+        root_dispersion_s: num(Some(f[11]), line)?,
+        leap_status: f[13].trim().to_string(),
+    })
+}
+
+/// One line of `chronyc -c sources`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Source {
+    /// `^` server, `=` peer, `#` reference clock.
+    pub mode: char,
+    /// `*` selected, `+` combined, `-` not combined, `?` unreachable,
+    /// `x` a falseticker, `~` too variable.
+    pub state: char,
+    /// The name, address or reference ID (`PHC0`).
+    pub name: String,
+    /// Stratum.
+    pub stratum: u8,
+    /// Reachability register (octal in the text, a number here).
+    pub reach: u16,
+    /// The last sample's offset, corrected, seconds.
+    pub offset_s: f64,
+    /// Its error bound, seconds.
+    pub error_s: f64,
+}
+
+impl Source {
+    /// True for a reference clock (a PHC, PPS or gpsd socket).
+    pub fn is_refclock(&self) -> bool {
+        self.mode == '#'
+    }
+}
+
+/// Reads `chronyc -c sources`.
+pub fn parse_sources(text: &str) -> Result<Vec<Source>, ParseError> {
+    let mut out = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let f: Vec<&str> = line.split(',').collect();
+        if f.len() < 10 {
+            return Err(ParseError(line.to_string()));
+        }
+        let ch = |s: &str| s.chars().next().ok_or_else(|| ParseError(line.to_string()));
+        out.push(Source {
+            mode: ch(f[0])?,
+            state: ch(f[1])?,
+            name: f[2].to_string(),
+            stratum: num(Some(f[3]), line)?,
+            reach: u16::from_str_radix(f[5].trim(), 8).map_err(|_| ParseError(line.to_string()))?,
+            offset_s: num(Some(f[7]), line)?,
+            error_s: num(Some(f[9]), line)?,
+        });
+    }
+    Ok(out)
+}
+
+/// The selected source (`*`), if any.
+pub fn selected(sources: &[Source]) -> Option<&Source> {
+    sources.iter().find(|s| s.state == '*')
+}
+
+/// Runs `chronyc -c tracking` (any user may).
+pub fn read_tracking(program: &str, timeout: Duration) -> Result<Tracking, String> {
+    let args = vec!["-c".to_string(), "-n".to_string(), "tracking".to_string()];
+    let out = Command::new(program, &args, timeout)
+        .output()
+        .map_err(|e| e.to_string())?;
+    parse_tracking(&out).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> String {
+        std::fs::read_to_string(format!(
+            "{}/tests/fixtures/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn tracking_from_ntp() {
+        let t = parse_tracking(&fixture("chronyc-tracking.csv")).unwrap();
+        assert_eq!(t.reference, "203.0.113.45");
+        assert_eq!(t.stratum, 3);
+        assert!((t.system_time_s - 0.000191265).abs() < 1e-12);
+        assert!((t.system_offset_s() + 0.000191265).abs() < 1e-12);
+        assert!((t.rms_offset_s - 0.000188218).abs() < 1e-12);
+        assert!((t.frequency_ppm - 14.12).abs() < 1e-9);
+        assert_eq!(t.leap_status, "Normal");
+        assert!(t.synchronised());
+    }
+
+    #[test]
+    fn tracking_from_a_phc_and_unsynchronised() {
+        let t = parse_tracking(&fixture("chronyc-tracking-phc.csv")).unwrap();
+        assert_eq!(t.reference, "PHC0");
+        assert_eq!(t.stratum, 1);
+        assert!(t.synchronised());
+        let u = parse_tracking(&fixture("chronyc-tracking-unsynced.csv")).unwrap();
+        assert!(!u.synchronised());
+        assert_eq!(u.stratum, 0);
+    }
+
+    #[test]
+    fn sources_and_the_selected_one() {
+        let s = parse_sources(&fixture("chronyc-sources.csv")).unwrap();
+        assert_eq!(s.len(), 5);
+        let sel = selected(&s).unwrap();
+        assert_eq!(sel.name, "203.0.113.45");
+        assert_eq!(sel.reach, 0o377);
+        let phc = s.iter().find(|x| x.is_refclock()).unwrap();
+        assert_eq!(phc.name, "PHC0");
+        assert_eq!(phc.state, 'x');
+    }
+
+    #[test]
+    fn short_or_garbled_lines_are_errors() {
+        assert!(parse_tracking("").is_err());
+        assert!(parse_tracking("a,b,c").is_err());
+        assert!(parse_tracking("0,x,notanumber,0,0,0,0,0,0,0,0,0,0,Normal").is_err());
+        assert!(parse_sources("^,*,x").is_err());
+        assert!(parse_sources("^,*,a,2,10,999,1,0,0,0").is_err());
+    }
+}

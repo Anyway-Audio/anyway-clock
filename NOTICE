@@ -1,0 +1,34 @@
+Anyway Clock
+Copyright (C) 2026 Chase Fiore
+Licensed under the GNU Affero General Public License, version 3 or later
+(AGPL-3.0-or-later); see LICENSE.
+
+Inspiration, not source
+-----------------------
+
+Two public projects showed what a Raspberry Pi grandmaster needs, and this
+project thanks them for it:
+
+- Time Pi, by Jeff Geerling (https://github.com/geerlingguy/time-pi), an
+  Ansible configuration for a Raspberry Pi stratum 1 PTP and NTP server,
+  licensed GPL-3.0.
+- TimeHAT, by the Time Appliances Project
+  (https://github.com/Time-Appliances-Project/TimeHAT), the Raspberry Pi
+  HAT with an Intel i226 and a GNSS receiver, and its system configuration.
+  Its repository states no single licence.
+
+Anyway Clock takes ideas from them only: that ts2phc can steer the i226's
+clock from the receiver's pulse, that the i226 needs a patched igc driver
+for pulse input, that chrony can follow a network card's clock. No code,
+configuration or text was copied from either. The code and configs here
+were written for this project from the linuxptp, chrony and gpsd manuals
+and the standards named in docs/design.md; the licence, CLA and CI scripts
+are shared with the other Anyway Audio repositories. CONTRIBUTING.md keeps
+it that way.
+
+Software this program drives, not included
+------------------------------------------
+
+linuxptp (ptp4l, pmc, ts2phc; GPL-2.0), chrony (GPL-2.0) and gpsd
+(BSD-2-Clause) are run as separate programs; none of their code is part of
+Anyway Clock.

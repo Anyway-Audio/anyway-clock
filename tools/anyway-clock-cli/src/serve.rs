@@ -1,0 +1,369 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
+
+//! `anyway-clock serve`: a pass every interval. Each pass reads every
+//! source, applies the kept role by the retake-once-locked rule, announces
+//! the honest quality when asked to, remembers the last GNSS lock, and
+//! renders the metrics text. A line goes to standard error (the journal
+//! under systemd) only when something changes.
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyway_clock_core::metrics::{self, Context};
+use anyway_clock_core::pin::{self, Action, Role};
+use anyway_clock_core::pmc::{GrandmasterSettings, Management, Pmc};
+use anyway_clock_core::quality::{Gnss, State};
+use anyway_clock_core::settings::Settings;
+use anyway_clock_core::status::{self, Programs, Report};
+
+use crate::http;
+
+/// serve's options.
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// Where to serve metrics; None: no listener.
+    pub metrics: Option<SocketAddr>,
+    /// Announce the honest quality with SET GRANDMASTER_SETTINGS_NP.
+    pub apply_quality: bool,
+    /// Add the leader's identity to the metrics.
+    pub identities: bool,
+    /// Time between passes.
+    pub interval: Duration,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            metrics: None,
+            apply_quality: false,
+            identities: false,
+            interval: Duration::from_secs(1),
+        }
+    }
+}
+
+/// What a pass carries to the next.
+#[derive(Debug, Default)]
+pub struct Memory {
+    /// When GNSS was last seen locked.
+    pub last_lock: Option<Instant>,
+    /// When the last-lock file was last written.
+    pub last_lock_written: Option<Instant>,
+    /// priority1 changes made.
+    pub priority1_changes: u64,
+    /// Failed SETs.
+    pub set_failures: u64,
+    /// The last line said, so a line repeats only on a change.
+    pub said: Vec<String>,
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// One pass's decisions, given what was read. Returns the lines to say.
+pub fn pass(
+    management: &dyn Management,
+    report: &Report,
+    apply_quality: bool,
+    utc_offset: Option<i16>,
+    memory: &mut Memory,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if report.state == State::Locked {
+        memory.last_lock = Some(Instant::now());
+    }
+    match &report.action {
+        Some(Action::Set(v)) => match management.set_priority1(*v) {
+            Ok(()) => {
+                memory.priority1_changes += 1;
+                lines.push(format!(
+                    "role {}: priority1 set to {v} ({})",
+                    report.role, report.lock.reason
+                ));
+            }
+            Err(e) => {
+                memory.set_failures += 1;
+                lines.push(format!(
+                    "role {}: could not set priority1 {v}: {e}",
+                    report.role
+                ));
+            }
+        },
+        Some(Action::Wait { want, reason }) => lines.push(format!(
+            "role {}: waiting to take priority1 {want} until locked ({reason})",
+            report.role
+        )),
+        _ => {}
+    }
+    // Without ts2phc's journal the honest figure is not known: keep what
+    // ptp4l announces rather than flap it.
+    if apply_quality && report.gnss != Gnss::Unknown {
+        if let Some(announced) = report.announced() {
+            let h = report.honest;
+            if announced != h.quality {
+                let gm = GrandmasterSettings {
+                    quality: h.quality,
+                    utc_offset: utc_offset.unwrap_or(37),
+                    utc_offset_valid: utc_offset.is_some(),
+                    time_traceable: h.time_traceable,
+                    frequency_traceable: h.time_traceable,
+                    time_source: h.time_source,
+                };
+                match management.set_grandmaster_settings(&gm) {
+                    Ok(()) => lines.push(format!(
+                        "quality: {} -> {} ({})",
+                        status::quality_text(announced),
+                        status::quality_text(h.quality),
+                        report.state
+                    )),
+                    Err(e) => {
+                        memory.set_failures += 1;
+                        lines.push(format!("quality: could not announce it: {e}"));
+                    }
+                }
+            }
+        }
+    }
+    lines
+}
+
+/// Runs until killed.
+pub fn run(
+    settings: &Settings,
+    options: &Options,
+    role_path: &Path,
+    last_lock_path: &Path,
+    version: &str,
+) -> Result<ExitCode, String> {
+    let started = Instant::now();
+    let start_time = unix_now();
+    let text = Arc::new(Mutex::new(String::new()));
+    if let Some(addr) = options.metrics {
+        let listener = http::bind(addr).map_err(|e| format!("--metrics {addr}: {e}"))?;
+        let t = Arc::clone(&text);
+        std::thread::spawn(move || http::serve(listener, t));
+        eprintln!("anyway-clock: metrics at http://{addr}/metrics (read-only, local subnet)");
+    }
+    let pmc = Pmc {
+        program: settings.linuxptp.pmc.clone(),
+        uds_ro: settings.linuxptp.uds_ro.clone(),
+        uds: settings.linuxptp.uds.clone(),
+        domain: settings.domain,
+        timeout: Duration::from_secs(3),
+    };
+    let programs = Programs::default();
+    let utc_offset = settings
+        .gnss
+        .as_ref()
+        .and_then(|g| std::fs::read_to_string(&g.leapfile).ok())
+        .or_else(|| std::fs::read_to_string("/usr/share/zoneinfo/leap-seconds.list").ok())
+        .and_then(|t| status::utc_offset_from_leapfile(&t));
+    let mut memory = Memory::default();
+    let mut last_role_error = None;
+    loop {
+        let pass_start = Instant::now();
+        let role = match pin::read_role(role_path) {
+            Ok(r) => {
+                last_role_error = None;
+                r
+            }
+            Err(e) => {
+                if last_role_error.as_ref() != Some(&e) {
+                    eprintln!("anyway-clock: {e}; taken as auto");
+                    last_role_error = Some(e);
+                }
+                Role::Auto
+            }
+        };
+        let readings = status::read(settings, &pmc, &programs);
+        let since = memory.last_lock.map(|t| t.elapsed());
+        let report = status::assess(settings, readings, role, since);
+        let lines = pass(
+            &pmc,
+            &report,
+            options.apply_quality,
+            utc_offset,
+            &mut memory,
+        );
+        if lines != memory.said {
+            for l in &lines {
+                eprintln!("anyway-clock: {l}");
+            }
+            memory.said = lines;
+        }
+        if report.state == State::Locked
+            && memory
+                .last_lock_written
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+        {
+            if let Some(dir) = last_lock_path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if std::fs::write(last_lock_path, format!("{}\n", unix_now())).is_ok() {
+                memory.last_lock_written = Some(Instant::now());
+            }
+        }
+        let cx = Context {
+            version,
+            uptime_s: started.elapsed().as_secs_f64(),
+            start_time_s: start_time,
+            priority1_changes: memory.priority1_changes,
+            set_failures: memory.set_failures,
+            identities: options.identities,
+        };
+        let rendered = metrics::format(settings, &report, &cx);
+        if let Ok(mut t) = text.lock() {
+            *t = rendered;
+        }
+        if let Some(rest) = options.interval.checked_sub(pass_start.elapsed()) {
+            std::thread::sleep(rest);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyway_clock_core::pmc::{parse, Error, Snapshot};
+    use anyway_clock_core::status::Readings;
+    use anyway_clock_core::{chrony, gpsd, ts2phc};
+    use std::cell::RefCell;
+
+    /// A recording ptp4l: SETs are kept, and change the next snapshot.
+    struct Fake {
+        snapshot: RefCell<Snapshot>,
+        sets: RefCell<Vec<String>>,
+        refuse: bool,
+    }
+
+    impl Management for Fake {
+        fn snapshot(&self) -> Snapshot {
+            self.snapshot.borrow().clone()
+        }
+        fn set_priority1(&self, value: u8) -> Result<(), Error> {
+            if self.refuse {
+                return Err(Error::Refused("PRIORITY1".into()));
+            }
+            self.sets.borrow_mut().push(format!("priority1 {value}"));
+            if let Ok(d) = self.snapshot.borrow_mut().default.as_mut() {
+                d.priority1 = value;
+            }
+            Ok(())
+        }
+        fn set_grandmaster_settings(&self, s: &GrandmasterSettings) -> Result<(), Error> {
+            self.sets.borrow_mut().push(s.command());
+            if let Ok(d) = self.snapshot.borrow_mut().default.as_mut() {
+                d.quality = s.quality;
+            }
+            Ok(())
+        }
+    }
+
+    fn fixture(name: &str) -> String {
+        std::fs::read_to_string(format!(
+            "{}/../../crates/anyway-clock-core/tests/fixtures/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
+    }
+
+    fn fake(pmc: &str, refuse: bool) -> Fake {
+        Fake {
+            snapshot: RefCell::new(Snapshot::from_reply(&parse(&fixture(pmc)))),
+            sets: RefCell::new(Vec::new()),
+            refuse,
+        }
+    }
+
+    fn settings() -> Settings {
+        Settings::parse("profile = \"timehat\"\ninterface = \"eth1\"\ndomain = 110\n").unwrap()
+    }
+
+    fn one_pass(f: &Fake, role: Role, ts: &str, memory: &mut Memory, apply: bool) -> Vec<String> {
+        let s = settings();
+        let readings = Readings {
+            pmc: f.snapshot(),
+            ts2phc: Some(Ok(ts2phc::last_sample(&fixture(ts)))),
+            gpsd: Ok(gpsd::parse(&fixture("gpsd-no-device.jsonl"))),
+            chrony: Ok(chrony::parse_tracking(&fixture("chronyc-tracking-phc.csv")).unwrap()),
+        };
+        let report = status::assess(&s, readings, role, memory.last_lock.map(|t| t.elapsed()));
+        pass(f, &report, apply, Some(37), memory)
+    }
+
+    #[test]
+    fn a_returning_primary_waits_then_takes_its_rank_once_locked() {
+        // Restarted: uncalibrated, no GNSS lock. It waits.
+        let f = fake("pmc-uncalibrated.txt", false);
+        let mut m = Memory::default();
+        let lines = one_pass(
+            &f,
+            Role::Primary,
+            "ts2phc-journal-unlocked.txt",
+            &mut m,
+            false,
+        );
+        assert!(f.sets.borrow().is_empty());
+        assert!(
+            lines[0].starts_with("role primary: waiting to take priority1 1"),
+            "{lines:?}"
+        );
+        // GNSS locks: it takes priority1 1, once.
+        let lines = one_pass(&f, Role::Primary, "ts2phc-journal.txt", &mut m, false);
+        assert_eq!(*f.sets.borrow(), vec!["priority1 1".to_string()]);
+        assert_eq!(
+            lines,
+            vec!["role primary: priority1 set to 1 (locked to GNSS)".to_string()]
+        );
+        let lines = one_pass(&f, Role::Primary, "ts2phc-journal.txt", &mut m, false);
+        assert!(lines.is_empty());
+        assert_eq!(f.sets.borrow().len(), 1);
+        assert_eq!(m.priority1_changes, 1);
+        assert!(m.last_lock.is_some());
+        // Unpinned: back to 128 at once, locked or not.
+        one_pass(&f, Role::Auto, "ts2phc-journal-unlocked.txt", &mut m, false);
+        assert_eq!(f.sets.borrow().last().unwrap(), "priority1 128");
+    }
+
+    #[test]
+    fn the_honest_quality_is_announced_when_asked_and_only_on_a_change() {
+        let f = fake("pmc-leading.txt", false);
+        let mut m = Memory::default();
+        let lines = one_pass(&f, Role::Auto, "ts2phc-journal.txt", &mut m, true);
+        assert_eq!(f.sets.borrow().len(), 1);
+        assert!(f.sets.borrow()[0].starts_with("SET GRANDMASTER_SETTINGS_NP clockClass 6 clockAccuracy 0xfe offsetScaledLogVariance 0xffff currentUtcOffset 37 "));
+        assert!(
+            f.sets.borrow()[0].ends_with("timeTraceable 1 frequencyTraceable 1 timeSource 0x20")
+        );
+        assert!(lines[0].starts_with("quality: class 248"), "{lines:?}");
+        one_pass(&f, Role::Auto, "ts2phc-journal.txt", &mut m, true);
+        assert_eq!(f.sets.borrow().len(), 1);
+        // Not asked: nothing set.
+        let g = fake("pmc-leading.txt", false);
+        one_pass(
+            &g,
+            Role::Auto,
+            "ts2phc-journal.txt",
+            &mut Memory::default(),
+            false,
+        );
+        assert!(g.sets.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_refused_set_is_counted_and_said() {
+        let f = fake("pmc-leading.txt", true);
+        let mut m = Memory::default();
+        let lines = one_pass(&f, Role::Backup, "ts2phc-journal.txt", &mut m, false);
+        assert_eq!(m.set_failures, 1);
+        assert!(lines[0].contains("could not set priority1 2"), "{lines:?}");
+    }
+}

@@ -1,0 +1,2 @@
+expect: EUI-64 clock identity
+grandmaster 3c-22-fb-ff-fe-9a-41-7e

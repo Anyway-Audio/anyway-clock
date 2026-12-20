@@ -1,0 +1,2 @@
+expect: host name
+nas.home

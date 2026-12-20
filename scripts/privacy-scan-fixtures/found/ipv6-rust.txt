@@ -1,0 +1,2 @@
+expect: private IPv6 address
+let a = Ipv6Addr::new(0xfd12, 0x3456, 0, 0, 0, 0, 0, 5);

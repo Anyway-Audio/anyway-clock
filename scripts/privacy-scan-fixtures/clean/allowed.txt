@@ -1,0 +1,19 @@
+Documentation and protocol addresses, which the scan passes:
+192.0.2.20 198.51.100.7 203.0.113.77 127.0.0.1 0.0.0.0
+224.0.1.129 224.0.0.251 239.255.255.255 239.69.250.1
+Ipv4Addr::new(192, 0, 2, 1) and Ipv4Addr::from([127, 0, 0, 1])
+The ranges by their bases: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16.
+Public addresses, netmasks and section numbers: 8.8.8.8 255.255.255.0 9.3.2.5
+Synthetic MACs and clock identities:
+00-1D-C1-FF-FE-12-34-56 00:11:22:33:44:55 02-00-00-FF-FE-00-00-01
+10-10-10-10-10-10-10-10 01:00:5e:00:01:81 01-1b-19-00-00-00 ff:ff:ff:ff:ff:ff
+ClockIdentity([0x00, 0x1d, 0xc1, 0xff, 0xfe, 0x12, 0x34, 0x56])
+Placeholder homes: /home/user/paradiso /Users/you/paradiso /home/runner/work
+Mail: 12345+someone@users.noreply.github.com noreply@example.org a@b.example
+x@y.test git@github.com
+Not addresses: paradiso-cli@0.1.0-alpha.4, 2026-12-14, 12:30:45
+IPv6 ranges and documentation: fc00::/7 fd00::/8 fe80::/10 2001:db8::1 ff02::fb
+Not IPv6: fd: i32, std::os::fd::OwnedFd, fe80 alone, 0xfe80
+Protocol names: _ravenna_session._sub._rtsp._tcp.local _services._dns-sd._udp.local
+Not host names: self.local, sim.local(1), localhost
+Placeholder Windows home: C:\Users\Public\Documents C:\Users\you\paradiso

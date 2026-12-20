@@ -1,0 +1,18 @@
+[package]
+name = "anyway-clock-cli"
+description = "The anyway-clock program: status, config, pin and a read-only metrics endpoint for a linuxptp grandmaster"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "README.md"
+publish = false
+
+[[bin]]
+name = "anyway-clock"
+path = "src/main.rs"
+
+[dependencies]
+anyway-clock-core = { path = "../../crates/anyway-clock-core" }
+if-addrs = "0.13"
