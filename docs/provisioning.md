@@ -58,7 +58,7 @@ files. It needs no reboot and serves no PTP.
 | `02-overlay.sh` | timehat: the PCIe x1 and UART lines in a marked block of `config.txt` | full |
 | `03-igc-ppsfix.sh` | timehat: downloads the zip you named, checks its SHA-256, builds and installs it with DKMS | full |
 | `04-nic-check.sh` | hardware timestamps and a PTP clock on the port; on timehat the patched igc and the GNSS serial port | full |
-| `06-ptp-services.sh` | installs the program and the settings, renders the configs with `anyway-clock config`, replaces chrony.conf, installs and starts the units in `contrib/systemd` | full |
+| `06-ptp-services.sh` | installs the program and the settings, renders the configs with `anyway-clock config`, replaces chrony.conf, installs and starts the units in `contrib/systemd`; on timehat a udev link `/dev/ptp-<port>` for the card's clock, which chrony.conf names (chrony before 4.7 takes no interface name) | full |
 | `07-monitoring.sh` | the recorder: one `anyway-clock status` line in the journal every 10 s | both |
 
 What runs afterwards:
@@ -105,6 +105,9 @@ The steps were written from the manuals of the programs they drive
 systemd-system.conf(5), journald.conf(5), NetworkManager's nmcli(1)) and
 the Raspberry Pi firmware's overlays README. The facts that the i226 needs
 a patched igc for the pulse, that the TimeHAT project publishes it per
-kernel series, and that the pulse comes in on pin 2 come from the TimeHAT
-project; no code, configuration or text of it is used ([NOTICE](../NOTICE)).
+kernel series, that the pulse comes in on pin 2 (SDP2), that the i226
+needs `mmio-hi`, that the NMEA comes in on `/dev/ttyAMA0` at 38400, and
+that the 6.18.66 zip loses channel 1's timestamps come from the TimeHAT
+project's README, its GPS notes and its NixOS example; no code,
+configuration or text of it is used ([NOTICE](../NOTICE)).
 Items tagged UNVERIFIED in the scripts have not been checked on a TimeHAT.

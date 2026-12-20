@@ -55,10 +55,28 @@ args=(ipv4.method manual ipv4.addresses "$PTP_ADDR_CIDR" ipv6.method disabled
       connection.autoconnect yes 802-3-ethernet.auto-negotiate yes)
 # Empty values clear what an earlier run set.
 args+=(ipv4.gateway "${PTP_GATEWAY:-}" ipv4.dns "${PTP_DNS:-}")
-if nmcli -t -f NAME connection show | grep -qx "$name"; then
+# Above the image's automatic "Wired connection N" profiles.
+args+=(connection.autoconnect-priority 10)
+if grep -qx "$name" <<<"$(nmcli -t -f NAME connection show)"; then
     nmcli connection modify "$name" "${args[@]}"
 else
     nmcli connection add type ethernet ifname "$iface" con-name "$name" "${args[@]}"
-    need_reboot
 fi
-log "profile $name written; it comes up on reboot or with: nmcli connection up $name"
+active="$(nmcli -g GENERAL.CONNECTION device show "$iface" 2>/dev/null || true)"
+addrs="$(nmcli -g IP4.ADDRESS device show "$iface" 2>/dev/null | tr '|' '\n' | tr -d ' ' || true)"
+if [ "$active" = "$name" ] && grep -qxF "$PTP_ADDR_CIDR" <<<"$addrs"; then
+    log "profile $name active with $PTP_ADDR_CIDR"
+elif [ -z "${PTP_GATEWAY:-}" ]; then
+    # No gateway on this port: bringing it up leaves the default route,
+    # and so this SSH session, on the other port.
+    if nmcli --wait 20 connection up "$name" >/dev/null; then
+        log "profile $name up: $PTP_ADDR_CIDR on $iface"
+    else
+        warn "could not bring $name up now; it comes up on reboot"
+        need_reboot
+    fi
+else
+    # A gateway here could move the default route: leave it to a reboot.
+    need_reboot
+    log "profile $name written; it comes up on reboot (or: nmcli connection up $name)"
+fi

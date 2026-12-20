@@ -27,13 +27,19 @@ kind = "tcxo"
 # holdover_drift_ppb = 50.0 # worst-case frequency error once GNSS is lost
 
 [gnss]
-# The receiver's serial port and speed. Check both on your unit.
+# The receiver's serial port and speed. Check both on your unit. The
+# TimeHAT project uses /dev/ttyAMA0 (dtparam=uart0) at 38400, the
+# power-on speed of its NEO-M9N and ZED-F9T modules.
 tty = "/dev/ttyAMA0"
 baud = 38400
-# The i226 pin that takes the pulse, and its timestamp channel.
+# The i226 pin that takes the pulse (the TimeHAT wires the M.2 module's
+# pulse to SDP2), and its timestamp channel. Keep channel 0: the patched
+# igc for 6.18.45 and later loses the timestamps of channel 1.
 pps_pin = 2
 pps_channel = 0
-# Must equal the receiver's pulse width: the i226 stamps both edges.
+# Must equal the receiver's pulse width: the stock igc stamps both edges
+# and ts2phc tells them apart by it. (The TimeHAT's patched igc passes the
+# rising edge only.) The TimeHAT project gives 100 ms as the NEO-M9N's default.
 pulse_width_ns = 100000000
 # Antenna cable and receiver delay, added to each pulse timestamp.
 correction_ns = 0
@@ -50,3 +56,7 @@ holdover_s = 300
 servers = ["pool.ntp.org"]
 # Networks that may ask this clock for NTP time. None by default.
 allow = []
+# The card's clock for chrony's `refclock PHC`: a device path, or the
+# interface name (chrony 4.7 or later). Default: the interface.
+# Provisioning sets "/dev/ptp-<port>", a udev link it installs.
+# phc = "/dev/ptp-eth1"

@@ -16,11 +16,13 @@ CFG="${BOOT_CONFIG:-/boot/firmware/config.txt}"
 grep -q 'Raspberry Pi 5' /proc/device-tree/model 2>/dev/null ||
     warn "this does not report as a Pi 5; the TimeHAT needs a Pi 5"
 
-# pciex1 turns on the external PCIe connector. pciex1-compat-pi5 and its
-# mmio-hi option are described in the firmware's overlays README
-# (/boot/firmware/overlays/README on the Pi): mmio-hi moves the 32-bit
-# outbound window up. UNVERIFIED that the TimeHAT needs mmio-hi; check the
-# HAT's documentation. uart0 is the GPIO 14/15 UART.
+# pciex1 turns on the external PCIe connector (the TimeHAT has no HAT+
+# EEPROM to ask for it). pciex1-compat-pi5,mmio-hi moves the 32-bit
+# outbound window up (/boot/firmware/overlays/README); the TimeHAT
+# project's NixOS example sets it because the i226 needs it. uart0 is the
+# GPIO 14/15 UART (header pins 8 and 10), where the HAT routes the GNSS
+# module's NMEA; on a Pi 5 it appears as /dev/ttyAMA0 (the console stays on
+# the debug UART, ttyAMA10). raspi-config sets the same dtparam on a Pi 5.
 BODY='dtparam=pciex1
 dtoverlay=pciex1-compat-pi5,mmio-hi
 enable_uart=1

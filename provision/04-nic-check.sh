@@ -29,8 +29,8 @@ printf '%s\n' "$out" | sed 's/^/    /'
 for cap in hardware-transmit hardware-receive hardware-raw-clock; do
     grep -q "$cap" <<<"$out" || { warn "ethtool -T lacks $cap"; ok=0; }
 done
-phc="$(printf '%s\n' "$out" | awk '/PTP Hardware Clock:/{print $4}')"
-if [ -z "$phc" ] || [ "$phc" = "none" ]; then
+phc="$(printf '%s\n' "$out" | phc_index)"
+if [ -z "$phc" ]; then
     warn "no PTP hardware clock on $iface"
     ok=0
 else

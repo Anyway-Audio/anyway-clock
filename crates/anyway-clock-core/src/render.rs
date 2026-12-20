@@ -131,7 +131,11 @@ pub fn chrony(s: &Settings) -> String {
     let mut t = String::from(HEADER);
     if s.profile == Profile::TimeHat {
         t.push_str("\n# The system clock follows the card's clock, which ts2phc keeps on GNSS\n# time. The card's clock runs on TAI; `tai` makes chrony subtract the\n# TAI-UTC offset (from leapsectz).\n");
-        let _ = writeln!(t, "refclock PHC {} poll 0 dpoll -2 tai prefer", s.interface);
+        let _ = writeln!(
+            t,
+            "refclock PHC {} poll 0 dpoll -2 tai prefer",
+            s.chrony.phc
+        );
         t.push_str("\n# NTP: a cross-check, and the time before the first GNSS lock.\n");
     } else {
         t.push_str("\n# NTP keeps the system clock.\n");
@@ -148,6 +152,8 @@ pub fn chrony(s: &Settings) -> String {
     let _ = writeln!(t, "leapsectz {}", s.chrony.leapsectz);
     t.push_str("makestep 1 3\n");
     t.push_str("driftfile /var/lib/chrony/chrony.drift\n");
+    t.push_str("# Copy the system time to the real-time clock every 11 minutes.\n");
+    t.push_str("rtcsync\n");
     if s.chrony.allow.is_empty() {
         t.push_str("\n# No `allow`: this clock answers NTP for nobody. List networks in the\n# settings file's [chrony] allow to serve them.\n");
     } else {
@@ -250,6 +256,20 @@ mod tests {
         assert!(c.contains("refclock PHC eth1 poll 0 dpoll -2 tai prefer\n"));
         assert!(c.contains("pool pool.ntp.org iburst\n"));
         assert!(!c.contains("\nallow "));
+        assert!(c.contains("\nrtcsync\n"));
+    }
+
+    #[test]
+    fn chrony_takes_a_phc_device_path() {
+        // chrony before 4.7 opens the parameter as a file: an interface
+        // name there stops chronyd.
+        let s = Settings::parse(
+            "profile = \"timehat\"\ninterface = \"eth1\"\n[chrony]\nphc = \"/dev/ptp-eth1\"\n",
+        )
+        .unwrap();
+        assert!(chrony(&s).contains("refclock PHC /dev/ptp-eth1 poll 0 dpoll -2 tai prefer\n"));
+        // ptp4l and ts2phc keep the interface name.
+        assert!(ptp4l(&s).contains("\n[eth1]\n"));
     }
 
     #[test]

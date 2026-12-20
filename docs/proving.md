@@ -24,15 +24,16 @@ class 248.
    line a second. Lines present: the pulse arrives. No lines, or
    "Operation not supported": the driver or the pin (fix it before going
    on).
-4. If ts2phc does not set the card's pin itself, set it to external
-   timestamp input before ts2phc starts (an `ExecStartPre` in a drop-in for
-   `anyway-ts2phc.service`), with linuxptp's `testptp -d /dev/ptpN -L
-   <pin>,1` or the card's documentation. UNVERIFIED whether the i226 needs
-   it.
+4. ts2phc sets the card's pin to external timestamp input itself
+   (`ts2phc.pin_index`; the TimeHAT project's own test runs ts2phc the same
+   way). No NMEA, or only garbage: check the receiver's speed
+   (`gnss.baud`). With glibc 2.42 or later ts2phc cannot set a serial
+   port's speed (the TimeHAT project's NixOS notes; Debian 13 has 2.41).
 5. `sudo anyway-clock status`: `Honest    locked to GNSS`.
 6. The receiver's pulse width equals `gnss.pulse_width_ns` in clock.toml.
-   The i226 stamps both edges and ts2phc keeps the one the width says is
-   leading: a wrong width shows as offsets near half a second, or flapping.
+   The stock igc stamps both edges and ts2phc keeps the one the width says
+   is leading: a wrong width shows as offsets near half a second, or
+   flapping. The TimeHAT's patched igc passes the rising edge only.
 
 Pass: locked for 30 minutes, no `s0`/`s1` after the first minute.
 
