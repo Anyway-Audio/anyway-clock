@@ -1,0 +1,46 @@
+sending: GET PARENT_DATA_SET
+	0a0000.fffe.000001-0 seq 0 RESPONSE MANAGEMENT PARENT_DATA_SET 
+		parentPortIdentity                    0a0000.fffe.000001-0
+		parentStats                           0
+		observedParentOffsetScaledLogVariance 0xffff
+		observedParentClockPhaseChangeRate    0x7fffffff
+		grandmasterPriority1                  128
+		gm.ClockClass                         6
+		gm.ClockAccuracy                      0x21
+		gm.OffsetScaledLogVariance            0xffff
+		grandmasterPriority2                  128
+		grandmasterIdentity                   0a0000.fffe.000001
+sending: GET TIME_STATUS_NP
+	0a0000.fffe.000001-0 seq 0 RESPONSE MANAGEMENT TIME_STATUS_NP 
+		master_offset              0
+		ingress_time               0
+		cumulativeScaledRateOffset +0.000000000
+		scaledLastGmPhaseChange    0
+		gmTimeBaseIndicator        0
+		lastGmPhaseChange          0x0000'0000000000000000.0000
+		gmPresent                  false
+		gmIdentity                 0a0000.fffe.000001
+sending: GET PORT_DATA_SET
+	0a0000.fffe.000001-1 seq 0 RESPONSE MANAGEMENT PORT_DATA_SET 
+		portIdentity            0a0000.fffe.000001-1
+		portState               MASTER
+		logMinDelayReqInterval  0
+		peerMeanPathDelay       0
+		logAnnounceInterval     0
+		announceReceiptTimeout  3
+		logSyncInterval         -3
+		delayMechanism          1
+		logMinPdelayReqInterval 0
+		versionNumber           2
+sending: GET DEFAULT_DATA_SET
+	0a0000.fffe.000001-0 seq 0 RESPONSE MANAGEMENT DEFAULT_DATA_SET 
+		twoStepFlag             1
+		slaveOnly               0
+		numberPorts             1
+		priority1               128
+		clockClass              6
+		clockAccuracy           0x21
+		offsetScaledLogVariance 0xffff
+		priority2               128
+		clockIdentity           0a0000.fffe.000001
+		domainNumber            0

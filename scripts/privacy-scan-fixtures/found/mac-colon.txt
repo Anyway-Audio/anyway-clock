@@ -1,0 +1,2 @@
+expect: MAC address
+ether 3c:22:fb:9a:41:7e

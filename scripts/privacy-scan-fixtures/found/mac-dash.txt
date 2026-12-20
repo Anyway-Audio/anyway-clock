@@ -1,0 +1,2 @@
+expect: MAC address
+hardware 3C-22-FB-9A-41-7E

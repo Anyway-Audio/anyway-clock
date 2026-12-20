@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+
+name: Bug report
+description: Something in the `anyway-clock` program or its library does not work as its docs say.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you. Before pasting anything: pmc and chrony output holds clock
+        identities (often made from a network card's hardware address),
+        addresses and host names. Replace what you do not want public, for
+        example with 192.0.2.x and `0a0000.fffe.000001`; say that you did,
+        and keep it consistent.
+        Security problems: report them privately instead (see SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: "`anyway-clock version`, or `git rev-parse --short HEAD`."
+      placeholder: anyway-clock 0.1.0-alpha.1, or commit 1a2b3c4
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System and hardware
+      description: The board and HAT, the OS and kernel (`uname -r`), and the linuxptp, chrony and gpsd versions (`ptp4l -v`, `chronyc -v`, `gpsd -V`).
+      placeholder: Raspberry Pi 5 + TimeHAT, Debian 13, 6.18, linuxptp 4.2, chrony 4.6.1
+    validations:
+      required: true
+  - type: textarea
+    id: settings
+    attributes:
+      label: Settings file
+      description: Your clock.toml, redacted as above.
+      render: toml
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: What you ran, and its output
+      description: The exact command and its output, redacted as above. For `status`, the whole summary.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected, and what happened
+    validations:
+      required: true
+  - type: checkboxes
+    id: redacted
+    attributes:
+      label: Private detail
+      options:
+        - label: I have REMOVED the addresses, host names and clock identities from everything above.
+          required: true

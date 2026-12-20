@@ -1,0 +1,84 @@
+# Getting started
+
+From a fresh Raspberry Pi OS (Debian 13) to a grandmaster that reports
+honestly. Commands run on the Pi.
+
+## 1. Packages
+
+```sh
+sudo apt install linuxptp chrony ethtool
+```
+
+gpsd is optional: on the timehat profile ts2phc reads the receiver itself.
+
+## 2. The TimeHAT (timehat profile only)
+
+- Fit the HAT and the GNSS module; antenna with sky view; the i226 port to
+  a 1 Gb/s switch port.
+- The i226 needs a patched `igc` driver to take the pulse. The TimeHAT
+  project publishes one per kernel series. Pick the one for `uname -r`,
+  check its hash, build it with DKMS. A kernel update needs a matching
+  rebuild.
+- Enable the HAT's PCIe link and UART as its documentation says.
+- Check: `ethtool -T <i226 interface>` lists hardware-transmit,
+  hardware-receive and a PTP hardware clock.
+
+## 3. anyway-clock
+
+```sh
+cargo build --release
+sudo install -m 755 target/release/anyway-clock /usr/local/bin/
+sudo install -D -m 644 examples/timehat.toml /etc/anyway-clock/clock.toml
+```
+
+Edit `/etc/anyway-clock/clock.toml`: `interface`, `domain`, and under
+`[gnss]` the serial port, baud and pulse width of your receiver. Leave the
+oscillator figures out unless you have them from a data sheet or a
+measurement.
+
+## 4. Configs
+
+```sh
+anyway-clock config                       # read them
+sudo anyway-clock config --out /etc/anyway-clock
+```
+
+Point chrony at the rendered file, for example by linking it into
+`/etc/chrony/conf.d/` or replacing `/etc/chrony/chrony.conf`.
+
+## 5. Services
+
+```sh
+sudo install -m 644 contrib/systemd/*.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now anyway-ts2phc anyway-ptp4l anyway-clock
+sudo systemctl restart chrony
+```
+
+plain-pi: skip `anyway-ts2phc`.
+
+## 6. Check
+
+```sh
+sudo anyway-clock status
+```
+
+`Honest` says what the clock can show; the `quality` line says whether
+ptp4l announces it. With GNSS locked and `serve --apply-quality` running:
+class 6, accuracy 0x21.
+
+## 7. Pin it (optional)
+
+```sh
+sudo anyway-clock pin primary
+```
+
+Takes priority1 1 once locked. `pin backup` for 2, `pin auto` to return to
+128.
+
+## 8. Metrics (optional)
+
+Add `--metrics <the Pi's address>:9101` to `ExecStart` in
+`/etc/systemd/system/anyway-clock.service`, then
+`sudo systemctl daemon-reload && sudo systemctl restart anyway-clock`.
+See [metrics.md](metrics.md).

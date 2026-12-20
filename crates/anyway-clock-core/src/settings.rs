@@ -1,0 +1,544 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
+
+//! The settings file: one small TOML file from which every config is
+//! rendered and every check reads its limits.
+//!
+//! ```toml
+//! profile = "timehat"        # or "plain-pi"
+//! interface = "eth1"         # the PTP port
+//!
+//! [oscillator]
+//! kind = "tcxo"
+//! ```
+//!
+//! Everything else has a default; `examples/` has both profiles in full.
+
+use std::fmt;
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use crate::quality::{Oscillator, OscillatorKind, Policy};
+
+/// The hardware this clock runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum Profile {
+    /// A Raspberry Pi 5 with a TimeHAT: an Intel i226 port with its own
+    /// clock (PHC), a GNSS receiver whose pulse reaches the i226, a TCXO.
+    #[serde(rename = "timehat")]
+    TimeHat,
+    /// A Raspberry Pi on its own port: hardware timestamps on the built-in
+    /// port's clock, no GNSS, a plain crystal.
+    #[serde(rename = "plain-pi")]
+    PlainPi,
+}
+
+impl Profile {
+    /// Its name, as in the settings file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Profile::TimeHat => "timehat",
+            Profile::PlainPi => "plain-pi",
+        }
+    }
+
+    /// Whether it has a GNSS receiver.
+    pub fn has_gnss(self) -> bool {
+        matches!(self, Profile::TimeHat)
+    }
+}
+
+/// The PTP message rates (each a log2 of seconds) and the default domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum Timing {
+    /// Announce 1/s, Sync 8/s, Delay_Req 8/s, receipt timeout 3: inside
+    /// the ranges of both the AES67 media profile (AES67-2023 A.2.2) and
+    /// SMPTE ST 2059-2:2021 (6.5), as AES-R16-2021 5.3.2 recommends for a
+    /// mixed network. Domain 0.
+    #[serde(rename = "media")]
+    Media,
+    /// The AES67 media profile's defaults (AES67-2023 A.2.2): announce
+    /// every 2 s, Sync 8/s, Delay_Req 1/s, domain 0.
+    #[serde(rename = "aes67")]
+    Aes67,
+    /// SMPTE ST 2059-2:2021's defaults (6.5): announce 1/s, Sync 8/s,
+    /// Delay_Req 8/s, domain 127.
+    #[serde(rename = "st2059-2")]
+    St2059,
+}
+
+/// The rates of a timing set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rates {
+    /// logAnnounceInterval
+    pub log_announce: i8,
+    /// logSyncInterval
+    pub log_sync: i8,
+    /// logMinDelayReqInterval
+    pub log_delay_req: i8,
+    /// announceReceiptTimeout
+    pub announce_receipt_timeout: u8,
+    /// The domain when none is set.
+    pub default_domain: u8,
+}
+
+impl Timing {
+    /// Its rates.
+    pub fn rates(self) -> Rates {
+        match self {
+            Timing::Media => Rates {
+                log_announce: 0,
+                log_sync: -3,
+                log_delay_req: -3,
+                announce_receipt_timeout: 3,
+                default_domain: 0,
+            },
+            Timing::Aes67 => Rates {
+                log_announce: 1,
+                log_sync: -3,
+                log_delay_req: 0,
+                announce_receipt_timeout: 3,
+                default_domain: 0,
+            },
+            Timing::St2059 => Rates {
+                log_announce: 0,
+                log_sync: -3,
+                log_delay_req: -3,
+                announce_receipt_timeout: 3,
+                default_domain: 127,
+            },
+        }
+    }
+
+    /// Its name, as in the settings file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Timing::Media => "media",
+            Timing::Aes67 => "aes67",
+            Timing::St2059 => "st2059-2",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    profile: Profile,
+    interface: String,
+    #[serde(default)]
+    domain: Option<u8>,
+    #[serde(default)]
+    timing: Option<Timing>,
+    #[serde(default)]
+    priority1: Option<u8>,
+    #[serde(default)]
+    priority2: Option<u8>,
+    #[serde(default)]
+    dscp: Option<u8>,
+    #[serde(default)]
+    oscillator: Option<OscillatorFile>,
+    #[serde(default)]
+    gnss: Option<GnssFile>,
+    #[serde(default)]
+    chrony: Option<ChronyFile>,
+    #[serde(default)]
+    linuxptp: Option<LinuxptpFile>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OscillatorFile {
+    kind: Option<OscillatorKind>,
+    adev: Option<f64>,
+    adev_tau: Option<f64>,
+    timestamp_noise_ns: Option<f64>,
+    holdover_drift_ppb: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GnssFile {
+    tty: Option<String>,
+    baud: Option<u32>,
+    pps_pin: Option<u32>,
+    pps_channel: Option<u32>,
+    pulse_width_ns: Option<u64>,
+    correction_ns: Option<i64>,
+    lock_limit_ns: Option<u64>,
+    holdover_s: Option<u64>,
+    leapfile: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChronyFile {
+    servers: Option<Vec<String>>,
+    allow: Option<Vec<String>>,
+    leapsectz: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LinuxptpFile {
+    uds: Option<String>,
+    uds_ro: Option<String>,
+    pmc: Option<String>,
+    ts2phc_unit: Option<String>,
+}
+
+/// The GNSS receiver and the pulse path to the network card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gnss {
+    /// The receiver's serial port (ts2phc reads its NMEA sentences).
+    pub tty: String,
+    /// Its baud rate.
+    pub baud: u32,
+    /// The network card's pin that takes the pulse (SDP index).
+    pub pps_pin: u32,
+    /// The external-timestamp channel of that pin.
+    pub pps_channel: u32,
+    /// The pulse's width, nanoseconds (the card stamps both edges; the
+    /// width tells ts2phc which is the leading one).
+    pub pulse_width_ns: u64,
+    /// Added to every pulse timestamp: antenna, cable and receiver delay.
+    pub correction_ns: i64,
+    /// The leap-seconds file.
+    pub leapfile: String,
+}
+
+/// chrony's part: the system clock and NTP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chrony {
+    /// NTP servers or pools, `pool` lines when the name says "pool".
+    pub servers: Vec<String>,
+    /// Networks that may ask this clock for NTP time (none by default).
+    pub allow: Vec<String>,
+    /// The time zone file chrony reads leap seconds from.
+    pub leapsectz: String,
+}
+
+/// Where linuxptp is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Linuxptp {
+    /// ptp4l's read-write socket (SETs, root).
+    pub uds: String,
+    /// ptp4l's read-only socket (GETs, any user).
+    pub uds_ro: String,
+    /// The pmc program.
+    pub pmc: String,
+    /// The systemd unit ts2phc runs as.
+    pub ts2phc_unit: String,
+}
+
+/// Every setting, defaults filled in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settings {
+    /// The hardware.
+    pub profile: Profile,
+    /// The PTP network interface.
+    pub interface: String,
+    /// The PTP domain.
+    pub domain: u8,
+    /// The timing set.
+    pub timing: Timing,
+    /// priority1 when the clock is not pinned.
+    pub priority1: u8,
+    /// priority2.
+    pub priority2: u8,
+    /// DSCP of every PTP message (AES67-2023 Table 1: EF, 46).
+    pub dscp: u8,
+    /// The oscillator.
+    pub oscillator: Oscillator,
+    /// Lock limit and holdover.
+    pub policy: Policy,
+    /// The receiver (TimeHAT profile only).
+    pub gnss: Option<Gnss>,
+    /// chrony.
+    pub chrony: Chrony,
+    /// linuxptp's paths.
+    pub linuxptp: Linuxptp,
+}
+
+/// A settings file that cannot be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Error(pub String);
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// The automatic priority1 for an oscillator kind.
+///
+/// A TCXO or OCXO appliance announces 128, the default of IEEE 1588-2019's
+/// default profiles and of AES67-2023 A.2.2: with or without GNSS lock it is
+/// a better clock than a crystal one, so it outranks devices that announce
+/// 249 or 250 (the owner's ruling for the TimeHAT appliance). A plain
+/// crystal is a computer's clock: it takes Anyway's automatic band, 250, and
+/// leads only when nothing better is heard. Either is overridden by
+/// `priority1` in the file.
+pub fn automatic_priority1(kind: OscillatorKind) -> u8 {
+    match kind {
+        OscillatorKind::Tcxo | OscillatorKind::Ocxo => 128,
+        OscillatorKind::Xo => 250,
+    }
+}
+
+fn check_name(what: &str, v: &str) -> Result<(), Error> {
+    let ok = !v.is_empty()
+        && v.len() <= 255
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-:@".contains(c));
+    if ok {
+        Ok(())
+    } else {
+        Err(Error(format!(
+            "{what} {v:?}: use letters, digits and / . _ - : @ only"
+        )))
+    }
+}
+
+impl Settings {
+    /// Reads and checks a settings file's text.
+    pub fn parse(text: &str) -> Result<Settings, Error> {
+        let f: File = toml::from_str(text).map_err(|e| Error(e.to_string()))?;
+        check_name("interface", &f.interface)?;
+        if f.interface.len() > 15 || f.interface.contains('/') {
+            return Err(Error(format!(
+                "interface {:?}: not an interface name",
+                f.interface
+            )));
+        }
+        let timing = f.timing.unwrap_or(Timing::Media);
+        let domain = f.domain.unwrap_or(timing.rates().default_domain);
+        if domain > 127 {
+            return Err(Error(format!(
+                "domain {domain}: AES67 and ST 2059-2 allow 0 to 127"
+            )));
+        }
+        let o = f.oscillator.unwrap_or(OscillatorFile {
+            kind: None,
+            adev: None,
+            adev_tau: None,
+            timestamp_noise_ns: None,
+            holdover_drift_ppb: None,
+        });
+        let default_kind = match f.profile {
+            Profile::TimeHat => OscillatorKind::Tcxo,
+            Profile::PlainPi => OscillatorKind::Xo,
+        };
+        let oscillator = Oscillator {
+            kind: o.kind.unwrap_or(default_kind),
+            adev: o.adev,
+            adev_tau: o.adev_tau.unwrap_or(1.0),
+            timestamp_noise_ns: o.timestamp_noise_ns,
+            holdover_drift_ppb: o.holdover_drift_ppb,
+        };
+        // (name, value, zero allowed)
+        for (name, v, zero_ok) in [
+            ("oscillator.adev", oscillator.adev, false),
+            ("oscillator.adev_tau", Some(oscillator.adev_tau), false),
+            (
+                "oscillator.timestamp_noise_ns",
+                oscillator.timestamp_noise_ns,
+                true,
+            ),
+            (
+                "oscillator.holdover_drift_ppb",
+                oscillator.holdover_drift_ppb,
+                true,
+            ),
+        ] {
+            if let Some(v) = v {
+                if !v.is_finite() || v < 0.0 || (v == 0.0 && !zero_ok) {
+                    return Err(Error(format!("{name} {v}: must be a positive number")));
+                }
+            }
+        }
+        let priority1 = f
+            .priority1
+            .unwrap_or_else(|| automatic_priority1(oscillator.kind));
+        if priority1 <= 2 {
+            return Err(Error(format!(
+                "priority1 {priority1}: 0 is left for a person, 1 and 2 are the pinned primary and backup (`anyway-clock pin`); the automatic value must be 3 or more"
+            )));
+        }
+        let g = f.gnss;
+        if !f.profile.has_gnss() && g.is_some() {
+            return Err(Error(
+                "[gnss] is for the timehat profile; plain-pi has no receiver".into(),
+            ));
+        }
+        let g = g.unwrap_or(GnssFile {
+            tty: None,
+            baud: None,
+            pps_pin: None,
+            pps_channel: None,
+            pulse_width_ns: None,
+            correction_ns: None,
+            lock_limit_ns: None,
+            holdover_s: None,
+            leapfile: None,
+        });
+        let policy = Policy {
+            lock_limit_ns: g.lock_limit_ns.unwrap_or(100),
+            holdover: Duration::from_secs(g.holdover_s.unwrap_or(300)),
+        };
+        let gnss = if f.profile.has_gnss() {
+            let gnss = Gnss {
+                tty: g.tty.unwrap_or_else(|| "/dev/ttyAMA0".into()),
+                baud: g.baud.unwrap_or(38400),
+                pps_pin: g.pps_pin.unwrap_or(2),
+                pps_channel: g.pps_channel.unwrap_or(0),
+                pulse_width_ns: g.pulse_width_ns.unwrap_or(100_000_000),
+                correction_ns: g.correction_ns.unwrap_or(0),
+                leapfile: g
+                    .leapfile
+                    .unwrap_or_else(|| "/usr/share/zoneinfo/leap-seconds.list".into()),
+            };
+            check_name("gnss.tty", &gnss.tty)?;
+            check_name("gnss.leapfile", &gnss.leapfile)?;
+            if gnss.pulse_width_ns == 0 || gnss.pulse_width_ns >= 1_000_000_000 {
+                return Err(Error("gnss.pulse_width_ns: between 1 and 999999999".into()));
+            }
+            Some(gnss)
+        } else {
+            None
+        };
+        let c = f.chrony.unwrap_or(ChronyFile {
+            servers: None,
+            allow: None,
+            leapsectz: None,
+        });
+        let chrony = Chrony {
+            servers: c.servers.unwrap_or_else(|| vec!["pool.ntp.org".into()]),
+            allow: c.allow.unwrap_or_default(),
+            leapsectz: c.leapsectz.unwrap_or_else(|| "right/UTC".into()),
+        };
+        for s in chrony.servers.iter().chain(chrony.allow.iter()) {
+            check_name("chrony entry", s)?;
+        }
+        check_name("chrony.leapsectz", &chrony.leapsectz)?;
+        let l = f.linuxptp.unwrap_or(LinuxptpFile {
+            uds: None,
+            uds_ro: None,
+            pmc: None,
+            ts2phc_unit: None,
+        });
+        let linuxptp = Linuxptp {
+            uds: l.uds.unwrap_or_else(|| "/var/run/ptp4l".into()),
+            uds_ro: l.uds_ro.unwrap_or_else(|| "/var/run/ptp4l-ro".into()),
+            pmc: l.pmc.unwrap_or_else(|| "pmc".into()),
+            ts2phc_unit: l.ts2phc_unit.unwrap_or_else(|| "anyway-ts2phc".into()),
+        };
+        check_name("linuxptp.uds", &linuxptp.uds)?;
+        check_name("linuxptp.uds_ro", &linuxptp.uds_ro)?;
+        let dscp = f.dscp.unwrap_or(46);
+        if dscp > 63 {
+            return Err(Error(format!("dscp {dscp}: 0 to 63")));
+        }
+        Ok(Settings {
+            profile: f.profile,
+            interface: f.interface,
+            domain,
+            timing,
+            priority1,
+            priority2: f.priority2.unwrap_or(128),
+            dscp,
+            oscillator,
+            policy,
+            gnss,
+            chrony,
+            linuxptp,
+        })
+    }
+
+    /// Reads and checks a settings file.
+    pub fn load(path: &std::path::Path) -> Result<Settings, Error> {
+        let text =
+            std::fs::read_to_string(path).map_err(|e| Error(format!("{}: {e}", path.display())))?;
+        Settings::parse(&text).map_err(|e| Error(format!("{}: {e}", path.display())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_smallest_timehat_file_and_its_defaults() {
+        let s = Settings::parse("profile = \"timehat\"\ninterface = \"eth1\"\n").unwrap();
+        assert_eq!(s.profile, Profile::TimeHat);
+        assert_eq!(s.domain, 0);
+        assert_eq!(s.timing, Timing::Media);
+        assert_eq!(s.priority1, 128);
+        assert_eq!(s.priority2, 128);
+        assert_eq!(s.dscp, 46);
+        assert_eq!(s.oscillator.kind, OscillatorKind::Tcxo);
+        assert_eq!(s.oscillator.adev, None);
+        assert_eq!(s.policy.lock_limit_ns, 100);
+        assert_eq!(s.policy.holdover, Duration::from_secs(300));
+        let g = s.gnss.unwrap();
+        assert_eq!(g.baud, 38400);
+        assert_eq!(g.pps_pin, 2);
+        assert_eq!(s.chrony.servers, vec!["pool.ntp.org".to_string()]);
+        assert!(s.chrony.allow.is_empty());
+        assert_eq!(s.linuxptp.uds_ro, "/var/run/ptp4l-ro");
+    }
+
+    #[test]
+    fn a_plain_pi_takes_the_automatic_band() {
+        let s = Settings::parse("profile = \"plain-pi\"\ninterface = \"eth0\"\n").unwrap();
+        assert_eq!(s.oscillator.kind, OscillatorKind::Xo);
+        assert_eq!(s.priority1, 250);
+        assert!(s.gnss.is_none());
+        let s = Settings::parse("profile = \"plain-pi\"\ninterface = \"eth0\"\npriority1 = 128\n")
+            .unwrap();
+        assert_eq!(s.priority1, 128);
+    }
+
+    #[test]
+    fn the_st2059_timing_moves_the_default_domain() {
+        let s =
+            Settings::parse("profile = \"timehat\"\ninterface = \"eth1\"\ntiming = \"st2059-2\"\n")
+                .unwrap();
+        assert_eq!(s.domain, 127);
+        let s = Settings::parse(
+            "profile = \"timehat\"\ninterface = \"eth1\"\ntiming = \"st2059-2\"\ndomain = 3\n",
+        )
+        .unwrap();
+        assert_eq!(s.domain, 3);
+    }
+
+    #[test]
+    fn refusals() {
+        let base = "profile = \"timehat\"\ninterface = \"eth1\"\n";
+        for extra in [
+            "domain = 128\n",
+            "priority1 = 1\n",
+            "priority1 = 0\n",
+            "dscp = 64\n",
+            "colour = \"red\"\n",
+            "[oscillator]\nadev = -1.0\n",
+            "[oscillator]\nkind = \"rubidium\"\n",
+            "[gnss]\npulse_width_ns = 0\n",
+            "[gnss]\ntty = \"/dev/tty AMA0\"\n",
+            "[chrony]\nallow = [\"10.0.0.0/8\\nrogue\"]\n",
+        ] {
+            assert!(
+                Settings::parse(&format!("{base}{extra}")).is_err(),
+                "accepted {extra:?}"
+            );
+        }
+        assert!(Settings::parse("profile = \"timehat\"\n").is_err());
+        assert!(Settings::parse("profile = \"timehat\"\ninterface = \"a/b\"\n").is_err());
+        assert!(Settings::parse(
+            "profile = \"plain-pi\"\ninterface = \"eth0\"\n[gnss]\nbaud = 9600\n"
+        )
+        .is_err());
+    }
+}

@@ -1,0 +1,2 @@
+expect: EUI-64 clock identity
+clockIdentity 3c22fb.fffe.9a417e

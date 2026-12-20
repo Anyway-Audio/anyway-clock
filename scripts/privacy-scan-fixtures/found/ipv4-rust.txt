@@ -1,0 +1,2 @@
+expect: private IPv4 address
+let a = Ipv4Addr::new(192, 168, 4, 7);

@@ -1,0 +1,13 @@
+sending: SET GRANDMASTER_SETTINGS_NP
+	000000.fffe.000000-0 seq 0 RESPONSE MANAGEMENT GRANDMASTER_SETTINGS_NP 
+		clockClass              6
+		clockAccuracy           0x21
+		offsetScaledLogVariance 0x3bfa
+		currentUtcOffset        37
+		leap61                  0
+		leap59                  0
+		currentUtcOffsetValid   1
+		ptpTimescale            1
+		timeTraceable           1
+		frequencyTraceable      1
+		timeSource              0x20

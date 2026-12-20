@@ -1,0 +1,48 @@
+# anyway-clock settings: a Raspberry Pi 5 with a TimeHAT (Intel i226, GNSS,
+# TCXO). Every key but `profile` and `interface` has a default; the values
+# below are the defaults unless a comment says otherwise.
+
+profile = "timehat"
+# The i226 port. Find it with `ethtool -i <name>` (driver igc).
+interface = "eth1"
+
+# "media": announce 1/s, sync 8/s, delay request 8/s; inside the AES67 and
+# ST 2059-2 ranges. "aes67" and "st2059-2" give those profiles' defaults.
+timing = "media"
+# Pick the domain your followers use. ST 2059-2 defaults to 127.
+domain = 0
+# 128 for a TCXO or OCXO, 250 for a plain crystal. 1 and 2 are kept for
+# `anyway-clock pin`; 0 is left for a person.
+priority1 = 128
+priority2 = 128
+
+[oscillator]
+kind = "tcxo"
+# Stability, from the oscillator's data sheet or a measurement. Left out,
+# the clock announces offsetScaledLogVariance 0xFFFF ("not computed") and
+# an unknown accuracy in holdover, rather than a guess. Not defaults:
+# adev = 1e-10              # Allan deviation at adev_tau
+# adev_tau = 1.0            # seconds
+# timestamp_noise_ns = 8.0  # RMS
+# holdover_drift_ppb = 50.0 # worst-case frequency error once GNSS is lost
+
+[gnss]
+# The receiver's serial port and speed. Check both on your unit.
+tty = "/dev/ttyAMA0"
+baud = 38400
+# The i226 pin that takes the pulse, and its timestamp channel.
+pps_pin = 2
+pps_channel = 0
+# Must equal the receiver's pulse width: the i226 stamps both edges.
+pulse_width_ns = 100000000
+# Antenna cable and receiver delay, added to each pulse timestamp.
+correction_ns = 0
+# Locked: ts2phc's servo locked and its offset within this bound.
+lock_limit_ns = 100
+# How long class 7 (holdover) may be announced after GNSS is lost.
+holdover_s = 300
+
+[chrony]
+servers = ["pool.ntp.org"]
+# Networks that may ask this clock for NTP time. None by default.
+allow = []

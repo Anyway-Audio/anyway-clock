@@ -1,0 +1,2 @@
+expect: private IPv4 address
+a device that fell back to 169.254.37.201

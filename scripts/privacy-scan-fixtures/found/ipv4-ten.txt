@@ -1,0 +1,2 @@
+expect: private IPv4 address
+o=- 1 1 IN IP4 10.20.30.40

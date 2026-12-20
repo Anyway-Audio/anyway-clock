@@ -1,0 +1,4 @@
+{"class":"VERSION","release":"3.25","rev":"3.25","proto_major":3,"proto_minor":15}
+{"class":"DEVICES","devices":[{"class":"DEVICE","path":"/dev/ttyAMA0","driver":"u-blox","flags":1,"bps":38400}]}
+{"class":"SKY","device":"/dev/ttyAMA0","satellites":[{"PRN":3,"used":false,"ss":21.0},{"PRN":8,"used":true,"ss":33.0}]}
+{"class":"TPV","device":"/dev/ttyAMA0","mode":1}

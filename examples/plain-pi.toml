@@ -1,0 +1,14 @@
+# anyway-clock settings: a Raspberry Pi on its own Ethernet port. No GNSS,
+# a plain crystal: it takes Anyway's automatic priority1 band (250) and
+# leads only when no better clock is heard.
+
+profile = "plain-pi"
+interface = "eth0"
+timing = "media"
+
+[oscillator]
+kind = "xo"
+
+[chrony]
+servers = ["pool.ntp.org"]
+allow = ["192.0.2.0/24"]

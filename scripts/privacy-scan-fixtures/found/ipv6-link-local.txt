@@ -1,0 +1,2 @@
+expect: private IPv6 address
+nameserver fe80::1c2b:3aff:fe4d:5e6f%eth0

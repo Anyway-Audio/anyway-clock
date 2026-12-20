@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+
+# cargo-deny's configuration (`cargo deny check`). CI runs it with a
+# pinned cargo-deny; see CONTRIBUTING.md.
+
+[graph]
+# Anyway Clock runs on Linux (a Raspberry Pi first). Every feature.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]
+all-features = true
+
+[advisories]
+# A vulnerability fails the check (the default); so do unmaintained and
+# unsound crates anywhere in the graph, and a yanked version.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+# Each ignored advisory needs its id, a reason and an issue.
+ignore = []
+
+[licenses]
+# Every licence in Cargo.lock, each one that code under AGPL-3.0-or-later
+# (this project's licence) may be combined with. A crate under "A OR B"
+# passes when one of them is here. A new licence is added here only after
+# it is read.
+allow = [
+    "AGPL-3.0-or-later",               # this project's own crates
+    "Apache-2.0",                      # and with MIT in most crates
+    "BSD-3-Clause",
+    "MIT",
+    "Unicode-3.0",                     # unicode-ident: "(MIT OR Apache-2.0) AND Unicode-3.0"
+]
+confidence-threshold = 0.93
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# The workspace's own path dependencies carry no version (nothing is
+# published); a wildcard on a registry crate still fails.
+allow-wildcard-paths = true
+
+[sources]
+# crates.io only.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+#
+# anyway-clock serve: applies the pinned role, announces the honest quality,
+# serves /metrics. Root: SETs need ptp4l's read-write socket, and the
+# ts2phc journal needs root or the systemd-journal group.
+# Add `--metrics <address>:<port>` to serve metrics (off by default).
+[Unit]
+Description=Anyway Clock (role, honest quality, metrics)
+After=anyway-ptp4l.service
+Wants=anyway-ptp4l.service
+
+[Service]
+ExecStart=/usr/local/bin/anyway-clock serve --config /etc/anyway-clock/clock.toml --apply-quality
+Restart=always
+RestartSec=2
+StateDirectory=anyway-clock
+RuntimeDirectory=anyway-clock
+RuntimeDirectoryPreserve=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# pmc binds its own socket and ptp4l answers to that path, from outside
+# this unit's private /tmp: keep it in /run, which both see.
+Environment=XDG_RUNTIME_DIR=/run/anyway-clock
+ReadWritePaths=/run
+
+[Install]
+WantedBy=multi-user.target

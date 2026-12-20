@@ -1,0 +1,666 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
+
+//! One honest clock-quality summary from everything the clock can show:
+//! ptp4l (pmc), ts2phc (its journal), gpsd and chrony.
+
+use std::fmt::Write;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use crate::chrony::{self, Tracking};
+use crate::gpsd;
+use crate::pin::{self, Action, Lock, Role};
+use crate::pmc::{ClockQuality, Management, Snapshot};
+use crate::quality::{self, Gnss, Honest, State};
+use crate::settings::Settings;
+use crate::ts2phc::{self, Sample};
+
+/// What was read, each source on its own.
+#[derive(Debug, Clone)]
+pub struct Readings {
+    /// ptp4l's data sets.
+    pub pmc: Snapshot,
+    /// ts2phc's last servo sample (None: none in the window). Not read on
+    /// the plain profile.
+    pub ts2phc: Option<Result<Option<Sample>, String>>,
+    /// gpsd.
+    pub gpsd: Result<gpsd::Report, String>,
+    /// chrony.
+    pub chrony: Result<Tracking, String>,
+}
+
+/// Where the helper programs are, and how long each may take.
+#[derive(Debug, Clone)]
+pub struct Programs {
+    /// journalctl
+    pub journalctl: String,
+    /// chronyc
+    pub chronyc: String,
+    /// gpsd's address.
+    pub gpsd: SocketAddr,
+    /// The time limit of each.
+    pub timeout: Duration,
+}
+
+impl Default for Programs {
+    fn default() -> Self {
+        Programs {
+            journalctl: "journalctl".into(),
+            chronyc: "chronyc".into(),
+            gpsd: SocketAddr::from(([127, 0, 0, 1], 2947)),
+            timeout: Duration::from_secs(3),
+        }
+    }
+}
+
+/// Reads every source.
+pub fn read(settings: &Settings, management: &dyn Management, programs: &Programs) -> Readings {
+    let ts2phc = settings.gnss.as_ref().map(|_| {
+        ts2phc::read_journal(
+            &programs.journalctl,
+            &settings.linuxptp.ts2phc_unit,
+            Duration::from_secs(20),
+            programs.timeout,
+        )
+    });
+    Readings {
+        pmc: management.snapshot(),
+        ts2phc,
+        gpsd: gpsd::read(programs.gpsd, Duration::from_millis(1500)).map_err(|e| e.to_string()),
+        chrony: chrony::read_tracking(&programs.chronyc, programs.timeout),
+    }
+}
+
+/// How serious a finding is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    /// Fine.
+    Pass,
+    /// Degraded, or not as asked.
+    Warn,
+    /// Not serving, or announcing better than it can show.
+    Fail,
+}
+
+impl Level {
+    fn word(self) -> &'static str {
+        match self {
+            Level::Pass => "PASS",
+            Level::Warn => "WARN",
+            Level::Fail => "FAIL",
+        }
+    }
+}
+
+/// One check's result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    /// How serious.
+    pub level: Level,
+    /// What was checked.
+    pub what: &'static str,
+    /// What was found.
+    pub detail: String,
+}
+
+/// The whole assessment.
+#[derive(Debug, Clone)]
+pub struct Report {
+    /// What was read.
+    pub readings: Readings,
+    /// GNSS as judged from ts2phc.
+    pub gnss: Gnss,
+    /// The clock's state.
+    pub state: State,
+    /// What it should announce.
+    pub honest: Honest,
+    /// The role kept in the role file.
+    pub role: Role,
+    /// Whether it may take a higher rank now.
+    pub lock: Lock,
+    /// What the pin rule asks now.
+    pub action: Option<Action>,
+    /// Every check, in order.
+    pub findings: Vec<Finding>,
+}
+
+impl Report {
+    /// The worst level found.
+    pub fn level(&self) -> Level {
+        self.findings
+            .iter()
+            .map(|f| f.level)
+            .max()
+            .unwrap_or(Level::Pass)
+    }
+
+    /// The exit code: 0 pass, 1 warn, 2 fail.
+    pub fn exit_code(&self) -> i32 {
+        match self.level() {
+            Level::Pass => 0,
+            Level::Warn => 1,
+            Level::Fail => 2,
+        }
+    }
+
+    /// The quality ptp4l announces now (DEFAULT_DATA_SET), when it answers.
+    pub fn announced(&self) -> Option<ClockQuality> {
+        self.readings.pmc.default.as_ref().ok().map(|d| d.quality)
+    }
+}
+
+/// Judges GNSS from ts2phc's last sample.
+pub fn gnss(settings: &Settings, ts2phc: &Option<Result<Option<Sample>, String>>) -> Gnss {
+    match ts2phc {
+        None => Gnss::Absent,
+        Some(Err(_)) => Gnss::Unknown,
+        Some(Ok(None)) => Gnss::NoPulse,
+        Some(Ok(Some(s)))
+            if s.locked() && s.offset_ns.unsigned_abs() <= settings.policy.lock_limit_ns =>
+        {
+            Gnss::Locked {
+                offset_ns: s.offset_ns,
+            }
+        }
+        Some(Ok(Some(_))) => Gnss::Unlocked,
+    }
+}
+
+/// Compares two qualities field by field: true when `a` claims better than
+/// `b` in any field (lower is better in all three).
+pub fn overstates(a: ClockQuality, b: ClockQuality) -> bool {
+    a.class < b.class || a.accuracy < b.accuracy || a.variance < b.variance
+}
+
+/// Assesses what was read. `since_lock` is how long ago GNSS was last seen
+/// locked (kept by `anyway-clock serve`); `role` the role kept.
+pub fn assess(
+    settings: &Settings,
+    readings: Readings,
+    role: Role,
+    since_lock: Option<Duration>,
+) -> Report {
+    let gnss = gnss(settings, &readings.ts2phc);
+    let state = quality::state(gnss, since_lock, &settings.policy);
+    let honest = quality::honest(state, &settings.oscillator, &settings.policy);
+    let lock = pin::lock(&readings.pmc, state, settings.policy.lock_limit_ns);
+    let mut f = Vec::new();
+    let mut add = |level, what, detail: String| {
+        f.push(Finding {
+            level,
+            what,
+            detail,
+        })
+    };
+
+    // ptp4l
+    let pmc = &readings.pmc;
+    let mut action = None;
+    match (&pmc.port, &pmc.default) {
+        (Ok(port), Ok(d)) => {
+            use crate::pmc::PortState as P;
+            let level = match port.state {
+                P::Faulty | P::Disabled => Level::Fail,
+                P::Initializing | P::Listening | P::Uncalibrated => Level::Warn,
+                _ => Level::Pass,
+            };
+            add(level, "port", format!("{}", port.state));
+            if d.domain != settings.domain {
+                add(
+                    Level::Warn,
+                    "domain",
+                    format!(
+                        "ptp4l runs in {}, the settings say {}",
+                        d.domain, settings.domain
+                    ),
+                );
+            }
+            let r = settings.timing.rates();
+            if (
+                port.log_announce_interval,
+                port.log_sync_interval,
+                port.announce_receipt_timeout,
+            ) != (r.log_announce, r.log_sync, r.announce_receipt_timeout)
+            {
+                add(
+                    Level::Warn,
+                    "timing",
+                    format!(
+                        "announce {} sync {} timeout {}, the settings ({}) say {} {} {}",
+                        port.log_announce_interval,
+                        port.log_sync_interval,
+                        port.announce_receipt_timeout,
+                        settings.timing.name(),
+                        r.log_announce,
+                        r.log_sync,
+                        r.announce_receipt_timeout
+                    ),
+                );
+            }
+            let a = d.quality;
+            let h = honest.quality;
+            if a == h {
+                add(Level::Pass, "quality", "announced as shown".into());
+            } else if overstates(a, h) {
+                add(
+                    Level::Fail,
+                    "quality",
+                    format!(
+                        "announces {}, better than it can show ({})",
+                        quality_text(a),
+                        quality_text(h)
+                    ),
+                );
+            } else {
+                add(
+                    Level::Warn,
+                    "quality",
+                    format!(
+                        "announces {}, it can show {} (`anyway-clock serve --apply-quality` announces it)",
+                        quality_text(a),
+                        quality_text(h)
+                    ),
+                );
+            }
+            let act = pin::decide(role, settings.priority1, d.priority1, &lock);
+            match &act {
+                Action::Keep if d.priority1 == 0 && role.priority1(settings.priority1) != 0 => add(
+                    Level::Warn,
+                    "role",
+                    format!("{role}, but priority1 is 0, set by a person: left alone"),
+                ),
+                Action::Keep => add(
+                    Level::Pass,
+                    "role",
+                    format!("{role}, priority1 {}", d.priority1),
+                ),
+                Action::Set(v) => add(
+                    Level::Warn,
+                    "role",
+                    format!(
+                        "{role} wants priority1 {v}, ptp4l has {} (`anyway-clock serve` or `pin` sets it)",
+                        d.priority1
+                    ),
+                ),
+                Action::Wait { want, reason } => add(
+                    Level::Warn,
+                    "role",
+                    format!(
+                        "{role}: priority1 {} until locked, then {want} ({reason})",
+                        d.priority1
+                    ),
+                ),
+            }
+            action = Some(act);
+        }
+        (Err(e), _) | (_, Err(e)) => add(Level::Fail, "ptp4l", e.to_string()),
+    }
+
+    // GNSS
+    match gnss {
+        Gnss::Absent => {}
+        Gnss::Locked { offset_ns } => add(
+            Level::Pass,
+            "gnss",
+            format!(
+                "locked, ts2phc offset {offset_ns} ns (limit {} ns)",
+                settings.policy.lock_limit_ns
+            ),
+        ),
+        Gnss::Unlocked => add(
+            Level::Warn,
+            "gnss",
+            match &readings.ts2phc {
+                Some(Ok(Some(s))) => {
+                    format!("not locked: ts2phc s{} offset {} ns", s.state, s.offset_ns)
+                }
+                _ => "not locked".into(),
+            },
+        ),
+        Gnss::NoPulse => add(
+            Level::Warn,
+            "gnss",
+            "no pulse: no ts2phc sample in the last 20 s".into(),
+        ),
+        Gnss::Unknown => add(
+            Level::Warn,
+            "gnss",
+            match &readings.ts2phc {
+                Some(Err(e)) => format!(
+                    "cannot read ts2phc's journal ({e}); run as root or in group systemd-journal"
+                ),
+                _ => "unknown".into(),
+            },
+        ),
+    }
+    if let Ok(g) = &readings.gpsd {
+        if g.devices.unwrap_or(0) > 0 {
+            let level = if g.has_fix() {
+                Level::Pass
+            } else {
+                Level::Warn
+            };
+            add(
+                level,
+                "gpsd",
+                format!(
+                    "fix mode {}, {} of {} satellites used",
+                    g.mode.map_or("?".into(), |m| m.to_string()),
+                    g.satellites_used.map_or("?".into(), |n| n.to_string()),
+                    g.satellites_seen.map_or("?".into(), |n| n.to_string()),
+                ),
+            );
+        }
+    }
+
+    // The system clock.
+    match &readings.chrony {
+        Ok(t) if t.synchronised() => add(
+            Level::Pass,
+            "system clock",
+            format!(
+                "chrony on {}, stratum {}, offset {} (rms {})",
+                if t.reference.is_empty() {
+                    t.reference_id.as_str()
+                } else {
+                    t.reference.as_str()
+                },
+                t.stratum,
+                seconds_text(t.system_offset_s()),
+                seconds_text(t.rms_offset_s)
+            ),
+        ),
+        Ok(_) => add(
+            Level::Warn,
+            "system clock",
+            "chrony is not synchronised".into(),
+        ),
+        Err(e) => add(Level::Warn, "system clock", format!("chrony: {e}")),
+    }
+
+    Report {
+        readings,
+        gnss,
+        state,
+        honest,
+        role,
+        lock,
+        action,
+        findings: f,
+    }
+}
+
+/// TAI less UTC from a leap-seconds.list (IERS/NIST format: lines of
+/// `<NTP seconds> <TAI-UTC>`, `#` comments): the last entry's offset.
+pub fn utc_offset_from_leapfile(text: &str) -> Option<i16> {
+    text.lines()
+        .rev()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            w.next()?.parse::<u64>().ok()?;
+            w.next()?.parse::<i16>().ok()
+        })
+        .next()
+}
+
+/// "class 6, accuracy 0x21, variance 0xFFFF"
+pub fn quality_text(q: ClockQuality) -> String {
+    format!(
+        "class {}, accuracy 0x{:02X}, variance 0x{:04X}",
+        q.class, q.accuracy, q.variance
+    )
+}
+
+/// Seconds for people: "-21 ns", "191 us", "1.5 ms".
+pub fn seconds_text(s: f64) -> String {
+    let a = s.abs();
+    if a < 1e-6 {
+        format!("{:.0} ns", s * 1e9)
+    } else if a < 1e-3 {
+        format!("{:.1} us", s * 1e6)
+    } else if a < 1.0 {
+        format!("{:.2} ms", s * 1e3)
+    } else {
+        format!("{s:.3} s")
+    }
+}
+
+/// The summary, as `anyway-clock status` prints it.
+pub fn summary(settings: &Settings, r: &Report) -> String {
+    let mut t = String::new();
+    let _ = writeln!(
+        t,
+        "anyway-clock  profile {}  interface {}  domain {}",
+        settings.profile.name(),
+        settings.interface,
+        settings.domain
+    );
+    let pmc = &r.readings.pmc;
+    if let (Ok(port), Ok(d)) = (&pmc.port, &pmc.default) {
+        let who = match (pmc.leading(), &pmc.parent) {
+            (Some(true), _) => "leading".to_string(),
+            (Some(false), Ok(p)) => format!(
+                "following a clock at priority1 {}, {}",
+                p.gm_priority1,
+                quality_text(p.gm_quality)
+            ),
+            _ => "leader unknown".into(),
+        };
+        let _ = writeln!(t, "PTP       port {}, {who}", port.state);
+        let _ = writeln!(
+            t,
+            "Announces priority1 {} priority2 {}, {}",
+            d.priority1,
+            d.priority2,
+            quality_text(d.quality)
+        );
+    }
+    let h = r.honest.quality;
+    let _ = writeln!(t, "Honest    {}: {}", r.state, quality_text(h));
+    let _ = writeln!(
+        t,
+        "          class {}: {}; accuracy {}; variance {}",
+        h.class,
+        quality::class_text(h.class),
+        quality::accuracy_text(h.accuracy),
+        if h.variance == quality::VARIANCE_UNKNOWN {
+            "not computed (no oscillator stability stated)".to_string()
+        } else {
+            format!(
+                "from the {} stated in the settings",
+                settings.oscillator.kind.name()
+            )
+        }
+    );
+    let _ = writeln!(
+        t,
+        "Role      {} (lock for a pin: {})",
+        r.role, r.lock.reason
+    );
+    t.push('\n');
+    for f in &r.findings {
+        let _ = writeln!(t, "{:<5} {:<13} {}", f.level.word(), f.what, f.detail);
+    }
+    t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pmc::{parse, Error as PmcError};
+
+    fn fixture(name: &str) -> String {
+        std::fs::read_to_string(format!(
+            "{}/tests/fixtures/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
+    }
+
+    fn settings(profile: &str) -> Settings {
+        Settings::parse(&format!(
+            "profile = \"{profile}\"\ninterface = \"eth1\"\ndomain = 110\n"
+        ))
+        .unwrap()
+    }
+
+    fn readings(pmc: &str, ts2phc: &str) -> Readings {
+        Readings {
+            pmc: Snapshot::from_reply(&parse(&fixture(pmc))),
+            ts2phc: Some(Ok(ts2phc::last_sample(&fixture(ts2phc)))),
+            gpsd: Ok(gpsd::parse(&fixture("gpsd-no-device.jsonl"))),
+            chrony: Ok(chrony::parse_tracking(&fixture("chronyc-tracking-phc.csv")).unwrap()),
+        }
+    }
+
+    fn finding<'a>(r: &'a Report, what: &str) -> &'a Finding {
+        r.findings.iter().find(|f| f.what == what).unwrap()
+    }
+
+    #[test]
+    fn locked_but_still_announcing_248_is_a_warning_with_the_honest_figures() {
+        let s = settings("timehat");
+        let r = assess(
+            &s,
+            readings("pmc-leading.txt", "ts2phc-journal.txt"),
+            Role::Auto,
+            None,
+        );
+        assert_eq!(r.gnss, Gnss::Locked { offset_ns: 3 });
+        assert_eq!(r.state, State::Locked);
+        assert_eq!(r.honest.quality.class, 6);
+        let q = finding(&r, "quality");
+        assert_eq!(q.level, Level::Warn);
+        assert!(
+            q.detail.contains("it can show class 6, accuracy 0x21"),
+            "{}",
+            q.detail
+        );
+        assert_eq!(finding(&r, "port").level, Level::Pass);
+        assert_eq!(finding(&r, "gnss").level, Level::Pass);
+        assert_eq!(finding(&r, "role").level, Level::Pass);
+        assert_eq!(r.exit_code(), 1);
+        let text = summary(&s, &r);
+        assert!(text.contains("PTP       port master, leading\n"), "{text}");
+        assert!(
+            text.contains("Honest    locked to GNSS: class 6, accuracy 0x21, variance 0xFFFF\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn announcing_a_lock_it_does_not_have_fails() {
+        let s = settings("timehat");
+        let mut rd = readings("pmc-leading-gnss.txt", "ts2phc-journal-unlocked.txt");
+        // pmc-leading-gnss runs in domain 0; keep this test about quality.
+        if let Ok(d) = rd.pmc.default.as_mut() {
+            d.domain = 110;
+        }
+        let r = assess(&s, rd, Role::Auto, None);
+        assert_eq!(r.gnss, Gnss::Unlocked);
+        assert_eq!(r.state, State::FreeRunning);
+        let q = finding(&r, "quality");
+        assert_eq!(q.level, Level::Fail, "{q:?}");
+        assert!(q.detail.contains("better than it can show"));
+        assert_eq!(r.exit_code(), 2);
+    }
+
+    #[test]
+    fn holdover_is_honest_about_its_time() {
+        let s = settings("timehat");
+        let mut rd = readings("pmc-leading.txt", "ts2phc-journal.txt");
+        rd.ts2phc = Some(Ok(None));
+        let r = assess(&s, rd, Role::Auto, Some(Duration::from_secs(30)));
+        assert_eq!(r.gnss, Gnss::NoPulse);
+        assert_eq!(r.state, State::Holdover(Duration::from_secs(30)));
+        assert_eq!(r.honest.quality.class, 7);
+        assert_eq!(r.honest.quality.accuracy, 0xFE);
+    }
+
+    #[test]
+    fn a_plain_pi_at_248_is_honest_and_passes() {
+        let s = Settings::parse(
+            "profile = \"plain-pi\"\ninterface = \"eth1\"\ndomain = 110\npriority1 = 128\n",
+        )
+        .unwrap();
+        let mut rd = readings("pmc-leading.txt", "ts2phc-journal.txt");
+        rd.ts2phc = None;
+        let r = assess(&s, rd, Role::Auto, None);
+        assert_eq!(r.gnss, Gnss::Absent);
+        assert_eq!(finding(&r, "quality").level, Level::Pass);
+        assert!(r.findings.iter().all(|f| f.what != "gnss"));
+        assert_eq!(r.exit_code(), 0, "{:?}", r.findings);
+    }
+
+    #[test]
+    fn a_pinned_primary_waits_while_uncalibrated() {
+        let s = settings("timehat");
+        let r = assess(
+            &s,
+            readings("pmc-uncalibrated.txt", "ts2phc-journal-unlocked.txt"),
+            Role::Primary,
+            None,
+        );
+        let role = finding(&r, "role");
+        assert_eq!(role.level, Level::Warn);
+        assert!(
+            role.detail
+                .starts_with("primary: priority1 250 until locked, then 1"),
+            "{}",
+            role.detail
+        );
+        assert_eq!(finding(&r, "port").level, Level::Warn);
+    }
+
+    #[test]
+    fn no_ptp4l_fails_and_the_rest_is_still_read() {
+        let s = settings("timehat");
+        let mut rd = readings("pmc-no-answer.txt", "ts2phc-journal.txt");
+        rd.chrony = Err("chronyc: not found".into());
+        rd.ts2phc = Some(Err("permission denied".into()));
+        let r = assess(&s, rd, Role::Auto, None);
+        let p = finding(&r, "ptp4l");
+        assert_eq!(p.level, Level::Fail);
+        assert_eq!(
+            p.detail,
+            PmcError::NoAnswer("PORT_DATA_SET".into()).to_string()
+        );
+        assert!(finding(&r, "gnss").detail.contains("systemd-journal"));
+        assert_eq!(finding(&r, "system clock").level, Level::Warn);
+        assert_eq!(r.exit_code(), 2);
+    }
+
+    #[test]
+    fn a_domain_and_timing_mismatch_is_named() {
+        let s =
+            Settings::parse("profile = \"timehat\"\ninterface = \"eth1\"\ntiming = \"aes67\"\n")
+                .unwrap();
+        let r = assess(
+            &s,
+            readings("pmc-leading.txt", "ts2phc-journal.txt"),
+            Role::Auto,
+            None,
+        );
+        assert!(finding(&r, "domain")
+            .detail
+            .contains("ptp4l runs in 110, the settings say 0"));
+        assert_eq!(finding(&r, "timing").level, Level::Warn);
+    }
+
+    #[test]
+    fn the_utc_offset_from_a_leap_file() {
+        let text = "#$\t 3676924800\n#@\t3960057600\n2272060800\t10\t# 1 Jan 1972\n3692217600\t37\t# 1 Jan 2017\n#h\t16edd0f0 3f4ea24f\n";
+        assert_eq!(utc_offset_from_leapfile(text), Some(37));
+        assert_eq!(utc_offset_from_leapfile("# nothing\n"), None);
+    }
+
+    #[test]
+    fn seconds_for_people() {
+        assert_eq!(seconds_text(-21e-9), "-21 ns");
+        assert_eq!(seconds_text(0.000191265), "191.3 us");
+        assert_eq!(seconds_text(0.0015), "1.50 ms");
+        assert_eq!(seconds_text(2.0), "2.000 s");
+    }
+}

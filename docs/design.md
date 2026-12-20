@@ -1,0 +1,111 @@
+# Design
+
+## Now: a companion
+
+The clock work stays with the programs that have done it for years. Rust
+does set-up, health and control around them.
+
+| Job | Who | How Anyway Clock touches it |
+|---|---|---|
+| GNSS pulse to the i226's clock (PHC) | ts2phc | renders `ts2phc.conf`; reads its servo lines from the journal |
+| PTP: BMCA, Announce, Sync, Delay_Resp, hardware timestamps | ptp4l | renders `ptp4l.conf`; reads PARENT_DATA_SET, TIME_STATUS_NP, PORT_DATA_SET, DEFAULT_DATA_SET through pmc; SETs PRIORITY1 and GRANDMASTER_SETTINGS_NP |
+| System clock, NTP | chrony | renders `chrony.conf` (a `refclock PHC` on the TimeHAT); reads `chronyc -c tracking` |
+| Receiver state | gpsd, when it has the receiver | reads fix mode and satellites over its JSON socket |
+| Honest quality, pinned rank, metrics | anyway-clock | its own |
+
+Why not rewrite the clock now:
+
+- **linuxptp is the reference.** It carries years of fixes for real
+  network cards: the i226's external-timestamp quirks, two-step stamping,
+  servo tuning. A new servo would start behind it.
+- **Anyway Stream has no hardware timestamping yet.** Its `PtpService`
+  stamps in software (Anyway Route's docs/aes70.md, "What is known today").
+  A grandmaster that stamps in software is a worse grandmaster.
+- **The hard part is outside any servo.** The TimeHAT's pulse input needs
+  the patched igc driver whatever runs above it.
+
+The library (`anyway-clock-core`) has no program in it: the parsers, the
+quality rules, the pin rule, the config rendering and the metrics text are
+plain functions, and ptp4l is behind one trait (`pmc::Management`). The
+next face, an AES70 device ([aes70-face.md](aes70-face.md)), and a later
+Rust servo sit on the same library.
+
+## The rules it keeps
+
+- **Honest quality.** clockClass, clockAccuracy and offsetScaledLogVariance
+  come from evidence (`quality.rs`, with the clauses of IEEE 1588-2019 it
+  follows). A figure that is not stated is announced as unknown (accuracy
+  0xFE, variance 0xFFFF), never guessed. `status` fails when the clock
+  announces better than it can show.
+- **Rank by quality; force with priority1 alone.** A TCXO or OCXO appliance
+  takes 128 with or without GNSS lock: it is a better clock than an AVIO
+  (249). No lock-dependent priority, no special case. A plain crystal takes
+  250, Anyway's automatic band. 1 and 2 are the pinned primary and backup;
+  0 is left for a person.
+- **Retaken once locked.** A pin that raises a clock waits until it is
+  locked: to GNSS, or following the serving clock within the lock limit, or
+  leading with no better clock heard. A pin that lowers a clock is taken at
+  once. ptp4l restarts at its config's 128, so a restarted primary is
+  automatic until locked, with no special case.
+
+## Later: what may move into Rust
+
+In this order, each only when its measurement (below) says so:
+
+1. **pmc.** A native management client over ptp4l's Unix socket, in place
+   of a pmc process per pass. No change to the time; less work per pass.
+   Needs no measurement beyond equal answers.
+2. **ts2phc's servo.** Read the i226's external-timestamp events from
+   `/dev/ptpN` and steer it with `clock_adjtime`. This is the first change
+   that can make the time worse.
+3. **ptp4l's grandmaster.** Anyway Stream serving the PHC's time, once its
+   `PtpService` stamps in hardware (`SO_TIMESTAMPING` with the card's
+   clock). Then one Anyway program, and the same clock code on every Anyway
+   device.
+
+## The measurement that would justify a Rust servo
+
+Same Pi, same TimeHAT, same antenna and cable, same switch port. linuxptp
+and the Rust servo take turns, at least 24 h each, A-B-A, so drift of the
+room and the sky shows up in both. Every figure below for both:
+
+| # | What | How | Pass for Rust |
+|---|---|---|---|
+| a | PHC to GNSS pulse | the servo's own offset after a 10 min warm-up: RMS, p99, peak | RMS within 10 % of linuxptp's, p99 and peak not worse |
+| b | A LAN follower's offset | a hardware-stamping follower on the same switch path, domain not 0: RMS, p99, peak, path delay | the same |
+| c | Holdover | antenna pulled 30 min; PHC error at the end against the pulse on relock | not worse |
+| d | Start to lock | power on to class 6 | not slower |
+| e | Cost on the Pi | CPU and resident memory, averaged | reported, no bar |
+
+(a) alone is the servo grading itself; (b) is what the network gets, and
+decides. With a second reference (a counter on the i226's pulse output
+against the receiver's), absolute error goes in the record too; without
+one, the record says so and states precision only. No step of this plan
+waits on buying equipment.
+
+The 10 % and "not worse" bars are starting values, to be set with the
+owner from the first linuxptp run. Rust has to win something besides
+parity to be worth the change: one program instead of three, a faster lock,
+or a figure in (a) to (d).
+
+## Where things live
+
+| Path | What |
+|---|---|
+| `crates/anyway-clock-core/src/pmc.rs` | pmc output, the data sets, the SETs |
+| `.../chrony.rs`, `gpsd.rs`, `ts2phc.rs` | the other sources |
+| `.../quality.rs` | the honest quality |
+| `.../pin.rs` | roles and the retake-once-locked rule |
+| `.../settings.rs`, `render.rs` | the TOML file and the configs |
+| `.../status.rs` | reading everything and judging it |
+| `.../metrics.rs` | the Prometheus text |
+| `tools/anyway-clock-cli` | the program: commands, `serve`, the HTTP listener |
+| `contrib/systemd` | units for ptp4l, ts2phc and `anyway-clock serve` |
+
+## Standards
+
+IEEE 1588-2019: 7.6.2.6 and Table 5 (clockAccuracy), Table 4 (clockClass),
+7.6.3 (PTP variance and its representation), 9.3.4 (data set comparison).
+AES67-2023 Annex A (media profile), SMPTE ST 2059-2:2021 6.5 (attribute
+values), AES-R16-2021 5.3 (values for mixed networks). Clauses cited, no
+text copied.

@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+#
+# ts2phc: steers the TimeHAT i226's clock to the GNSS pulse (timehat
+# profile only). The interface comes from the config's section.
+[Unit]
+Description=GNSS to network card clock (ts2phc, configured by anyway-clock)
+Before=anyway-ptp4l.service
+
+[Service]
+ExecStart=/usr/sbin/ts2phc -f /etc/anyway-clock/ts2phc.conf -s nmea
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
