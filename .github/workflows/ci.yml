@@ -179,16 +179,21 @@ jobs:
   # The workspace on the Rust version it declares (`rust-version` in
   # Cargo.toml), every target.
   msrv-linux:
-    name: MSRV, Linux (1.88)
+    name: MSRV, Linux
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
-          toolchain: "1.88"
+          toolchain: "1.95"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: The workspace on 1.88, every target
-        run: cargo check --workspace --all-targets --locked
+      # The dependencies resolved for 1.95 first (a newer one that needs a
+      # later Rust falls back to the newest that does not), so a dependency
+      # that has left 1.95 behind shows up here and not in a user's build.
+      - name: The dependencies for 1.95
+        run: CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +1.95 update
+      - name: The workspace on 1.95, every target
+        run: cargo +1.95 check --workspace --all-targets
 
   # cargo-deny against deny.toml: advisories (RustSec: a vulnerability, an
   # unmaintained or unsound crate, a yanked version), licences (deny.toml's

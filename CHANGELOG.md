@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Building needs Rust 1.95 or later (`rust-version`; it was 1.88), the same
+  in every Anyway repository. `if-addrs` 0.16 (was 0.13); nothing changes
+  in behaviour.
 - Fixes before the first TimeHAT run: the rendered chrony.conf has
   `rtcsync`, and names the card's clock by `[chrony] phc` (default the
   interface; chrony before 4.7, as in Debian 13, takes only a device

@@ -46,7 +46,7 @@ better clock than an AVIO (249). A plain-crystal Pi takes 250.
 ## Quick start
 
 ```sh
-cargo build --release              # Rust 1.88 or later
+cargo build --release              # Rust 1.95 or later
 sudo install -m 755 target/release/anyway-clock /usr/local/bin/
 sudo install -D -m 644 examples/timehat.toml /etc/anyway-clock/clock.toml
 sudo $EDITOR /etc/anyway-clock/clock.toml
