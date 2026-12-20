@@ -22,12 +22,17 @@ pub struct Sample {
     /// The servo state: 0 unlocked, 1 stepped (jump), 2 locked, 3 locked
     /// stable (linuxptp's SERVO_* order).
     pub state: u8,
+    /// ts2phc says `holdover`: no pulse, the clock coasting (its own
+    /// holdover option). Not a lock.
+    pub holdover: bool,
+    /// How old the sample is, milliseconds (0 when read from a bare line).
+    pub age_ms: u64,
 }
 
 impl Sample {
-    /// True when the servo reports a lock (s2 or s3).
+    /// True when the servo reports a lock (s2 or s3) and is not coasting.
     pub fn locked(&self) -> bool {
-        self.state >= 2
+        !self.holdover && self.state >= 2
     }
 }
 
@@ -40,7 +45,15 @@ pub fn parse_line(line: &str) -> Option<Sample> {
     if state > 3 || words.get(i + 3) != Some(&"freq") {
         return None;
     }
-    Some(Sample { offset_ns, state })
+    // `... freq <ppb> holdover` (linuxptp's ts2phc.c prints the word after
+    // the frequency).
+    let holdover = words.get(i + 5) == Some(&"holdover");
+    Some(Sample {
+        offset_ns,
+        state,
+        holdover,
+        age_ms: 0,
+    })
 }
 
 /// The last servo sample in `text`.
@@ -69,8 +82,10 @@ pub fn from_journal(text: &str, now: f64, window: Duration) -> Result<Option<Sam
             continue;
         };
         readable = true;
-        if now - t <= window.as_secs_f64() {
-            if let Some(s) = parse_line(rest) {
+        let age = now - t;
+        if age <= window.as_secs_f64() {
+            if let Some(mut s) = parse_line(rest) {
+                s.age_ms = (age.max(0.0) * 1000.0) as u64;
                 last = Some(s);
             }
         }
@@ -130,7 +145,9 @@ mod tests {
             s,
             Sample {
                 offset_ns: 3,
-                state: 2
+                state: 2,
+                holdover: false,
+                age_ms: 0
             }
         );
         assert!(s.locked());
@@ -161,7 +178,9 @@ mod tests {
             from_journal(&text, at + 1.0, w),
             Ok(Some(Sample {
                 offset_ns: 3,
-                state: 2
+                state: 2,
+                holdover: false,
+                age_ms: 1000
             }))
         );
         // A minute later: readable, but nothing recent.
@@ -179,7 +198,9 @@ mod tests {
             ),
             Some(Sample {
                 offset_ns: -483,
-                state: 0
+                state: 0,
+                holdover: false,
+                age_ms: 0
             })
         );
         assert_eq!(
@@ -188,8 +209,20 @@ mod tests {
             ),
             Some(Sample {
                 offset_ns: -9,
-                state: 2
+                state: 2,
+                holdover: false,
+                age_ms: 0
             })
         );
+    }
+
+    #[test]
+    fn a_coasting_clock_is_not_locked() {
+        let s = parse_line("eth0 offset          0 s2 freq    -12 holdover").unwrap();
+        assert!(s.holdover);
+        assert!(!s.locked());
+        let s = parse_line("eth0 offset          0 s2 freq    -12").unwrap();
+        assert!(!s.holdover);
+        assert!(s.locked());
     }
 }

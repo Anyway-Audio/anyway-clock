@@ -39,6 +39,10 @@ pulse_width_ns = 100000000
 correction_ns = 0
 # Locked: ts2phc's servo locked and its offset within this bound.
 lock_limit_ns = 100
+# The receiver's pulse error against UTC, from its data sheet, plus what the
+# cable correction leaves. Unstated: clockAccuracy stays unknown (0xFE) even
+# when locked, since the lock limit bounds the card against the pulse only.
+# receiver_accuracy_ns = 20
 # How long class 7 (holdover) may be announced after GNSS is lost.
 holdover_s = 300
 

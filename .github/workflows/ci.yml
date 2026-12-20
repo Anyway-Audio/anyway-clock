@@ -144,7 +144,7 @@ jobs:
   # No private network detail (private addresses, MACs and clock identities
   # that are not synthetic, home folders, mail addresses) in the tracked
   # files. Generic patterns only here: the private deny-list is never in CI
-  # (see docs/RELEASING.md).
+  # (the maintainer runs it by hand; it is never committed).
   privacy:
     name: Privacy scan and licence notices
     runs-on: ubuntu-latest

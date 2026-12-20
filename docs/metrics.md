@@ -12,8 +12,9 @@ The rules of Anyway Route's metrics listener:
 - **Peers:** loopback, link-local to link-local, and peers in an interface
   prefix that also holds the address the connection came in on. Others are
   closed unanswered.
-- **Host:** a private, link-local or loopback address, a `.local` name or
-  `localhost`, else 403 (against DNS rebinding).
+- **Host:** a private (RFC 1918, RFC 6598 shared, IPv6 unique-local),
+  link-local or loopback address, a `.local` name or `localhost`, else
+  403 (against DNS rebinding).
 - **No browser pages:** a request with an `Origin` is 403.
 - **Read-only:** `GET` and `HEAD` of `/metrics` only (405, 404).
 - **Bounded:** one request per connection, head at most 4 KiB within 5 s,
@@ -76,7 +77,7 @@ All gauges unless marked counter.
 | Metric | Meaning |
 |---|---|
 | `anyway_clock_role{role}` | 1 for the role kept: `auto`, `primary`, `backup` |
-| `anyway_clock_role_applied` | 1 when priority1 in force is the role's |
+| `anyway_clock_role_applied` | 1 when nothing is left to do: priority1 is the role's, or 0 set by a person (left alone) |
 | `anyway_clock_priority1_changes_total` | counter: priority1 changes made |
 | `anyway_clock_set_failures_total` | counter: pmc SETs that failed |
 

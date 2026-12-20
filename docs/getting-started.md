@@ -32,7 +32,9 @@ sudo install -D -m 644 examples/timehat.toml /etc/anyway-clock/clock.toml
 ```
 
 Edit `/etc/anyway-clock/clock.toml`: `interface`, `domain`, and under
-`[gnss]` the serial port, baud and pulse width of your receiver. Leave the
+`[gnss]` the serial port, baud and pulse width of your receiver, the cable
+delay (`correction_ns`, about 5 ns a metre) and, from its data sheet, the
+receiver's pulse error (`receiver_accuracy_ns`). Leave the
 oscillator figures out unless you have them from a data sheet or a
 measurement.
 
@@ -43,8 +45,9 @@ anyway-clock config                       # read them
 sudo anyway-clock config --out /etc/anyway-clock
 ```
 
-Point chrony at the rendered file, for example by linking it into
-`/etc/chrony/conf.d/` or replacing `/etc/chrony/chrony.conf`.
+Replace `/etc/chrony/chrony.conf` with the rendered file (it carries its
+own servers, drift file and step rule; a conf.d drop-in would repeat
+Debian's).
 
 ## 5. Services
 
@@ -65,7 +68,9 @@ sudo anyway-clock status
 
 `Honest` says what the clock can show; the `quality` line says whether
 ptp4l announces it. With GNSS locked and `serve --apply-quality` running:
-class 6, accuracy 0x21.
+class 6, and an accuracy from `lock_limit_ns` plus `receiver_accuracy_ns`
+(unknown, 0xFE, until you state the receiver's figure). Without root,
+`status` cannot read ts2phc's journal and does not judge the quality.
 
 ## 7. Pin it (optional)
 
@@ -74,7 +79,7 @@ sudo anyway-clock pin primary
 ```
 
 Takes priority1 1 once locked. `pin backup` for 2, `pin auto` to return to
-128.
+the automatic value (128 with a TCXO or OCXO, 250 with a plain crystal).
 
 ## 8. Metrics (optional)
 

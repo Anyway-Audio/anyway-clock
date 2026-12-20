@@ -30,7 +30,7 @@ Tell the truth about the clock; force rank only with priority1.
 
 | State | clockClass | clockAccuracy |
 |---|---|---|
-| Locked to GNSS | 6 | the lock limit |
+| Locked to GNSS | 6 | lock limit plus the receiver's stated error, else unknown |
 | Holdover | 7 | limit plus stated drift, else unknown |
 | Free running | 248 | unknown |
 
@@ -42,7 +42,7 @@ A TCXO or OCXO appliance: priority1 128, locked or not. A plain crystal:
 | Profile | Hardware |
 |---|---|
 | `timehat` | Raspberry Pi 5 + TimeHAT: i226, GNSS, TCXO |
-| `plain-pi` | A Raspberry Pi on its own hardware-timestamping port |
+| `plain-pi` | A Pi whose port has a PTP clock (Pi 5, CM4, CM5) |
 
 ## Status
 

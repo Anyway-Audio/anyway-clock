@@ -29,8 +29,8 @@ only with priority1, which IEEE 1588-2019 9.3.4 compares first.
 
 | State | clockClass | clockAccuracy |
 |---|---|---|
-| Locked to GNSS | 6 | the lock limit (100 ns: 0x21) |
-| Holdover, within its limit | 7 | limit plus stated drift, else unknown |
+| Locked to GNSS | 6 | lock limit plus the receiver's stated error, else unknown |
+| Holdover, within its limit | 7 | that plus stated drift, else unknown |
 | Free running | 248 | unknown (0xFE) |
 
 A TCXO or OCXO appliance announces priority1 128 locked or not: it is a
@@ -41,7 +41,7 @@ better clock than an AVIO (249). A plain-crystal Pi takes 250.
 | Profile | Board | Time source |
 |---|---|---|
 | `timehat` | Raspberry Pi 5 + TimeHAT (Intel i226, GNSS, TCXO) | GNSS pulse into the i226 (ts2phc) |
-| `plain-pi` | Any Raspberry Pi with a hardware-timestamping port | its own crystal |
+| `plain-pi` | A Pi whose port has a PTP clock (Pi 5, CM4, CM5; `ethtool -T`) | its own crystal |
 
 ## Quick start
 
@@ -51,7 +51,7 @@ sudo install -m 755 target/release/anyway-clock /usr/local/bin/
 sudo install -D -m 644 examples/timehat.toml /etc/anyway-clock/clock.toml
 sudo $EDITOR /etc/anyway-clock/clock.toml
 anyway-clock config --out /tmp/anyway-clock   # read them, then install them
-anyway-clock status
+sudo anyway-clock status    # root reads ts2phc's journal
 ```
 
 [docs/getting-started.md](docs/getting-started.md) has the whole path.
@@ -59,8 +59,13 @@ anyway-clock status
 ## Status
 
 Alpha. Parsers, quality rules, config rendering and the pin rule are tested
-against recorded output. Not yet run on a TimeHAT: the GNSS path is
-untested on hardware. Crates not published.
+against recorded output and a ptp4l in a private network namespace.
+
+- **Not yet run on a TimeHAT:** the GNSS path is untested on hardware.
+- **plain-pi:** nothing yet sets the card's clock to TAI (no phc2sys
+  unit), so a leading plain-pi serves the card's own idea of the time,
+  honestly marked class 248.
+- Crates not published.
 
 ## Docs
 

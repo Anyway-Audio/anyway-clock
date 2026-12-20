@@ -150,14 +150,27 @@ impl Report {
     }
 }
 
-/// Judges GNSS from ts2phc's last sample.
-pub fn gnss(settings: &Settings, ts2phc: &Option<Result<Option<Sample>, String>>) -> Gnss {
+/// The oldest a ts2phc sample may be and still show a lock: ts2phc logs
+/// once a second, and nothing when the pulse stops.
+pub const FRESH: Duration = Duration::from_secs(3);
+
+/// Judges GNSS from ts2phc's last sample and, when gpsd has the receiver,
+/// its fix: a receiver without a fix may still send a free-running pulse.
+pub fn gnss(
+    settings: &Settings,
+    ts2phc: &Option<Result<Option<Sample>, String>>,
+    gpsd: &Result<gpsd::Report, String>,
+) -> Gnss {
+    let no_fix = matches!(gpsd, Ok(g) if g.devices.unwrap_or(0) > 0 && !g.has_fix());
     match ts2phc {
         None => Gnss::Absent,
         Some(Err(_)) => Gnss::Unknown,
         Some(Ok(None)) => Gnss::NoPulse,
         Some(Ok(Some(s)))
-            if s.locked() && s.offset_ns.unsigned_abs() <= settings.policy.lock_limit_ns =>
+            if s.locked()
+                && !no_fix
+                && u128::from(s.age_ms) <= FRESH.as_millis()
+                && s.offset_ns.unsigned_abs() <= settings.policy.lock_limit_ns =>
         {
             Gnss::Locked {
                 offset_ns: s.offset_ns,
@@ -181,7 +194,7 @@ pub fn assess(
     role: Role,
     since_lock: Option<Duration>,
 ) -> Report {
-    let gnss = gnss(settings, &readings.ts2phc);
+    let gnss = gnss(settings, &readings.ts2phc, &readings.gpsd);
     let state = quality::state(gnss, since_lock, &settings.policy);
     let honest = quality::honest(state, &settings.oscillator, &settings.policy);
     let lock = pin::lock(&readings.pmc, state, settings.policy.lock_limit_ns);
@@ -240,7 +253,16 @@ pub fn assess(
             }
             let a = d.quality;
             let h = honest.quality;
-            if a == h {
+            if gnss == Gnss::Unknown {
+                add(
+                    Level::Warn,
+                    "quality",
+                    format!(
+                        "announces {}; cannot judge it without ts2phc's journal",
+                        quality_text(a)
+                    ),
+                );
+            } else if a == h {
                 add(Level::Pass, "quality", "announced as shown".into());
             } else if overstates(a, h) {
                 add(
@@ -312,6 +334,20 @@ pub fn assess(
             Level::Warn,
             "gnss",
             match &readings.ts2phc {
+                Some(Ok(Some(s))) if u128::from(s.age_ms) > FRESH.as_millis() => format!(
+                    "not locked: ts2phc's last sample is {} s old (pulse stopped?)",
+                    s.age_ms / 1000
+                ),
+                Some(Ok(Some(s))) if s.holdover => "not locked: ts2phc coasting (holdover)".into(),
+                Some(Ok(Some(s)))
+                    if s.locked()
+                        && matches!(&readings.gpsd, Ok(g) if g.devices.unwrap_or(0) > 0 && !g.has_fix()) =>
+                {
+                    format!(
+                        "not locked: ts2phc s{} offset {} ns, but the receiver has no fix",
+                        s.state, s.offset_ns
+                    )
+                }
                 Some(Ok(Some(s))) => {
                     format!("not locked: ts2phc s{} offset {} ns", s.state, s.offset_ns)
                 }
@@ -501,7 +537,12 @@ mod tests {
 
     fn settings(profile: &str) -> Settings {
         Settings::parse(&format!(
-            "profile = \"{profile}\"\ninterface = \"eth1\"\ndomain = 110\n"
+            "profile = \"{profile}\"\ninterface = \"eth1\"\ndomain = 110\n{}",
+            if profile == "timehat" {
+                "[gnss]\nreceiver_accuracy_ns = 0\n"
+            } else {
+                ""
+            }
         ))
         .unwrap()
     }
@@ -662,5 +703,37 @@ mod tests {
         assert_eq!(seconds_text(0.000191265), "191.3 us");
         assert_eq!(seconds_text(0.0015), "1.50 ms");
         assert_eq!(seconds_text(2.0), "2.000 s");
+    }
+
+    #[test]
+    fn a_stale_sample_or_a_receiver_without_a_fix_is_not_a_lock() {
+        let s = settings("timehat");
+        let fresh = ts2phc::last_sample(&fixture("ts2phc-journal.txt")).unwrap();
+        let ok = Ok(gpsd::parse(&fixture("gpsd-3d-fix.jsonl")));
+        assert_eq!(
+            gnss(&s, &Some(Ok(Some(fresh))), &ok),
+            Gnss::Locked { offset_ns: 3 }
+        );
+        // The pulse stopped: ts2phc logs nothing, the last line ages.
+        let stale = Sample {
+            age_ms: 5_000,
+            ..fresh
+        };
+        assert_eq!(gnss(&s, &Some(Ok(Some(stale))), &ok), Gnss::Unlocked);
+        // gpsd has the receiver and it has no fix: its pulse is not GNSS time.
+        let no_fix = Ok(gpsd::parse(&fixture("gpsd-no-fix.jsonl")));
+        assert_eq!(gnss(&s, &Some(Ok(Some(fresh))), &no_fix), Gnss::Unlocked);
+    }
+
+    #[test]
+    fn an_unreadable_journal_is_not_judged() {
+        let s = settings("timehat");
+        let mut r = readings("pmc-leading.txt", "ts2phc-journal.txt");
+        r.ts2phc = Some(Err("no permission".into()));
+        let r = assess(&s, r, Role::Auto, None);
+        assert_eq!(r.gnss, Gnss::Unknown);
+        let q = finding(&r, "quality");
+        assert_eq!(q.level, Level::Warn);
+        assert!(q.detail.contains("cannot judge"), "{}", q.detail);
     }
 }

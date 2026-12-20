@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyway_clock_core::metrics::{self, Context};
 use anyway_clock_core::pin::{self, Action, Role};
 use anyway_clock_core::pmc::{GrandmasterSettings, Management, Pmc};
-use anyway_clock_core::quality::State;
+use anyway_clock_core::quality::{Gnss, State};
 use anyway_clock_core::settings::Settings;
 use anyway_clock_core::status::{self, Programs, Report};
 
@@ -103,7 +103,9 @@ pub fn pass(
         )),
         _ => {}
     }
-    if apply_quality {
+    // Without ts2phc's journal the honest figure is not known: keep what
+    // ptp4l announces rather than flap it.
+    if apply_quality && report.gnss != Gnss::Unknown {
         if let Some(announced) = report.announced() {
             let h = report.honest;
             if announced != h.quality {
@@ -337,7 +339,7 @@ mod tests {
         let mut m = Memory::default();
         let lines = one_pass(&f, Role::Auto, "ts2phc-journal.txt", &mut m, true);
         assert_eq!(f.sets.borrow().len(), 1);
-        assert!(f.sets.borrow()[0].starts_with("SET GRANDMASTER_SETTINGS_NP clockClass 6 clockAccuracy 0x21 offsetScaledLogVariance 0xffff currentUtcOffset 37 "));
+        assert!(f.sets.borrow()[0].starts_with("SET GRANDMASTER_SETTINGS_NP clockClass 6 clockAccuracy 0xfe offsetScaledLogVariance 0xffff currentUtcOffset 37 "));
         assert!(
             f.sets.borrow()[0].ends_with("timeTraceable 1 frequencyTraceable 1 timeSource 0x20")
         );

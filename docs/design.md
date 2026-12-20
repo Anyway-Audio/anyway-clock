@@ -35,8 +35,12 @@ Rust servo sit on the same library.
 - **Honest quality.** clockClass, clockAccuracy and offsetScaledLogVariance
   come from evidence (`quality.rs`, with the clauses of IEEE 1588-2019 it
   follows). A figure that is not stated is announced as unknown (accuracy
-  0xFE, variance 0xFFFF), never guessed. `status` fails when the clock
-  announces better than it can show.
+  0xFE, variance 0xFFFF), never guessed. Locked accuracy is the lock
+  limit plus the receiver's stated error: the limit alone bounds the card
+  against the pulse, not against UTC. A lock needs a ts2phc sample at most
+  3 s old, and a fix when gpsd has the receiver. `status` fails when the
+  clock announces better than it can show, and does not judge when it
+  cannot read ts2phc's journal.
 - **Rank by quality; force with priority1 alone.** A TCXO or OCXO appliance
   takes 128 with or without GNSS lock: it is a better clock than an AVIO
   (249). No lock-dependent priority, no special case. A plain crystal takes
@@ -45,8 +49,8 @@ Rust servo sit on the same library.
 - **Retaken once locked.** A pin that raises a clock waits until it is
   locked: to GNSS, or following the serving clock within the lock limit, or
   leading with no better clock heard. A pin that lowers a clock is taken at
-  once. ptp4l restarts at its config's 128, so a restarted primary is
-  automatic until locked, with no special case.
+  once. ptp4l restarts at its config's automatic value, so a restarted
+  primary is automatic until locked, with no special case.
 
 ## Later: what may move into Rust
 

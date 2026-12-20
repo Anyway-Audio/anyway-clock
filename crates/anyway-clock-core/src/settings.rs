@@ -165,6 +165,7 @@ struct GnssFile {
     pps_channel: Option<u32>,
     pulse_width_ns: Option<u64>,
     correction_ns: Option<i64>,
+    receiver_accuracy_ns: Option<f64>,
     lock_limit_ns: Option<u64>,
     holdover_s: Option<u64>,
     leapfile: Option<String>,
@@ -201,7 +202,8 @@ pub struct Gnss {
     /// The pulse's width, nanoseconds (the card stamps both edges; the
     /// width tells ts2phc which is the leading one).
     pub pulse_width_ns: u64,
-    /// Added to every pulse timestamp: antenna, cable and receiver delay.
+    /// Added to every pulse timestamp: antenna, cable and receiver delay
+    /// (about 5 ns a metre of cable).
     pub correction_ns: i64,
     /// The leap-seconds file.
     pub leapfile: String,
@@ -347,10 +349,11 @@ impl Settings {
                 oscillator.timestamp_noise_ns,
                 true,
             ),
+            // 0 would keep the locked accuracy through all of holdover.
             (
                 "oscillator.holdover_drift_ppb",
                 oscillator.holdover_drift_ppb,
-                true,
+                false,
             ),
         ] {
             if let Some(v) = v {
@@ -380,6 +383,7 @@ impl Settings {
             pps_channel: None,
             pulse_width_ns: None,
             correction_ns: None,
+            receiver_accuracy_ns: None,
             lock_limit_ns: None,
             holdover_s: None,
             leapfile: None,
@@ -387,7 +391,21 @@ impl Settings {
         let policy = Policy {
             lock_limit_ns: g.lock_limit_ns.unwrap_or(100),
             holdover: Duration::from_secs(g.holdover_s.unwrap_or(300)),
+            receiver_accuracy_ns: g.receiver_accuracy_ns,
         };
+        if !(1..=1_000_000).contains(&policy.lock_limit_ns) {
+            return Err(Error(format!(
+                "gnss.lock_limit_ns {}: 1 to 1000000",
+                policy.lock_limit_ns
+            )));
+        }
+        if let Some(r) = policy.receiver_accuracy_ns {
+            if !r.is_finite() || r < 0.0 {
+                return Err(Error(format!(
+                    "gnss.receiver_accuracy_ns {r}: 0 or a positive number"
+                )));
+            }
+        }
         let gnss = if f.profile.has_gnss() {
             let gnss = Gnss {
                 tty: g.tty.unwrap_or_else(|| "/dev/ttyAMA0".into()),
@@ -437,6 +455,15 @@ impl Settings {
         };
         check_name("linuxptp.uds", &linuxptp.uds)?;
         check_name("linuxptp.uds_ro", &linuxptp.uds_ro)?;
+        check_name("linuxptp.pmc", &linuxptp.pmc)?;
+        // A unit name, not a path or a journalctl pattern.
+        check_name("linuxptp.ts2phc_unit", &linuxptp.ts2phc_unit)?;
+        if linuxptp.ts2phc_unit.contains('/') {
+            return Err(Error(format!(
+                "linuxptp.ts2phc_unit {:?}: a unit name, without /",
+                linuxptp.ts2phc_unit
+            )));
+        }
         let dscp = f.dscp.unwrap_or(46);
         if dscp > 63 {
             return Err(Error(format!("dscp {dscp}: 0 to 63")));
@@ -528,6 +555,13 @@ mod tests {
             "[gnss]\npulse_width_ns = 0\n",
             "[gnss]\ntty = \"/dev/tty AMA0\"\n",
             "[chrony]\nallow = [\"10.0.0.0/8\\nrogue\"]\n",
+            "[gnss]\nlock_limit_ns = 0\n",
+            "[gnss]\nlock_limit_ns = 1000001\n",
+            "[gnss]\nreceiver_accuracy_ns = -1.0\n",
+            "[oscillator]\nholdover_drift_ppb = 0.0\n",
+            "[linuxptp]\nts2phc_unit = \"*\"\n",
+            "[linuxptp]\nts2phc_unit = \"a/b\"\n",
+            "[linuxptp]\npmc = \"pmc -b 9\"\n",
         ] {
             assert!(
                 Settings::parse(&format!("{base}{extra}")).is_err(),

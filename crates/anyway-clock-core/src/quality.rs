@@ -127,6 +127,11 @@ pub struct Policy {
     pub lock_limit_ns: u64,
     /// How long after losing lock the clock may say holdover (class 7).
     pub holdover: Duration,
+    /// The receiver's stated pulse error against UTC plus what the antenna
+    /// cable correction leaves, nanoseconds. None: not stated, and the
+    /// accuracy is then unknown even while locked (the lock limit bounds
+    /// the card's clock against the pulse, not against UTC).
+    pub receiver_accuracy_ns: Option<f64>,
 }
 
 /// Decides the state from what is seen now and how long ago GNSS was last
@@ -208,7 +213,8 @@ pub fn scaled_log_variance(variance_s2: f64) -> u16 {
     if variance_s2.is_nan() || variance_s2 <= 0.0 || variance_s2.is_infinite() {
         return VARIANCE_UNKNOWN;
     }
-    let scaled = (variance_s2.log2() * 256.0).round() + 32768.0;
+    // Rounded up: never a smaller (better) figure than the variance.
+    let scaled = (variance_s2.log2() * 256.0).ceil() + 32768.0;
     scaled.clamp(0.0, 65534.0) as u16
 }
 
@@ -244,12 +250,18 @@ pub fn honest(state: State, osc: &Oscillator, policy: &Policy) -> Honest {
         .map(scaled_log_variance)
         .unwrap_or(VARIANCE_UNKNOWN);
     let (class, accuracy, traceable) = match state {
-        State::Locked => (6, accuracy_for(policy.lock_limit_ns as f64), true),
+        State::Locked => {
+            let accuracy = match policy.receiver_accuracy_ns {
+                Some(r) => accuracy_for(policy.lock_limit_ns as f64 + r),
+                None => ACCURACY_UNKNOWN,
+            };
+            (6, accuracy, true)
+        }
         State::Holdover(since) => {
-            let accuracy = match osc.holdover_drift_ppb {
-                Some(ppb) if ppb >= 0.0 => {
+            let accuracy = match (policy.receiver_accuracy_ns, osc.holdover_drift_ppb) {
+                (Some(r), Some(ppb)) if ppb > 0.0 => {
                     let drift_ns = ppb * since.as_secs_f64();
-                    accuracy_for(policy.lock_limit_ns as f64 + drift_ns)
+                    accuracy_for(policy.lock_limit_ns as f64 + r + drift_ns)
                 }
                 _ => ACCURACY_UNKNOWN,
             };
@@ -306,6 +318,7 @@ mod tests {
     const POLICY: Policy = Policy {
         lock_limit_ns: 100,
         holdover: Duration::from_secs(300),
+        receiver_accuracy_ns: Some(20.0),
     };
 
     fn tcxo() -> Oscillator {
@@ -386,28 +399,39 @@ mod tests {
     #[test]
     fn honest_quality_in_each_state() {
         let mut o = tcxo();
+        // The lock limit (100 ns) plus the receiver's stated 20 ns.
         let h = honest(State::Locked, &o, &POLICY);
         assert_eq!(
             h.quality,
             ClockQuality {
                 class: 6,
-                accuracy: 0x21,
+                accuracy: 0x22,
                 variance: VARIANCE_UNKNOWN
             }
         );
+        // No receiver figure: locked, but accuracy unknown.
+        let unstated = Policy {
+            receiver_accuracy_ns: None,
+            ..POLICY
+        };
+        let h0 = honest(State::Locked, &o, &unstated);
+        assert_eq!((h0.quality.class, h0.quality.accuracy), (6, 0xFE));
         assert!(h.time_traceable);
         assert_eq!(h.time_source, 0x20);
 
         // Holdover with no stated drift: class 7, accuracy unknown.
         let h = honest(State::Holdover(Duration::from_secs(60)), &o, &POLICY);
         assert_eq!((h.quality.class, h.quality.accuracy), (7, 0xFE));
-        // With a stated drift of 50 ppb, 60 s gathers 3000 ns: 3100 ns in all.
+        // With a stated drift of 50 ppb, 60 s gathers 3000 ns: 3120 ns in all.
         o.holdover_drift_ppb = Some(50.0);
         let h = honest(State::Holdover(Duration::from_secs(60)), &o, &POLICY);
         assert_eq!(h.quality.accuracy, 0x25);
-        // 1 s: 150 ns.
+        // 1 s: 170 ns.
         let h = honest(State::Holdover(Duration::from_secs(1)), &o, &POLICY);
         assert_eq!(h.quality.accuracy, 0x22);
+        // No receiver figure: unknown in holdover too.
+        let h = honest(State::Holdover(Duration::from_secs(1)), &o, &unstated);
+        assert_eq!(h.quality.accuracy, 0xFE);
 
         let h = honest(State::FreeRunning, &o, &POLICY);
         assert_eq!((h.quality.class, h.quality.accuracy), (248, 0xFE));
