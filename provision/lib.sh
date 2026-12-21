@@ -128,6 +128,30 @@ clock_with_phc() {
         }' "$src" > "$dst"
 }
 
+# The firewall with its PTP manager sets filled: nftables.conf ($1) with
+# the addresses or prefixes in $2 (spaces or commas between them) written
+# to $3. IPv4 and IPv6 go to their own sets. Fails, writing nothing, on a
+# value that is not an address or prefix.
+nft_with_managers() {
+    local src="$1" list="$2" dst="$3" a v4="" v6="" mgrs=()
+    IFS=', ' read -r -a mgrs <<< "$list"
+    for a in "${mgrs[@]}"; do
+        [ -n "$a" ] || continue
+        if [[ "$a" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ ]]; then
+            v4="${v4:+$v4, }$a"
+        elif [[ "$a" =~ ^[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*(/[0-9]{1,3})?$ ]]; then
+            v6="${v6:+$v6, }$a"
+        else
+            warn "PTP_MANAGERS: '$a' is not an IPv4 or IPv6 address or prefix"
+            return 1
+        fi
+    done
+    awk -v v4="$v4" -v v6="$v6" '
+        /^[[:space:]]*# @PTP_MANAGERS4@$/ { if (v4 != "") { sub(/# @PTP_MANAGERS4@/, "elements = { " v4 " }") } }
+        /^[[:space:]]*# @PTP_MANAGERS6@$/ { if (v6 != "") { sub(/# @PTP_MANAGERS6@/, "elements = { " v6 " }") } }
+        { print }' "$src" > "$dst"
+}
+
 # The anyway-clock program: ANYWAY_CLOCK_BIN from site.env, else a release
 # build in this repository, else one on PATH.
 anyway_clock_bin() {

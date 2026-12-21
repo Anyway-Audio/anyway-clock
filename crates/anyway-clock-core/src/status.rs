@@ -2,7 +2,8 @@
 // Copyright (C) 2026 Chase Fiore
 
 //! One honest clock-quality summary from everything the clock can show:
-//! ptp4l (pmc), ts2phc (its journal), gpsd and chrony.
+//! ptp4l (pmc), ts2phc (its journal), gpsd and chrony, with the GNSS
+//! sanity checks ([`crate::sanity`]).
 
 use std::fmt::Write;
 use std::net::SocketAddr;
@@ -13,7 +14,9 @@ use crate::gpsd;
 use crate::pin::{self, Action, Lock, Role};
 use crate::pmc::{ClockQuality, Management, Snapshot};
 use crate::quality::{self, Gnss, Honest, State};
+use crate::sanity::{self, Seen, Tracker, Verdict};
 use crate::settings::Settings;
+use crate::sm::LeapTable;
 use crate::ts2phc::{self, Sample};
 
 /// What was read, each source on its own.
@@ -28,6 +31,44 @@ pub struct Readings {
     pub gpsd: Result<gpsd::Report, String>,
     /// chrony.
     pub chrony: Result<Tracking, String>,
+    /// chrony's sources (for the GNSS-against-NTP check). Not read on
+    /// the plain profile.
+    pub chrony_sources: Result<Vec<chrony::Source>, String>,
+    /// The leap-seconds file, when read ([`read_leaps`]; `serve` keeps
+    /// its own copy and re-reads it when it changes).
+    pub leaps: Option<Result<LeapTable, String>>,
+    /// Why `serve` refused its last re-read of the leap-seconds file and
+    /// kept the table it had.
+    pub leaps_refused: Option<String>,
+    /// When this was read, Unix seconds.
+    pub unix_now: i64,
+}
+
+/// The leap-seconds file the settings name (the timehat profile's
+/// `gnss.leapfile`), else the system's.
+pub fn leapfile_path(settings: &Settings) -> String {
+    settings
+        .gnss
+        .as_ref()
+        .map(|g| g.leapfile.clone())
+        .unwrap_or_else(|| "/usr/share/zoneinfo/leap-seconds.list".into())
+}
+
+/// Reads a leap-seconds file.
+pub fn read_leaps(path: &str) -> Result<LeapTable, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let t = LeapTable::parse(&text);
+    if t.entries.is_empty() {
+        return Err(format!("{path}: no entries"));
+    }
+    Ok(t)
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 /// Where the helper programs are, and how long each may take.
@@ -69,6 +110,14 @@ pub fn read(settings: &Settings, management: &dyn Management, programs: &Program
         ts2phc,
         gpsd: gpsd::read(programs.gpsd, Duration::from_millis(1500)).map_err(|e| e.to_string()),
         chrony: chrony::read_tracking(&programs.chronyc, programs.timeout),
+        chrony_sources: if settings.sanity.enabled {
+            chrony::read_sources(&programs.chronyc, programs.timeout)
+        } else {
+            Err("not read".into())
+        },
+        leaps: None,
+        leaps_refused: None,
+        unix_now: unix_now(),
     }
 }
 
@@ -111,6 +160,8 @@ pub struct Report {
     pub readings: Readings,
     /// GNSS as judged from ts2phc.
     pub gnss: Gnss,
+    /// The GNSS sanity checks.
+    pub sanity: Verdict,
     /// The clock's state.
     pub state: State,
     /// What it should announce.
@@ -186,16 +237,64 @@ pub fn overstates(a: ClockQuality, b: ClockQuality) -> bool {
     a.class < b.class || a.accuracy < b.accuracy || a.variance < b.variance
 }
 
-/// Assesses what was read. `since_lock` is how long ago GNSS was last seen
-/// locked (kept by `anyway-clock serve`); `role` the role kept.
+/// Assesses what was read, once: the sanity checks have no history, so a
+/// fall in satellites is not seen (`serve` keeps one; see
+/// [`assess_with`]).
 pub fn assess(
     settings: &Settings,
     readings: Readings,
     role: Role,
     since_lock: Option<Duration>,
 ) -> Report {
+    assess_with(
+        settings,
+        readings,
+        role,
+        since_lock,
+        &mut Tracker::default(),
+        Duration::ZERO,
+    )
+}
+
+/// Assesses what was read. `since_lock` is how long ago GNSS was last
+/// believed locked (kept by `anyway-clock serve`); `role` the role kept;
+/// `tracker` the sanity checks' history and `now` the monotonic time of
+/// this pass.
+pub fn assess_with(
+    settings: &Settings,
+    readings: Readings,
+    role: Role,
+    since_lock: Option<Duration>,
+    tracker: &mut Tracker,
+    now: Duration,
+) -> Report {
     let gnss = gnss(settings, &readings.ts2phc, &readings.gpsd);
-    let state = quality::state(gnss, since_lock, &settings.policy);
+    let sanity = if settings.gnss.is_some() {
+        tracker.observe(
+            now,
+            &settings.sanity,
+            &readings.gpsd,
+            &readings.chrony_sources,
+        )
+    } else {
+        Verdict::default()
+    };
+    let mut state = quality::state(
+        gnss,
+        since_lock,
+        sanity.doubted(),
+        &settings.oscillator,
+        &settings.policy,
+    );
+    // After a doubt, the lock before it is no ground for holdover: ts2phc
+    // steered the card's clock from the doubted GNSS. Only a fresh
+    // believed lock gives class 7 again.
+    if let State::Holdover(d) = state {
+        if tracker.doubted_since_lock() {
+            state = State::Degraded(d);
+        }
+    }
+    tracker.note_state(state);
     let honest = quality::honest(state, &settings.oscillator, &settings.policy);
     let lock = pin::lock(&readings.pmc, state, settings.policy.lock_limit_ns);
     let mut f = Vec::new();
@@ -370,6 +469,74 @@ pub fn assess(
             },
         ),
     }
+    if !sanity.checks.is_empty() {
+        let alarms = sanity.alarms();
+        let text: Vec<String> = sanity
+            .checks
+            .iter()
+            .map(|(c, s)| format!("{} {s}", c.label()))
+            .collect();
+        if sanity.none_ran() {
+            // Not one check could run: nothing shows the GNSS is sane.
+            add(
+                Level::Warn,
+                "gnss sanity",
+                format!(
+                    "no check could run{}; {}",
+                    if sanity.unchecked_withheld {
+                        ": GNSS doubted, class 6 withheld (gnss.require_sanity_check)"
+                    } else {
+                        " (gnss.require_sanity_check = true would withhold class 6)"
+                    },
+                    text.join("; ")
+                ),
+            );
+        } else if alarms.is_empty() {
+            add(Level::Pass, "gnss sanity", text.join("; "));
+        } else {
+            add(
+                Level::Warn,
+                "gnss sanity",
+                format!(
+                    "{}: GNSS lock doubted, class 6 withheld; {}",
+                    alarms
+                        .iter()
+                        .map(|c| c.label())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    text.join("; ")
+                ),
+            );
+        }
+        if matches!(
+            sanity.seen(sanity::Check::Position),
+            Some(Seen::NotChecked(_))
+        ) && settings.sanity.survey.is_some()
+        {
+            // A survey was stated and cannot be checked: say so apart.
+            add(
+                Level::Warn,
+                "gnss position",
+                "a survey is set but the position cannot be read".into(),
+            );
+        }
+    }
+    match &readings.leaps {
+        Some(Ok(l)) if l.expired(readings.unix_now) => add(
+            Level::Warn,
+            "leap seconds",
+            format!(
+                "the leap-seconds file expired (Unix {}): a newly announced leap second may be missing; the SM TLV is not sent",
+                l.expires.unwrap_or(0)
+            ),
+        ),
+        Some(Err(e)) => add(Level::Warn, "leap seconds", e.clone()),
+        _ => {
+            if let Some(r) = &readings.leaps_refused {
+                add(Level::Warn, "leap seconds", r.clone());
+            }
+        }
+    }
     if let Ok(g) = &readings.gpsd {
         if g.devices.unwrap_or(0) > 0 {
             let level = if g.has_fix() {
@@ -418,6 +585,7 @@ pub fn assess(
     Report {
         readings,
         gnss,
+        sanity,
         state,
         honest,
         role,
@@ -553,6 +721,10 @@ mod tests {
             ts2phc: Some(Ok(ts2phc::last_sample(&fixture(ts2phc)))),
             gpsd: Ok(gpsd::parse(&fixture("gpsd-no-device.jsonl"))),
             chrony: Ok(chrony::parse_tracking(&fixture("chronyc-tracking-phc.csv")).unwrap()),
+            chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
+            leaps: None,
+            leaps_refused: None,
+            unix_now: 1_798_761_600,
         }
     }
 
@@ -610,14 +782,93 @@ mod tests {
 
     #[test]
     fn holdover_is_honest_about_its_time() {
+        // No holdover drift stated: no budget, so straight to 187.
         let s = settings("timehat");
         let mut rd = readings("pmc-leading.txt", "ts2phc-journal.txt");
         rd.ts2phc = Some(Ok(None));
-        let r = assess(&s, rd, Role::Auto, Some(Duration::from_secs(30)));
+        let r = assess(&s, rd.clone(), Role::Auto, Some(Duration::from_secs(30)));
         assert_eq!(r.gnss, Gnss::NoPulse);
+        assert_eq!(r.state, State::Degraded(Duration::from_secs(30)));
+        assert_eq!(r.honest.quality.class, 187);
+        assert_eq!(r.honest.quality.accuracy, 0xFE);
+        // 10 ppb stated: 100 + 10 x 30 = 400 ns, inside the AES67 bound.
+        let s = Settings::parse(
+            "profile = \"timehat\"\ninterface = \"eth1\"\ndomain = 110\n[oscillator]\nholdover_drift_ppb = 10.0\n[gnss]\nreceiver_accuracy_ns = 0\n",
+        )
+        .unwrap();
+        let r = assess(&s, rd.clone(), Role::Auto, Some(Duration::from_secs(30)));
         assert_eq!(r.state, State::Holdover(Duration::from_secs(30)));
         assert_eq!(r.honest.quality.class, 7);
+        assert_eq!(r.honest.quality.accuracy, 0x23);
+        // 45 s: 550 ns, out of it.
+        let r = assess(&s, rd, Role::Auto, Some(Duration::from_secs(45)));
+        assert_eq!(r.honest.quality.class, 187);
+    }
+
+    #[test]
+    fn a_sanity_alarm_withholds_class_6() {
+        let s = settings("timehat");
+        let mut rd = readings("pmc-leading.txt", "ts2phc-journal.txt");
+        let r = assess(&s, rd.clone(), Role::Auto, None);
+        assert_eq!(r.state, State::Locked);
+        assert_eq!(finding(&r, "gnss sanity").level, Level::Pass);
+        // GNSS time 0.5 s from every NTP source.
+        if let Ok(src) = rd.chrony_sources.as_mut() {
+            for x in src.iter_mut().filter(|x| !x.is_refclock()) {
+                x.offset_s += 0.5;
+            }
+        }
+        let r = assess(&s, rd.clone(), Role::Auto, Some(Duration::from_secs(2)));
+        assert!(r.sanity.doubted());
+        assert_eq!(r.state, State::Doubted(Some(Duration::from_secs(2))));
+        assert_eq!(r.honest.quality.class, 187);
         assert_eq!(r.honest.quality.accuracy, 0xFE);
+        assert!(!r.honest.time_traceable);
+        assert_eq!(r.honest.time_source, 0xA0);
+        let f = finding(&r, "gnss sanity");
+        assert_eq!(f.level, Level::Warn);
+        assert!(
+            f.detail
+                .starts_with("ntp: GNSS lock doubted, class 6 withheld"),
+            "{}",
+            f.detail
+        );
+        // Never believed locked: 248.
+        let r = assess(&s, rd, Role::Auto, None);
+        assert_eq!(r.honest.quality.class, 248);
+    }
+
+    #[test]
+    fn no_class_7_from_a_lock_before_a_doubt() {
+        let s = Settings::parse(
+            "profile = \"timehat\"\ninterface = \"eth1\"\ndomain = 110\n[oscillator]\nholdover_drift_ppb = 10.0\n[gnss]\nreceiver_accuracy_ns = 0\n",
+        )
+        .unwrap();
+        let good = readings("pmc-leading.txt", "ts2phc-journal.txt");
+        let mut doubted = good.clone();
+        if let Ok(src) = doubted.chrony_sources.as_mut() {
+            for x in src.iter_mut().filter(|x| !x.is_refclock()) {
+                x.offset_s += 0.5;
+            }
+        }
+        let mut lost = good.clone();
+        lost.ts2phc = Some(Ok(None));
+        let mut t = Tracker::default();
+        let at = |s: u64| Duration::from_secs(s);
+        let r = assess_with(&s, doubted, Role::Auto, Some(at(1)), &mut t, at(0));
+        assert_eq!(r.state, State::Doubted(Some(at(1))));
+        // The alarm has cleared (past its 60 s hold) and GNSS is lost: the
+        // lock before the doubt gives no class 7.
+        let r = assess_with(&s, lost.clone(), Role::Auto, Some(at(20)), &mut t, at(61));
+        assert!(!r.sanity.doubted(), "{:?}", r.sanity);
+        assert_eq!(r.state, State::Degraded(at(20)));
+        assert_eq!(r.honest.quality.class, 187);
+        // A fresh believed lock, then lost: holdover again.
+        let r = assess_with(&s, good, Role::Auto, None, &mut t, at(62));
+        assert_eq!(r.state, State::Locked);
+        let r = assess_with(&s, lost, Role::Auto, Some(at(20)), &mut t, at(82));
+        assert_eq!(r.state, State::Holdover(at(20)));
+        assert_eq!(r.honest.quality.class, 7);
     }
 
     #[test]
@@ -735,5 +986,48 @@ mod tests {
         let q = finding(&r, "quality");
         assert_eq!(q.level, Level::Warn);
         assert!(q.detail.contains("cannot judge"), "{}", q.detail);
+    }
+
+    #[test]
+    fn no_sanity_check_is_a_warning_and_may_withhold_class_6() {
+        let s = settings("timehat");
+        let mut rd = readings("pmc-leading.txt", "ts2phc-journal.txt");
+        rd.chrony_sources = Err("chronyc: not found".into());
+        let r = assess(&s, rd.clone(), Role::Auto, None);
+        let f = finding(&r, "gnss sanity");
+        assert_eq!(f.level, Level::Warn);
+        assert!(
+            f.detail
+                .starts_with("no check could run (gnss.require_sanity_check"),
+            "{}",
+            f.detail
+        );
+        assert_eq!(r.state, State::Locked);
+        let strict = Settings::parse(
+            "profile = \"timehat\"\ninterface = \"eth1\"\ndomain = 110\n[gnss]\nreceiver_accuracy_ns = 0\nrequire_sanity_check = true\n",
+        )
+        .unwrap();
+        let r = assess(&strict, rd, Role::Auto, Some(Duration::from_secs(5)));
+        assert_eq!(r.state, State::Doubted(Some(Duration::from_secs(5))));
+        assert_eq!(r.honest.quality.class, 187);
+        assert!(finding(&r, "gnss sanity")
+            .detail
+            .contains("class 6 withheld"));
+    }
+
+    #[test]
+    fn an_expired_or_unreadable_leap_file_is_a_warning() {
+        let s = settings("timehat");
+        let mut rd = readings("pmc-leading.txt", "ts2phc-journal.txt");
+        rd.leaps = Some(Ok(LeapTable::parse("#@\t3960057600\n3692217600\t37\n")));
+        let r = assess(&s, rd.clone(), Role::Auto, None);
+        assert!(finding(&r, "leap seconds").detail.contains("expired"));
+        rd.leaps = Some(Ok(LeapTable::parse("#@\t4102444800\n3692217600\t37\n")));
+        let r = assess(&s, rd.clone(), Role::Auto, None);
+        assert!(r.findings.iter().all(|f| f.what != "leap seconds"));
+        rd.leaps_refused = Some("1 entries, fewer than the 28 held".into());
+        let r = assess(&s, rd.clone(), Role::Auto, None);
+        assert!(finding(&r, "leap seconds").detail.contains("fewer"));
+        assert!(read_leaps("/nonexistent/leap-seconds.list").is_err());
     }
 }

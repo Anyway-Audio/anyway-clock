@@ -20,5 +20,5 @@ leader), addresses are documentation ranges (RFC 5737).
 | `chronyc-tracking-unsynced.csv` | Synthetic: chrony with no source selected. |
 | `chronyc-sources.csv` | Captured (`chronyc -c sources`), addresses replaced; the last line, a PHC reference clock, is synthetic. |
 | `gpsd-no-device.jsonl` | Captured: `gpspipe -w` from gpsd 3.25 with no receiver attached. |
-| `gpsd-3d-fix.jsonl`, `gpsd-no-fix.jsonl` | Synthetic, in gpsd's JSON protocol (proto 3.15): a 3D fix with a SKY count, and no fix with a satellite list. |
+| `gpsd-3d-fix.jsonl`, `gpsd-no-fix.jsonl` | Synthetic, in gpsd's JSON protocol (proto 3.15): a 3D fix with a SKY count and a made-up position (open sea, 0.5 N 30.25 W), and no fix with a satellite list. |
 | `ts2phc-journal.txt`, `ts2phc-journal-unlocked.txt` | Synthetic: `journalctl -o short-unix` lines (host "clock") carrying the message format of linuxptp 4.4's `ts2phc` (`%s offset %10ld s%d freq %+7.0f`, read from the binary's strings). Not yet captured on a TimeHAT. |

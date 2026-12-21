@@ -165,7 +165,7 @@ jobs:
         run: scripts/check-cla.sh --self-test
 
   # provision/ and monitor/: syntax, shellcheck (on the runner's image) and
-  # the helpers' tests. Nothing runs as root and nothing is installed.
+  # the helpers' tests, then the firewall rules in a private namespace.
   provision:
     name: Provisioning scripts
     runs-on: ubuntu-latest
@@ -175,6 +175,14 @@ jobs:
         run: shellcheck --version
       - name: Tests
         run: scripts/test-provision.sh
+      # The firewall's PTP management rules, loaded in a private network
+      # namespace and sent PTP-shaped packets over a veth pair. sudo only
+      # because the runner's AppArmor refuses unprivileged user namespaces;
+      # nothing outside the namespace is touched.
+      - name: Firewall rules in a namespace
+        run: |
+          command -v nft >/dev/null || sudo apt-get install -y --no-install-recommends nftables
+          sudo scripts/test-firewall.sh
 
   # The workspace on the Rust version it declares (`rust-version` in
   # Cargo.toml), every target.

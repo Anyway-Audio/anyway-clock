@@ -57,10 +57,10 @@ All gauges unless marked counter.
 
 | Metric | Meaning |
 |---|---|
-| `anyway_clock_quality_state{state}` | 1 for `locked`, `holdover` or `free_running` |
+| `anyway_clock_quality_state{state}` | 1 for `locked`, `holdover`, `degraded` (out of holdover specification), `doubted` (a GNSS sanity alarm holds) or `free_running` |
 | `anyway_clock_honest_clock_class`, `_honest_clock_accuracy`, `_honest_offset_scaled_log_variance` | What the clock can show |
 | `anyway_clock_quality_honest` | 1 when announced equals honest |
-| `anyway_clock_holdover_seconds` | Since the last GNSS lock; only in holdover |
+| `anyway_clock_holdover_seconds` | Since the last believed GNSS lock; only in holdover, degraded or doubted |
 
 ### GNSS and the system clock
 
@@ -69,6 +69,10 @@ All gauges unless marked counter.
 | `anyway_clock_gnss_locked` | ts2phc locked within the lock limit (timehat; left out when the journal cannot be read) |
 | `anyway_clock_gnss_offset_seconds` | ts2phc's last offset: card clock less pulse |
 | `anyway_clock_gnss_fix_mode`, `_gnss_satellites_used` | From gpsd, when it has a receiver |
+| `anyway_clock_gnss_sanity_alarm{check}` | 1 while the `position`, `satellites` or `ntp` alarm holds (class 6 withheld); timehat |
+| `anyway_clock_gnss_sanity_checked{check}` | 1 when that check could run on the last pass |
+| `anyway_clock_gnss_position_error_meters` | The fix's distance from `[gnss.survey]`, when measured |
+| `anyway_clock_gnss_ntp_offset_seconds` | NTP time less GNSS time (chrony's median NTP source less its PHC reference clock), when measured |
 | `anyway_clock_system_clock_synchronised` | chrony synchronised |
 | `anyway_clock_system_clock_offset_seconds`, `_rms_offset_seconds`, `_stratum` | chrony, when synchronised |
 
@@ -80,6 +84,7 @@ All gauges unless marked counter.
 | `anyway_clock_role_applied` | 1 when nothing is left to do: priority1 is the role's, or 0 set by a person (left alone) |
 | `anyway_clock_priority1_changes_total` | counter: priority1 changes made |
 | `anyway_clock_set_failures_total` | counter: pmc SETs that failed |
+| `anyway_clock_sm_tlv_sent_total`, `_sm_tlv_failures_total` | counters: ST 2059-2 SM TLV messages sent and not sent; only with `timing = "st2059-2"` and `[st2059] sm_tlv = true` (off by default) |
 
 ## Alerts worth writing
 
@@ -87,4 +92,6 @@ All gauges unless marked counter.
 - `anyway_clock_quality_honest == 0` for 5 min: announcing other than it
   can show (with `--apply-quality` this should not last).
 - `anyway_clock_quality_state{state="free_running"} == 1` on a timehat.
+- `max(anyway_clock_gnss_sanity_alarm) == 1`: GNSS doubted (spoofing or
+  jamming signs); the clock has stepped down from class 6.
 - `anyway_clock_role_applied == 0` for 10 min: a pin waiting on a lock.

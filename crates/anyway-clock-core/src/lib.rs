@@ -20,6 +20,8 @@ pub mod pmc;
 pub mod quality;
 pub mod render;
 pub mod run;
+pub mod sanity;
 pub mod settings;
+pub mod sm;
 pub mod status;
 pub mod ts2phc;

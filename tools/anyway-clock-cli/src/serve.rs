@@ -2,10 +2,12 @@
 // Copyright (C) 2026 Chase Fiore
 
 //! `anyway-clock serve`: a pass every interval. Each pass reads every
-//! source, applies the kept role by the retake-once-locked rule, announces
-//! the honest quality when asked to, remembers the last GNSS lock, and
-//! renders the metrics text. A line goes to standard error (the journal
-//! under systemd) only when something changes.
+//! source, runs the GNSS sanity checks with their history, applies the
+//! kept role by the retake-once-locked rule, announces the honest quality
+//! when asked to, remembers the last believed GNSS lock, sends the ST
+//! 2059-2 SM TLV when the timing asks for it, and renders the metrics
+//! text. A line goes to standard error (the journal under systemd) only
+//! when something changes.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -17,10 +19,12 @@ use anyway_clock_core::metrics::{self, Context};
 use anyway_clock_core::pin::{self, Action, Role};
 use anyway_clock_core::pmc::{GrandmasterSettings, Management, Pmc};
 use anyway_clock_core::quality::{Gnss, State};
+use anyway_clock_core::sanity::{self, Tracker};
 use anyway_clock_core::settings::Settings;
+use anyway_clock_core::sm::LeapTable;
 use anyway_clock_core::status::{self, Programs, Report};
 
-use crate::http;
+use crate::{http, smtx};
 
 /// serve's options.
 #[derive(Debug, Clone)]
@@ -59,6 +63,25 @@ pub struct Memory {
     pub set_failures: u64,
     /// The last line said, so a line repeats only on a change.
     pub said: Vec<String>,
+    /// The GNSS sanity checks' history.
+    pub tracker: Tracker,
+    /// The next SM TLV sequenceId.
+    pub sm_sequence: u16,
+    /// SM TLV messages sent.
+    pub sm_sent: u64,
+    /// SM TLV messages that could not be sent.
+    pub sm_failures: u64,
+    /// GNSS was doubted: the last-lock file is to be removed.
+    pub forget_lock: bool,
+}
+
+/// currentUtcOffset for ptp4l: TAI-UTC at `unix_now`, None (sent as not
+/// valid) without a table that covers now or past its `#@` expiry.
+pub fn utc_offset(leaps: &LeapTable, unix_now: i64) -> Option<i16> {
+    if leaps.expired(unix_now) {
+        return None;
+    }
+    leaps.offset_at(unix_now)
 }
 
 fn unix_now() -> u64 {
@@ -79,6 +102,24 @@ pub fn pass(
     let mut lines = Vec::new();
     if report.state == State::Locked {
         memory.last_lock = Some(Instant::now());
+    }
+    if matches!(report.state, State::Doubted(_)) {
+        // The lock before the doubt is no ground for holdover (the status
+        // tracker degrades it); also forget it on disk, so `status` and a
+        // restart do not measure holdover from it.
+        memory.forget_lock = true;
+        memory.last_lock_written = None;
+    }
+    let alarms = report.sanity.alarms();
+    if !alarms.is_empty() {
+        lines.push(format!(
+            "gnss sanity alarm ({}): GNSS lock doubted, class 6 withheld",
+            alarms
+                .iter()
+                .map(|c| c.label())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
     }
     match &report.action {
         Some(Action::Set(v)) => match management.set_priority1(*v) {
@@ -135,6 +176,123 @@ pub fn pass(
     lines
 }
 
+/// The leap-seconds file, re-read when its modification time changes
+/// (checked once a minute) and at least once an hour.
+struct LeapCache {
+    path: String,
+    table: Result<LeapTable, String>,
+    mtime: Option<SystemTime>,
+    loaded: Instant,
+    checked: Instant,
+    check_every: Duration,
+    /// Why the last re-read was refused and the table kept.
+    refused: Option<String>,
+}
+
+impl LeapCache {
+    fn new(path: String) -> LeapCache {
+        let now = Instant::now();
+        LeapCache {
+            table: status::read_leaps(&path),
+            mtime: std::fs::metadata(&path).and_then(|m| m.modified()).ok(),
+            path,
+            loaded: now,
+            checked: now,
+            check_every: Duration::from_secs(60),
+            refused: None,
+        }
+    }
+
+    fn get(&mut self) -> &Result<LeapTable, String> {
+        if self.checked.elapsed() >= self.check_every {
+            self.checked = Instant::now();
+            let mtime = std::fs::metadata(&self.path)
+                .and_then(|m| m.modified())
+                .ok();
+            if mtime != self.mtime || self.loaded.elapsed() >= Duration::from_secs(3600) {
+                let table = status::read_leaps(&self.path);
+                // A file that fails, or lists fewer entries than the table
+                // held (half written, truncated), does not replace it.
+                let refusal = match (&table, &self.table) {
+                    (Err(e), Ok(_)) => Some(format!("{e}; the table read before is kept")),
+                    (Ok(new), Ok(old)) if new.entries.len() < old.entries.len() => Some(format!(
+                        "{}: {} entries, fewer than the {} held; the table read before is kept",
+                        self.path,
+                        new.entries.len(),
+                        old.entries.len()
+                    )),
+                    _ => None,
+                };
+                if let Some(r) = refusal {
+                    if self.refused.as_ref() != Some(&r) {
+                        eprintln!("anyway-clock: leap-seconds file refused: {r}");
+                    }
+                    self.refused = Some(r);
+                } else {
+                    if table != self.table {
+                        eprintln!("anyway-clock: leap-seconds file {} read again", self.path);
+                    }
+                    self.table = table;
+                    self.refused = None;
+                    self.loaded = Instant::now();
+                }
+                self.mtime = mtime;
+            }
+        }
+        &self.table
+    }
+}
+
+/// Sends this pass's SM TLV when one is due. Returns a line to say when
+/// the sending state changes (said once, not every pass).
+fn send_sm(
+    settings: &Settings,
+    report: &Report,
+    leaps: &LeapTable,
+    unix_now: i64,
+    socket: &mut Option<std::net::UdpSocket>,
+    memory: &mut Memory,
+) -> Option<String> {
+    let m = match smtx::message(settings, report, leaps, unix_now, memory.sm_sequence) {
+        Ok(m) => m,
+        Err(smtx::Skip::Off) => return None,
+        Err(why) => return Some(format!("SM TLV not sent: {why}")),
+    };
+    if socket.is_none() {
+        let Some(via) = smtx::interface_v4(&settings.interface) else {
+            memory.sm_failures += 1;
+            return Some(format!(
+                "SM TLV not sent: {} has no IPv4 address",
+                settings.interface
+            ));
+        };
+        match smtx::socket(via, settings.dscp) {
+            Ok(s) => *socket = Some(s),
+            Err(e) => {
+                memory.sm_failures += 1;
+                return Some(format!("SM TLV not sent: {e}"));
+            }
+        }
+    }
+    let s = socket.as_ref()?;
+    match s.send_to(&m, smtx::destination()) {
+        Ok(_) => {
+            memory.sm_sent += 1;
+            memory.sm_sequence = memory.sm_sequence.wrapping_add(1);
+            Some(format!(
+                "SM TLV sending once a pass, gmLockingStatus {}",
+                m[48 + 18]
+            ))
+        }
+        Err(e) => {
+            memory.sm_failures += 1;
+            // A new socket next pass (the address may have changed).
+            *socket = None;
+            Some(format!("SM TLV not sent: {e}"))
+        }
+    }
+}
+
 /// Runs until killed.
 pub fn run(
     settings: &Settings,
@@ -160,13 +318,29 @@ pub fn run(
         timeout: Duration::from_secs(3),
     };
     let programs = Programs::default();
-    let utc_offset = settings
-        .gnss
-        .as_ref()
-        .and_then(|g| std::fs::read_to_string(&g.leapfile).ok())
-        .or_else(|| std::fs::read_to_string("/usr/share/zoneinfo/leap-seconds.list").ok())
-        .and_then(|t| status::utc_offset_from_leapfile(&t));
+    let mut memory_restore = None;
+    let mut leaps = LeapCache::new(status::leapfile_path(settings));
+    let held_path = last_lock_path.with_file_name("sanity-held");
+    let mut held_written = String::new();
+    if let Ok(text) = std::fs::read_to_string(&held_path) {
+        let left = sanity::decode_held(&text, unix_now(), settings.sanity.hold);
+        memory_restore = Some(left);
+    }
+    let mut sm_socket = None;
+    let mut sm_said = String::new();
+    if smtx::wanted(settings) && options.interval != Duration::from_secs(1) {
+        eprintln!(
+            "anyway-clock: the SM TLV goes out once a pass; ST 2059-2 6.12 asks for once a second, and --interval is {} s",
+            options.interval.as_secs()
+        );
+    }
     let mut memory = Memory::default();
+    if let Some(left) = memory_restore {
+        memory.tracker.restore(started.elapsed(), left);
+        if left.iter().any(Option::is_some) {
+            eprintln!("anyway-clock: GNSS sanity alarms held from before the restart");
+        }
+    }
     let mut last_role_error = None;
     loop {
         let pass_start = Instant::now();
@@ -183,21 +357,55 @@ pub fn run(
                 Role::Auto
             }
         };
-        let readings = status::read(settings, &pmc, &programs);
+        let mut readings = status::read(settings, &pmc, &programs);
+        let table = leaps.get().clone();
+        readings.leaps = Some(table.clone());
+        readings.leaps_refused = leaps.refused.clone();
         let since = memory.last_lock.map(|t| t.elapsed());
-        let report = status::assess(settings, readings, role, since);
-        let lines = pass(
+        let report = status::assess_with(
+            settings,
+            readings,
+            role,
+            since,
+            &mut memory.tracker,
+            started.elapsed(),
+        );
+        let now = unix_now() as i64;
+        let leaps = table.unwrap_or_default();
+        let utc_offset = utc_offset(&leaps, now);
+        let mut lines = pass(
             &pmc,
             &report,
             options.apply_quality,
             utc_offset,
             &mut memory,
         );
+        if let Some(line) = send_sm(settings, &report, &leaps, now, &mut sm_socket, &mut memory) {
+            if line != sm_said {
+                eprintln!("anyway-clock: {line}");
+                sm_said = line;
+            }
+        }
+        // The held alarms, for a restart (only written when they change).
+        let held =
+            sanity::encode_held(unix_now(), memory.tracker.held_remaining(started.elapsed()));
+        if held != held_written {
+            if let Some(dir) = held_path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if std::fs::write(&held_path, &held).is_ok() {
+                held_written = held;
+            }
+        }
+        lines.retain(|l| !l.is_empty());
         if lines != memory.said {
             for l in &lines {
                 eprintln!("anyway-clock: {l}");
             }
             memory.said = lines;
+        }
+        if std::mem::take(&mut memory.forget_lock) {
+            let _ = std::fs::remove_file(last_lock_path);
         }
         if report.state == State::Locked
             && memory
@@ -218,6 +426,7 @@ pub fn run(
             priority1_changes: memory.priority1_changes,
             set_failures: memory.set_failures,
             identities: options.identities,
+            sm_tlv: smtx::wanted(settings).then_some((memory.sm_sent, memory.sm_failures)),
         };
         let rendered = metrics::format(settings, &report, &cx);
         if let Ok(mut t) = text.lock() {
@@ -294,6 +503,10 @@ mod tests {
             ts2phc: Some(Ok(ts2phc::last_sample(&fixture(ts)))),
             gpsd: Ok(gpsd::parse(&fixture("gpsd-no-device.jsonl"))),
             chrony: Ok(chrony::parse_tracking(&fixture("chronyc-tracking-phc.csv")).unwrap()),
+            chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
+            leaps: None,
+            leaps_refused: None,
+            unix_now: 1_798_761_600,
         };
         let report = status::assess(&s, readings, role, memory.last_lock.map(|t| t.elapsed()));
         pass(f, &report, apply, Some(37), memory)
@@ -365,5 +578,119 @@ mod tests {
         let lines = one_pass(&f, Role::Backup, "ts2phc-journal.txt", &mut m, false);
         assert_eq!(m.set_failures, 1);
         assert!(lines[0].contains("could not set priority1 2"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_sanity_alarm_is_said_and_class_6_is_not_announced() {
+        let f = fake("pmc-leading.txt", false);
+        let s = settings();
+        let mut sources = chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap();
+        for x in sources.iter_mut().filter(|x| !x.is_refclock()) {
+            x.offset_s -= 0.3;
+        }
+        let readings = Readings {
+            pmc: f.snapshot(),
+            ts2phc: Some(Ok(ts2phc::last_sample(&fixture("ts2phc-journal.txt")))),
+            gpsd: Ok(gpsd::parse(&fixture("gpsd-no-device.jsonl"))),
+            chrony: Ok(chrony::parse_tracking(&fixture("chronyc-tracking-phc.csv")).unwrap()),
+            chrony_sources: Ok(sources),
+            leaps: None,
+            leaps_refused: None,
+            unix_now: 1_798_761_600,
+        };
+        let mut m = Memory::default();
+        let report = status::assess_with(
+            &s,
+            readings,
+            Role::Auto,
+            None,
+            &mut m.tracker,
+            Duration::ZERO,
+        );
+        let lines = pass(&f, &report, true, Some(37), &mut m);
+        assert_eq!(
+            lines[0],
+            "gnss sanity alarm (ntp): GNSS lock doubted, class 6 withheld"
+        );
+        // Never believed locked: it stays at 248, and no lock is kept.
+        assert!(f.sets.borrow().is_empty(), "{:?}", f.sets.borrow());
+        assert!(m.last_lock.is_none());
+        // The last-lock file is to be removed.
+        assert!(m.forget_lock);
+    }
+
+    #[test]
+    fn an_expired_leap_file_makes_the_utc_offset_not_valid() {
+        let now = 1_798_761_600; // 2027-01-01
+        let fresh = LeapTable::parse("#@\t4102444800\n3692217600\t37\n");
+        let expired = LeapTable::parse("#@\t3960057600\n3692217600\t37\n");
+        assert_eq!(utc_offset(&fresh, now), Some(37));
+        assert_eq!(utc_offset(&expired, now), None);
+        assert_eq!(utc_offset(&LeapTable::default(), now), None);
+        // Sent to ptp4l as not valid.
+        let f = fake("pmc-leading.txt", false);
+        let readings = Readings {
+            pmc: f.snapshot(),
+            ts2phc: Some(Ok(ts2phc::last_sample(&fixture("ts2phc-journal.txt")))),
+            gpsd: Ok(gpsd::parse(&fixture("gpsd-no-device.jsonl"))),
+            chrony: Ok(chrony::parse_tracking(&fixture("chronyc-tracking-phc.csv")).unwrap()),
+            chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
+            leaps: None,
+            leaps_refused: None,
+            unix_now: now,
+        };
+        let report = status::assess(&settings(), readings, Role::Auto, None);
+        pass(
+            &f,
+            &report,
+            true,
+            utc_offset(&expired, now),
+            &mut Memory::default(),
+        );
+        let set = f.sets.borrow()[0].clone();
+        assert!(set.contains("currentUtcOffsetValid 0"), "{set}");
+    }
+
+    #[test]
+    fn the_leap_file_is_read_again_when_it_changes() {
+        let dir = std::env::temp_dir().join(format!("anyway-clock-leaps-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("leap-seconds.list");
+        std::fs::write(&p, "3692217600\t37\n").unwrap();
+        let mut c = LeapCache::new(p.to_str().unwrap().to_string());
+        c.check_every = Duration::ZERO;
+        assert_eq!(c.get().as_ref().unwrap().entries.len(), 1);
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&p, "#@\t4102444800\n3692217600\t37\n4102444800\t38\n").unwrap();
+        // Force a different modification time where the clock is coarse.
+        let f = std::fs::File::options().write(true).open(&p).unwrap();
+        f.set_modified(SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+        let t = c.get().as_ref().unwrap();
+        assert_eq!(t.entries.len(), 2);
+        assert!(t.expires.is_some());
+        assert!(c.refused.is_none());
+        // Half written (fewer entries): refused, the table kept.
+        std::fs::write(&p, "3692217600\t37\n").unwrap();
+        f.set_modified(SystemTime::now() + Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(c.get().as_ref().unwrap().entries.len(), 2);
+        assert!(c
+            .refused
+            .as_ref()
+            .unwrap()
+            .contains("fewer than the 2 held"));
+        // Gone: refused, the table kept.
+        std::fs::remove_file(&p).unwrap();
+        c.mtime = Some(SystemTime::UNIX_EPOCH);
+        assert_eq!(c.get().as_ref().unwrap().entries.len(), 2);
+        assert!(c.refused.as_ref().unwrap().contains("kept"));
+        // Whole again: taken.
+        std::fs::write(&p, "#@\t4102444800\n3692217600\t37\n4102444800\t38\n").unwrap();
+        assert!(c.get().is_ok());
+        assert!(c.refused.is_none());
+        std::fs::remove_file(&p).unwrap();
+        f.set_modified(SystemTime::now()).ok();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

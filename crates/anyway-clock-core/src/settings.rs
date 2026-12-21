@@ -19,7 +19,9 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::quality::{Oscillator, OscillatorKind, Policy};
+use crate::quality::{Degradation, Oscillator, OscillatorKind, Policy};
+use crate::sanity::{Limits, Position};
+use crate::sm::{FrameRate, St2059};
 
 /// The hardware this clock runs on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -144,6 +146,25 @@ struct File {
     chrony: Option<ChronyFile>,
     #[serde(default)]
     linuxptp: Option<LinuxptpFile>,
+    #[serde(default)]
+    st2059: Option<St2059File>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct St2059File {
+    sm_tlv: Option<bool>,
+    frame_rate: Option<String>,
+    local_offset_s: Option<i32>,
+    boundary_hops: Option<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SurveyFile {
+    lat: f64,
+    lon: f64,
+    alt_m: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -154,9 +175,10 @@ struct OscillatorFile {
     adev_tau: Option<f64>,
     timestamp_noise_ns: Option<f64>,
     holdover_drift_ppb: Option<f64>,
+    tolerance_ppm: Option<f64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GnssFile {
     tty: Option<String>,
@@ -168,7 +190,17 @@ struct GnssFile {
     receiver_accuracy_ns: Option<f64>,
     lock_limit_ns: Option<u64>,
     holdover_s: Option<u64>,
+    degraded_class: Option<Degradation>,
     leapfile: Option<String>,
+    sanity: Option<bool>,
+    survey: Option<SurveyFile>,
+    position_limit_m: Option<f64>,
+    satellites_drop_percent: Option<f64>,
+    satellites_drop_min: Option<u32>,
+    alarm_hold_s: Option<u64>,
+    ntp_limit_ms: Option<f64>,
+    ntp_min_sources: Option<usize>,
+    require_sanity_check: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -260,6 +292,10 @@ pub struct Settings {
     pub oscillator: Oscillator,
     /// Lock limit and holdover.
     pub policy: Policy,
+    /// The GNSS sanity checks (timehat profile; off on plain-pi).
+    pub sanity: Limits,
+    /// The ST 2059-2 SM TLV.
+    pub st2059: St2059,
     /// The receiver (TimeHAT profile only).
     pub gnss: Option<Gnss>,
     /// chrony.
@@ -334,6 +370,7 @@ impl Settings {
             adev_tau: None,
             timestamp_noise_ns: None,
             holdover_drift_ppb: None,
+            tolerance_ppm: None,
         });
         let default_kind = match f.profile {
             Profile::TimeHat => OscillatorKind::Tcxo,
@@ -345,6 +382,7 @@ impl Settings {
             adev_tau: o.adev_tau.unwrap_or(1.0),
             timestamp_noise_ns: o.timestamp_noise_ns,
             holdover_drift_ppb: o.holdover_drift_ppb,
+            tolerance_ppm: o.tolerance_ppm,
         };
         // (name, value, zero allowed)
         for (name, v, zero_ok) in [
@@ -361,6 +399,7 @@ impl Settings {
                 oscillator.holdover_drift_ppb,
                 false,
             ),
+            ("oscillator.tolerance_ppm", oscillator.tolerance_ppm, false),
         ] {
             if let Some(v) = v {
                 if !v.is_finite() || v < 0.0 || (v == 0.0 && !zero_ok) {
@@ -382,23 +421,92 @@ impl Settings {
                 "[gnss] is for the timehat profile; plain-pi has no receiver".into(),
             ));
         }
-        let g = g.unwrap_or(GnssFile {
-            tty: None,
-            baud: None,
-            pps_pin: None,
-            pps_channel: None,
-            pulse_width_ns: None,
-            correction_ns: None,
-            receiver_accuracy_ns: None,
-            lock_limit_ns: None,
-            holdover_s: None,
-            leapfile: None,
-        });
+        let g = g.unwrap_or_default();
         let policy = Policy {
             lock_limit_ns: g.lock_limit_ns.unwrap_or(100),
             holdover: Duration::from_secs(g.holdover_s.unwrap_or(300)),
+            degradation: g.degraded_class.unwrap_or(Degradation::B),
             receiver_accuracy_ns: g.receiver_accuracy_ns,
         };
+        let d = Limits::default();
+        let survey = match &g.survey {
+            None => None,
+            Some(p) => {
+                let ok = p.lat.is_finite()
+                    && p.lon.is_finite()
+                    && p.lat.abs() <= 90.0
+                    && p.lon.abs() <= 180.0
+                    && p.alt_m.is_none_or(|a| a.is_finite() && a.abs() < 100_000.0);
+                if !ok {
+                    return Err(Error(
+                        "gnss.survey: lat -90 to 90, lon -180 to 180, alt_m in metres".into(),
+                    ));
+                }
+                Some(Position {
+                    lat_deg: p.lat,
+                    lon_deg: p.lon,
+                    alt_m: p.alt_m,
+                })
+            }
+        };
+        let sanity = Limits {
+            enabled: f.profile.has_gnss() && g.sanity.unwrap_or(true),
+            survey,
+            position_limit_m: g.position_limit_m.unwrap_or(d.position_limit_m),
+            satellites_drop_percent: g
+                .satellites_drop_percent
+                .unwrap_or(d.satellites_drop_percent),
+            satellites_drop_min: g.satellites_drop_min.unwrap_or(d.satellites_drop_min),
+            window: d.window,
+            hold: g.alarm_hold_s.map_or(d.hold, Duration::from_secs),
+            ntp_limit_s: g.ntp_limit_ms.map_or(d.ntp_limit_s, |ms| ms / 1e3),
+            ntp_min_sources: g.ntp_min_sources.unwrap_or(d.ntp_min_sources),
+            require_check: g.require_sanity_check.unwrap_or(false),
+        };
+        if !(sanity.position_limit_m.is_finite() && sanity.position_limit_m > 0.0) {
+            return Err(Error("gnss.position_limit_m: a positive number".into()));
+        }
+        if !(sanity.satellites_drop_percent > 0.0 && sanity.satellites_drop_percent < 100.0) {
+            return Err(Error(
+                "gnss.satellites_drop_percent: more than 0, less than 100".into(),
+            ));
+        }
+        if sanity.satellites_drop_min == 0 {
+            return Err(Error("gnss.satellites_drop_min: 1 or more".into()));
+        }
+        if !(sanity.ntp_limit_s.is_finite() && sanity.ntp_limit_s > 0.0) {
+            return Err(Error("gnss.ntp_limit_ms: a positive number".into()));
+        }
+        if sanity.ntp_min_sources == 0 {
+            return Err(Error("gnss.ntp_min_sources: 1 or more".into()));
+        }
+        let s = f.st2059.unwrap_or(St2059File {
+            sm_tlv: None,
+            frame_rate: None,
+            local_offset_s: None,
+            boundary_hops: None,
+        });
+        let sd = St2059::default();
+        let st2059 = St2059 {
+            sm_tlv: s.sm_tlv.unwrap_or(sd.sm_tlv),
+            frame_rate: match &s.frame_rate {
+                None => sd.frame_rate,
+                Some(t) => FrameRate::parse(t).ok_or_else(|| {
+                    Error(format!(
+                        "st2059.frame_rate {t:?}: a rate such as \"30000/1001\" or \"25\""
+                    ))
+                })?,
+            },
+            local_offset_s: s.local_offset_s.unwrap_or(sd.local_offset_s),
+            boundary_hops: s.boundary_hops.unwrap_or(sd.boundary_hops),
+        };
+        // UTC-12 to UTC+14.
+        if !(-12 * 3600..=14 * 3600).contains(&st2059.local_offset_s) {
+            return Err(Error(format!(
+                "st2059.local_offset_s {}: -43200 to 50400 (UTC-12 to UTC+14)",
+                st2059.local_offset_s
+            )));
+        }
         if !(1..=1_000_000).contains(&policy.lock_limit_ns) {
             return Err(Error(format!(
                 "gnss.lock_limit_ns {}: 1 to 1000000",
@@ -493,6 +601,8 @@ impl Settings {
             dscp,
             oscillator,
             policy,
+            sanity,
+            st2059,
             gnss,
             chrony,
             linuxptp,
@@ -530,6 +640,35 @@ mod tests {
         assert_eq!(s.chrony.servers, vec!["pool.ntp.org".to_string()]);
         assert!(s.chrony.allow.is_empty());
         assert_eq!(s.linuxptp.uds_ro, "/var/run/ptp4l-ro");
+        assert_eq!(s.policy.degradation, Degradation::B);
+        assert!(s.sanity.enabled);
+        assert_eq!(s.sanity.survey, None);
+        assert_eq!(s.sanity.ntp_limit_s, 0.1);
+        assert!(!s.sanity.require_check);
+        assert!(!s.st2059.sm_tlv);
+        assert_eq!(s.st2059.frame_rate.to_string(), "30000/1001");
+        assert_eq!(s.st2059.boundary_hops, 1);
+    }
+
+    #[test]
+    fn sanity_survey_and_st2059_settings() {
+        let s = Settings::parse(
+            "profile = \"timehat\"\ninterface = \"eth1\"\n[oscillator]\ntolerance_ppm = 2.0\n[gnss]\ndegraded_class = \"aes67\"\nntp_limit_ms = 20\nalarm_hold_s = 5\nrequire_sanity_check = true\n[gnss.survey]\nlat = 0.5\nlon = -30.25\nalt_m = 10.0\n[st2059]\nframe_rate = \"50/2\"\nlocal_offset_s = -18000\nsm_tlv = true\nboundary_hops = 3\n",
+        )
+        .unwrap();
+        assert_eq!(s.oscillator.tolerance_ppm, Some(2.0));
+        assert_eq!(s.policy.degradation, Degradation::Aes67);
+        assert_eq!(s.sanity.ntp_limit_s, 0.02);
+        assert_eq!(s.sanity.hold, Duration::from_secs(5));
+        assert!(s.sanity.require_check);
+        assert_eq!(s.sanity.survey.unwrap().alt_m, Some(10.0));
+        assert_eq!(s.st2059.frame_rate.to_string(), "25/1");
+        assert_eq!(s.st2059.local_offset_s, -18000);
+        assert!(s.st2059.sm_tlv);
+        assert_eq!(s.st2059.boundary_hops, 3);
+        // plain-pi has no receiver: the checks are off.
+        let p = Settings::parse("profile = \"plain-pi\"\ninterface = \"eth0\"\n").unwrap();
+        assert!(!p.sanity.enabled);
     }
 
     #[test]
@@ -579,6 +718,18 @@ mod tests {
             "[linuxptp]\nts2phc_unit = \"*\"\n",
             "[linuxptp]\nts2phc_unit = \"a/b\"\n",
             "[linuxptp]\npmc = \"pmc -b 9\"\n",
+            "[oscillator]\ntolerance_ppm = 0.0\n",
+            "[gnss]\ndegraded_class = \"a\"\n",
+            "[gnss.survey]\nlat = 91.0\nlon = 0.0\n",
+            "[gnss.survey]\nlat = 1.0\n",
+            "[gnss]\nposition_limit_m = 0.0\n",
+            "[gnss]\nsatellites_drop_percent = 100.0\n",
+            "[gnss]\nsatellites_drop_min = 0\n",
+            "[gnss]\nntp_limit_ms = -1.0\n",
+            "[gnss]\nntp_min_sources = 0\n",
+            "[st2059]\nframe_rate = \"25/0\"\n",
+            "[st2059]\nlocal_offset_s = 90000\n",
+            "[st2059]\nsmtlv = true\n",
         ] {
             assert!(
                 Settings::parse(&format!("{base}{extra}")).is_err(),

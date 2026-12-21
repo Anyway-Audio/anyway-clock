@@ -154,6 +154,15 @@ pub fn read_tracking(program: &str, timeout: Duration) -> Result<Tracking, Strin
     parse_tracking(&out).map_err(|e| e.to_string())
 }
 
+/// Runs `chronyc -c -n sources` (any user may).
+pub fn read_sources(program: &str, timeout: Duration) -> Result<Vec<Source>, String> {
+    let args = vec!["-c".to_string(), "-n".to_string(), "sources".to_string()];
+    let out = Command::new(program, &args, timeout)
+        .output()
+        .map_err(|e| e.to_string())?;
+    parse_sources(&out).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

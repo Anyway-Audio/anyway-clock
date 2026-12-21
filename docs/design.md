@@ -41,6 +41,96 @@ Rust servo sit on the same library.
   3 s old, and a fix when gpsd has the receiver. `status` fails when the
   clock announces better than it can show, and does not judge when it
   cannot read ts2phc's journal.
+- **Holdover within a specification it can show.** Class 7 lasts while the
+  drift budget (the lock limit plus `oscillator.holdover_drift_ppb` times
+  the time since the lock) stays within ±5 % of a 96 kHz word-clock
+  period, about 521 ns (AES67-2023 A.2.2, the note under Table A.2; the
+  word-clock basis is AES11-2020 5.3.1.1), and at most `gnss.holdover_s`.
+  With no stated drift there is no budget, so no 7. Out of it, after a
+  lock: 187, degradation alternative B (IEEE 1588-2019 Table 4; the
+  IEEE 1588-2008 7.6.2.4 default), or with `gnss.degraded_class = "aes67"`
+  AES67 Table A.2's 150 (stated `oscillator.tolerance_ppm` within ±1 ppm,
+  AES11-2020 5.2.1.1), 158 (within ±10 ppm, 5.2.1.2) or 166 (no stated
+  tolerance). That mapping is our interpretation: Table A.2's 150 and 158
+  describe a clock whose frequency is synchronized to a reference of that
+  accuracy, and the oscillator's own stated free-running tolerance stands
+  in for that reference here. 248 only when never locked, or the lock is
+  not known (after a restart of `serve`, the in-memory lock time is gone;
+  `status` reads the last-lock file in /run). timeTraceable is cleared out
+  of holdover. The drift budget bounds the clock against the reference it
+  was locked to (the GNSS pulse), not against UTC: the receiver's own
+  error is not in it (AES67's holdover specification is about drift from
+  the lock), and is added only to clockAccuracy.
+- **GNSS sanity** (`sanity.rs`, SMPTE ER 1009 5.3). Three signs that the
+  GNSS time may be spoofed or jammed: the fix more than
+  `gnss.position_limit_m` from the surveyed position (`[gnss.survey]`,
+  printed by `anyway-clock survey`); the satellites used falling by half
+  and by at least 4 against the most in the last 60 s; and NTP time
+  against GNSS time beyond `gnss.ntp_limit_ms` (100 ms by default, a
+  figure to set, not a measured one), measured as chrony's median NTP
+  source offset less its PHC reference clock's offset (both against the
+  same system clock). While any holds, and for `gnss.alarm_hold_s` after,
+  GNSS is doubted (state `doubted`): class 6 and 7 are withheld, since
+  ts2phc keeps steering the card's clock from the doubted GNSS (it is not
+  stopped) and the clock is therefore not holding over either. It
+  announces the degraded class (187, or 150/158/166 under
+  `degraded_class = "aes67"`; 248 when never believed locked),
+  clockAccuracy unknown (0xFE), timeTraceable false, timeSource 0xA0
+  (internal oscillator). The lock before a doubt is no ground for
+  holdover afterwards, since the card's clock followed the doubted GNSS:
+  once the alarm clears with GNSS still lost, the clock goes to the
+  degraded class, not 7, and only a fresh believed lock gives 7 again.
+  `serve` also removes the last-lock file on a doubt, so `status` and a
+  restart (248 then) do not measure holdover from it. `serve` keeps the
+  held alarms in a small state
+  file (`sanity-held`, next to the last-lock file in /run) so a restart
+  does not drop a hold; `status` reads it too. The file holds wall-clock
+  times, so a clock stepped forward across a restart shortens a restored
+  hold by the step (or ends it); one stepped back cannot lengthen it. A check that could not run
+  is not a pass: when none ran, `status` warns, and
+  `gnss.require_sanity_check = true` (off by default) withholds class 6
+  the same way while none runs. The first two need gpsd
+  to have the receiver; on the timehat profile ts2phc reads the
+  receiver's port itself, so they say "not checked" there, and only the
+  NTP check runs. A way round it, not built and UNVERIFIED: let gpsd own
+  the serial port and give ts2phc its time of day over TCP
+  (`ts2phc.nmea_remote_host` and `ts2phc.nmea_remote_port`, ts2phc(8)),
+  so gpsd's position and satellite counts become readable again. A satellite fall needs history: `serve` keeps it,
+  `status` (one pass) cannot see one. Not checked: signal strength
+  (C/N0) jumps.
+- **The ST 2059-2 SM TLV** (`sm.rs`, sent by `serve`). Off by default;
+  with `[st2059] sm_tlv = true` and `timing = "st2059-2"`, while ptp4l's
+  port leads, a management COMMAND with the
+  Synchronization Metadata TLV goes out once a pass (one second) to
+  224.0.1.129:320 from ptp4l's port identity (ST 2059-2:2021 6.12, Tables
+  1 and 2): gmLockingStatus 4 while locked to GNSS, else 1;
+  currentLocalOffset from `[st2059] local_offset_s` less TAI-UTC from the
+  leap-seconds file; a listed leap second ahead as a Time Jump (6.13.2);
+  no Daily Jam and no daylight saving (6.13.3 Note 1's initialisation).
+  Without a leap-seconds entry covering now nothing is sent, nor with a
+  file past its `#@` expiry (a newly announced leap second may be missing
+  from it; `status` warns), and ptp4l is then given currentUtcOffsetValid
+  false. `serve` re-reads the file when its modification time changes
+  (checked once a minute) and at least hourly; a read that fails, or lists
+  fewer entries than the table held (a half-written file), is refused, the
+  old table kept, and `status` warns.
+  The new offset goes out from the second after timeOfNextJump: 6.13.2
+  changes once PTP seconds are greater than it. Measured on
+  linuxptp 4.4 in a private network namespace (12-20): a ptp4l follower
+  answers each SM TLV with a multicast MANAGEMENT_ERROR_STATUS
+  (NOT_SUPPORTED), the reply ST 2059-2 Note 1 warns of, so on a network of
+  linuxptp followers every SM TLV draws one multicast reply per follower:
+  N followers add N multicast packets a second. That is why it is off by
+  default. `[st2059] frame_rate` (default 30000/1001) and `boundary_hops`
+  (default 1) set defaultSystemFrameRate and startingBoundaryHops. The
+  message leaves from an ephemeral UDP source port, not 320, because
+  ptp4l holds 320; whether any follower checks the source port of
+  management messages is UNVERIFIED.
+- **PTP management only from listed hosts** (provision/files/nftables.conf,
+  SMPTE ER 1009 5.9 and 5.14). messageType 13 on UDP 319/320 is dropped
+  unless its source is in `PTP_MANAGERS` (site.env), and those are
+  limited to 20 a second (burst 40). `anyway-clock` uses ptp4l's local
+  sockets, which the firewall does not touch.
 - **Rank by quality; force with priority1 alone.** A TCXO or OCXO appliance
   takes 128 with or without GNSS lock: it is a better clock than an AVIO
   (249). No lock-dependent priority, no special case. A plain crystal takes

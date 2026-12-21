@@ -16,3 +16,4 @@ path = "src/main.rs"
 [dependencies]
 anyway-clock-core = { path = "../../crates/anyway-clock-core" }
 if-addrs = "0.16"
+socket2 = { version = "0.6", features = ["all"] }

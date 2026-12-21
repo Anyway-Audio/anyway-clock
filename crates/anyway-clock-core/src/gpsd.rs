@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Chase Fiore
 
 //! gpsd, over its JSON protocol on TCP port 2947: whether a receiver is
-//! attached, its fix mode and how many satellites it uses.
+//! attached, its fix mode, its position and how many satellites it uses.
 //!
 //! On the TimeHAT profile `ts2phc` reads the receiver's serial port itself,
 //! so gpsd sees no device there; gpsd is then a second opinion only, and its
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 /// What gpsd said within the reading window.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Report {
     /// gpsd's release, from its VERSION line.
     pub release: Option<String>,
@@ -27,12 +27,37 @@ pub struct Report {
     pub satellites_used: Option<u32>,
     /// Satellites seen (SKY nSat, or the list's length).
     pub satellites_seen: Option<u32>,
+    /// The last fix's latitude, degrees (TPV lat).
+    pub lat_deg: Option<f64>,
+    /// Its longitude, degrees (TPV lon).
+    pub lon_deg: Option<f64>,
+    /// Its height above the WGS 84 ellipsoid, metres (TPV altHAE; older
+    /// gpsd's alt when altHAE is missing).
+    pub alt_hae_m: Option<f64>,
 }
 
 impl Report {
     /// True when gpsd reports a 2D or 3D fix.
     pub fn has_fix(&self) -> bool {
         self.mode.is_some_and(|m| m >= 2)
+    }
+
+    /// The fix's position: with a 2D or 3D fix, the height only with 3D.
+    pub fn position(&self) -> Option<crate::sanity::Position> {
+        if !self.has_fix() {
+            return None;
+        }
+        let (lat, lon) = (self.lat_deg?, self.lon_deg?);
+        if !lat.is_finite() || !lon.is_finite() || lat.abs() > 90.0 || lon.abs() > 180.0 {
+            return None;
+        }
+        Some(crate::sanity::Position {
+            lat_deg: lat,
+            lon_deg: lon,
+            alt_m: self
+                .alt_hae_m
+                .filter(|a| a.is_finite() && self.mode == Some(3)),
+        })
     }
 }
 
@@ -51,6 +76,14 @@ struct Line {
     n_sat: Option<u32>,
     #[serde(default)]
     satellites: Option<Vec<Satellite>>,
+    #[serde(default)]
+    lat: Option<f64>,
+    #[serde(default)]
+    lon: Option<f64>,
+    #[serde(default, rename = "altHAE")]
+    alt_hae: Option<f64>,
+    #[serde(default)]
+    alt: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -71,6 +104,9 @@ pub fn read_line(report: &mut Report, line: &str) {
         "TPV" => {
             if l.mode.is_some() {
                 report.mode = l.mode;
+                report.lat_deg = l.lat;
+                report.lon_deg = l.lon;
+                report.alt_hae_m = l.alt_hae.or(l.alt);
             }
         }
         "SKY" => {
@@ -132,6 +168,41 @@ pub fn read(addr: SocketAddr, window: Duration) -> std::io::Result<Report> {
     Ok(report)
 }
 
+/// Watches gpsd at `addr` for `window` and returns every 3D fix's
+/// position (for a survey).
+pub fn watch_positions(
+    addr: SocketAddr,
+    window: Duration,
+) -> std::io::Result<Vec<crate::sanity::Position>> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
+    stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+    stream.write_all(b"?WATCH={\"enable\":true,\"json\":true};\n")?;
+    let mut reader = BufReader::new(stream);
+    let mut out = Vec::new();
+    let start = Instant::now();
+    let mut line = String::new();
+    while start.elapsed() < window {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let mut r = Report::default();
+                read_line(&mut r, line.trim());
+                if r.mode == Some(3) {
+                    if let Some(p) = r.position().filter(|p| p.alt_m.is_some()) {
+                        out.push(p);
+                    }
+                }
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,6 +232,23 @@ mod tests {
         assert_eq!(r.satellites_used, Some(14));
         assert_eq!(r.satellites_seen, Some(21));
         assert!(r.has_fix());
+        let p = r.position().unwrap();
+        assert_eq!((p.lat_deg, p.lon_deg, p.alt_m), (0.5, -30.25, Some(12.5)));
+    }
+
+    #[test]
+    fn a_2d_fix_has_no_height_and_no_fix_no_position() {
+        let mut r = Report::default();
+        read_line(
+            &mut r,
+            r#"{"class":"TPV","mode":2,"lat":1.0,"lon":2.0,"alt":30.0}"#,
+        );
+        let p = r.position().unwrap();
+        assert_eq!(p.alt_m, None);
+        read_line(&mut r, r#"{"class":"TPV","mode":1}"#);
+        assert_eq!(r.position(), None);
+        read_line(&mut r, r#"{"class":"TPV","mode":3,"lat":91.0,"lon":2.0}"#);
+        assert_eq!(r.position(), None);
     }
 
     #[test]
