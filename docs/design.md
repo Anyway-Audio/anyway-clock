@@ -76,9 +76,17 @@ Rust servo sit on the same library.
   announces the degraded class (187, or 150/158/166 under
   `degraded_class = "aes67"`; 248 when never believed locked),
   clockAccuracy unknown (0xFE), timeTraceable false, timeSource 0xA0
-  (internal oscillator). `serve` keeps the held alarms in a small state
+  (internal oscillator). The lock before a doubt is no ground for
+  holdover afterwards, since the card's clock followed the doubted GNSS:
+  once the alarm clears with GNSS still lost, the clock goes to the
+  degraded class, not 7, and only a fresh believed lock gives 7 again.
+  `serve` also removes the last-lock file on a doubt, so `status` and a
+  restart (248 then) do not measure holdover from it. `serve` keeps the
+  held alarms in a small state
   file (`sanity-held`, next to the last-lock file in /run) so a restart
-  does not drop a hold; `status` reads it too. A check that could not run
+  does not drop a hold; `status` reads it too. The file holds wall-clock
+  times, so a clock stepped forward across a restart shortens a restored
+  hold by the step (or ends it); one stepped back cannot lengthen it. A check that could not run
   is not a pass: when none ran, `status` warns, and
   `gnss.require_sanity_check = true` (off by default) withholds class 6
   the same way while none runs. The first two need gpsd
@@ -101,8 +109,11 @@ Rust servo sit on the same library.
   no Daily Jam and no daylight saving (6.13.3 Note 1's initialisation).
   Without a leap-seconds entry covering now nothing is sent, nor with a
   file past its `#@` expiry (a newly announced leap second may be missing
-  from it; `status` warns). `serve` re-reads the file when its
-  modification time changes (checked once a minute) and at least hourly.
+  from it; `status` warns), and ptp4l is then given currentUtcOffsetValid
+  false. `serve` re-reads the file when its modification time changes
+  (checked once a minute) and at least hourly; a read that fails, or lists
+  fewer entries than the table held (a half-written file), is refused, the
+  old table kept, and `status` warns.
   The new offset goes out from the second after timeOfNextJump: 6.13.2
   changes once PTP seconds are greater than it. Measured on
   linuxptp 4.4 in a private network namespace (12-20): a ptp4l follower

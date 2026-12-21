@@ -263,9 +263,28 @@ pub fn ntp_offset(sources: &[Source], min_sources: usize) -> Result<(f64, usize)
 pub struct Tracker {
     satellites: VecDeque<(Duration, u32)>,
     held_until: [Option<Duration>; 3],
+    /// GNSS was doubted since the last believed lock: ts2phc steered the
+    /// card's clock from it meanwhile, so the lock before is no ground
+    /// for holdover. Cleared by a fresh believed lock.
+    doubted_since_lock: bool,
 }
 
 impl Tracker {
+    /// True when GNSS has been doubted since the last believed lock.
+    pub fn doubted_since_lock(&self) -> bool {
+        self.doubted_since_lock
+    }
+
+    /// Records this pass's state: a doubt taints the lock before it; a
+    /// believed lock clears the taint.
+    pub fn note_state(&mut self, state: crate::quality::State) {
+        match state {
+            crate::quality::State::Doubted(_) => self.doubted_since_lock = true,
+            crate::quality::State::Locked => self.doubted_since_lock = false,
+            _ => {}
+        }
+    }
+
     /// How much longer each alarm is held after `now`, in
     /// [`Check::ALL`] order (None: not held).
     pub fn held_remaining(&self, now: Duration) -> [Option<Duration>; 3] {
@@ -423,7 +442,10 @@ pub fn encode_held(unix_now: u64, remaining: [Option<Duration>; 3]) -> String {
 
 /// Reads [`encode_held`]'s text back as the time left on each hold at
 /// `unix_now`, never more than `hold` (a clock stepped back must not
-/// stretch a hold). Lines that cannot be read are skipped.
+/// stretch a hold). A clock stepped forward between the write and the
+/// read shortens the hold by the step, or ends it: the file holds wall
+/// clock times, and nothing monotonic survives a restart. Lines that
+/// cannot be read are skipped.
 pub fn decode_held(text: &str, unix_now: u64, hold: Duration) -> [Option<Duration>; 3] {
     let mut out = [None; 3];
     for line in text.lines() {

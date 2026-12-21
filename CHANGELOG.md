@@ -12,7 +12,10 @@
   class 6 and 7 are withheld and the clock announces its degraded class
   (187, or 248 if never believed locked), clockAccuracy 0xFE,
   timeTraceable false, timeSource 0xA0; ts2phc keeps running. Held alarms
-  survive a restart of `serve` (state file `sanity-held` in /run). A check
+  survive a restart of `serve` (state file `sanity-held` in /run; a
+  forward clock step across the restart shortens them). After a doubt,
+  class 7 needs a fresh believed lock: the lock before the doubt only
+  gives the degraded class, and the last-lock file is removed. A check
   that could not run is not a pass: `status` warns when none ran, and the
   new `gnss.require_sanity_check = true` (default false) withholds class 6
   then too. **Existing timehat configs get these checks on by default**
@@ -42,8 +45,10 @@
   the leap-seconds file), a coming leap second; no Daily Jam, no daylight
   saving; sent from an ephemeral UDP port. The new offset goes out once
   PTP seconds pass timeOfNextJump (6.13.2). The leap-seconds file is read
-  again when it changes and at least hourly; past its `#@` expiry no SM
-  TLV is sent and `status` warns. `[st2059]` settings: `sm_tlv`
+  again when it changes and at least hourly (a failing or shorter file is
+  refused and the old table kept, with a `status` warning); past its `#@`
+  expiry no SM TLV is sent, ptp4l gets currentUtcOffsetValid false, and
+  `status` warns. `[st2059]` settings: `sm_tlv`
   (default false), `frame_rate` (30000/1001), `local_offset_s` (0),
   `boundary_hops` (1). Counters `anyway_clock_sm_tlv_sent_total` and
   `_sm_tlv_failures_total`.

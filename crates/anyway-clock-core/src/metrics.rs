@@ -475,6 +475,7 @@ mod tests {
             chrony: Ok(chrony::parse_tracking(&fixture("chronyc-tracking-phc.csv")).unwrap()),
             chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
             leaps: None,
+            leaps_refused: None,
             unix_now: 1_798_761_600,
         };
         let r = assess(&s, rd, Role::Primary, None);

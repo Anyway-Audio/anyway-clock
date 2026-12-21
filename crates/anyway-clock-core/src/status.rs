@@ -37,6 +37,9 @@ pub struct Readings {
     /// The leap-seconds file, when read ([`read_leaps`]; `serve` keeps
     /// its own copy and re-reads it when it changes).
     pub leaps: Option<Result<LeapTable, String>>,
+    /// Why `serve` refused its last re-read of the leap-seconds file and
+    /// kept the table it had.
+    pub leaps_refused: Option<String>,
     /// When this was read, Unix seconds.
     pub unix_now: i64,
 }
@@ -113,6 +116,7 @@ pub fn read(settings: &Settings, management: &dyn Management, programs: &Program
             Err("not read".into())
         },
         leaps: None,
+        leaps_refused: None,
         unix_now: unix_now(),
     }
 }
@@ -275,13 +279,22 @@ pub fn assess_with(
     } else {
         Verdict::default()
     };
-    let state = quality::state(
+    let mut state = quality::state(
         gnss,
         since_lock,
         sanity.doubted(),
         &settings.oscillator,
         &settings.policy,
     );
+    // After a doubt, the lock before it is no ground for holdover: ts2phc
+    // steered the card's clock from the doubted GNSS. Only a fresh
+    // believed lock gives class 7 again.
+    if let State::Holdover(d) = state {
+        if tracker.doubted_since_lock() {
+            state = State::Degraded(d);
+        }
+    }
+    tracker.note_state(state);
     let honest = quality::honest(state, &settings.oscillator, &settings.policy);
     let lock = pin::lock(&readings.pmc, state, settings.policy.lock_limit_ns);
     let mut f = Vec::new();
@@ -518,7 +531,11 @@ pub fn assess_with(
             ),
         ),
         Some(Err(e)) => add(Level::Warn, "leap seconds", e.clone()),
-        _ => {}
+        _ => {
+            if let Some(r) = &readings.leaps_refused {
+                add(Level::Warn, "leap seconds", r.clone());
+            }
+        }
     }
     if let Ok(g) = &readings.gpsd {
         if g.devices.unwrap_or(0) > 0 {
@@ -706,6 +723,7 @@ mod tests {
             chrony: Ok(chrony::parse_tracking(&fixture("chronyc-tracking-phc.csv")).unwrap()),
             chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
             leaps: None,
+            leaps_refused: None,
             unix_now: 1_798_761_600,
         }
     }
@@ -818,6 +836,39 @@ mod tests {
         // Never believed locked: 248.
         let r = assess(&s, rd, Role::Auto, None);
         assert_eq!(r.honest.quality.class, 248);
+    }
+
+    #[test]
+    fn no_class_7_from_a_lock_before_a_doubt() {
+        let s = Settings::parse(
+            "profile = \"timehat\"\ninterface = \"eth1\"\ndomain = 110\n[oscillator]\nholdover_drift_ppb = 10.0\n[gnss]\nreceiver_accuracy_ns = 0\n",
+        )
+        .unwrap();
+        let good = readings("pmc-leading.txt", "ts2phc-journal.txt");
+        let mut doubted = good.clone();
+        if let Ok(src) = doubted.chrony_sources.as_mut() {
+            for x in src.iter_mut().filter(|x| !x.is_refclock()) {
+                x.offset_s += 0.5;
+            }
+        }
+        let mut lost = good.clone();
+        lost.ts2phc = Some(Ok(None));
+        let mut t = Tracker::default();
+        let at = |s: u64| Duration::from_secs(s);
+        let r = assess_with(&s, doubted, Role::Auto, Some(at(1)), &mut t, at(0));
+        assert_eq!(r.state, State::Doubted(Some(at(1))));
+        // The alarm has cleared (past its 60 s hold) and GNSS is lost: the
+        // lock before the doubt gives no class 7.
+        let r = assess_with(&s, lost.clone(), Role::Auto, Some(at(20)), &mut t, at(61));
+        assert!(!r.sanity.doubted(), "{:?}", r.sanity);
+        assert_eq!(r.state, State::Degraded(at(20)));
+        assert_eq!(r.honest.quality.class, 187);
+        // A fresh believed lock, then lost: holdover again.
+        let r = assess_with(&s, good, Role::Auto, None, &mut t, at(62));
+        assert_eq!(r.state, State::Locked);
+        let r = assess_with(&s, lost, Role::Auto, Some(at(20)), &mut t, at(82));
+        assert_eq!(r.state, State::Holdover(at(20)));
+        assert_eq!(r.honest.quality.class, 7);
     }
 
     #[test]
@@ -974,6 +1025,9 @@ mod tests {
         rd.leaps = Some(Ok(LeapTable::parse("#@\t4102444800\n3692217600\t37\n")));
         let r = assess(&s, rd.clone(), Role::Auto, None);
         assert!(r.findings.iter().all(|f| f.what != "leap seconds"));
+        rd.leaps_refused = Some("1 entries, fewer than the 28 held".into());
+        let r = assess(&s, rd.clone(), Role::Auto, None);
+        assert!(finding(&r, "leap seconds").detail.contains("fewer"));
         assert!(read_leaps("/nonexistent/leap-seconds.list").is_err());
     }
 }

@@ -71,6 +71,17 @@ pub struct Memory {
     pub sm_sent: u64,
     /// SM TLV messages that could not be sent.
     pub sm_failures: u64,
+    /// GNSS was doubted: the last-lock file is to be removed.
+    pub forget_lock: bool,
+}
+
+/// currentUtcOffset for ptp4l: TAI-UTC at `unix_now`, None (sent as not
+/// valid) without a table that covers now or past its `#@` expiry.
+pub fn utc_offset(leaps: &LeapTable, unix_now: i64) -> Option<i16> {
+    if leaps.expired(unix_now) {
+        return None;
+    }
+    leaps.offset_at(unix_now)
 }
 
 fn unix_now() -> u64 {
@@ -91,6 +102,13 @@ pub fn pass(
     let mut lines = Vec::new();
     if report.state == State::Locked {
         memory.last_lock = Some(Instant::now());
+    }
+    if matches!(report.state, State::Doubted(_)) {
+        // The lock before the doubt is no ground for holdover (the status
+        // tracker degrades it); also forget it on disk, so `status` and a
+        // restart do not measure holdover from it.
+        memory.forget_lock = true;
+        memory.last_lock_written = None;
     }
     let alarms = report.sanity.alarms();
     if !alarms.is_empty() {
@@ -167,6 +185,8 @@ struct LeapCache {
     loaded: Instant,
     checked: Instant,
     check_every: Duration,
+    /// Why the last re-read was refused and the table kept.
+    refused: Option<String>,
 }
 
 impl LeapCache {
@@ -179,6 +199,7 @@ impl LeapCache {
             loaded: now,
             checked: now,
             check_every: Duration::from_secs(60),
+            refused: None,
         }
     }
 
@@ -190,12 +211,32 @@ impl LeapCache {
                 .ok();
             if mtime != self.mtime || self.loaded.elapsed() >= Duration::from_secs(3600) {
                 let table = status::read_leaps(&self.path);
-                if table != self.table {
-                    eprintln!("anyway-clock: leap-seconds file {} read again", self.path);
+                // A file that fails, or lists fewer entries than the table
+                // held (half written, truncated), does not replace it.
+                let refusal = match (&table, &self.table) {
+                    (Err(e), Ok(_)) => Some(format!("{e}; the table read before is kept")),
+                    (Ok(new), Ok(old)) if new.entries.len() < old.entries.len() => Some(format!(
+                        "{}: {} entries, fewer than the {} held; the table read before is kept",
+                        self.path,
+                        new.entries.len(),
+                        old.entries.len()
+                    )),
+                    _ => None,
+                };
+                if let Some(r) = refusal {
+                    if self.refused.as_ref() != Some(&r) {
+                        eprintln!("anyway-clock: leap-seconds file refused: {r}");
+                    }
+                    self.refused = Some(r);
+                } else {
+                    if table != self.table {
+                        eprintln!("anyway-clock: leap-seconds file {} read again", self.path);
+                    }
+                    self.table = table;
+                    self.refused = None;
+                    self.loaded = Instant::now();
                 }
-                self.table = table;
                 self.mtime = mtime;
-                self.loaded = Instant::now();
             }
         }
         &self.table
@@ -319,6 +360,7 @@ pub fn run(
         let mut readings = status::read(settings, &pmc, &programs);
         let table = leaps.get().clone();
         readings.leaps = Some(table.clone());
+        readings.leaps_refused = leaps.refused.clone();
         let since = memory.last_lock.map(|t| t.elapsed());
         let report = status::assess_with(
             settings,
@@ -330,7 +372,7 @@ pub fn run(
         );
         let now = unix_now() as i64;
         let leaps = table.unwrap_or_default();
-        let utc_offset = leaps.offset_at(now);
+        let utc_offset = utc_offset(&leaps, now);
         let mut lines = pass(
             &pmc,
             &report,
@@ -361,6 +403,9 @@ pub fn run(
                 eprintln!("anyway-clock: {l}");
             }
             memory.said = lines;
+        }
+        if std::mem::take(&mut memory.forget_lock) {
+            let _ = std::fs::remove_file(last_lock_path);
         }
         if report.state == State::Locked
             && memory
@@ -460,6 +505,7 @@ mod tests {
             chrony: Ok(chrony::parse_tracking(&fixture("chronyc-tracking-phc.csv")).unwrap()),
             chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
             leaps: None,
+            leaps_refused: None,
             unix_now: 1_798_761_600,
         };
         let report = status::assess(&s, readings, role, memory.last_lock.map(|t| t.elapsed()));
@@ -549,6 +595,7 @@ mod tests {
             chrony: Ok(chrony::parse_tracking(&fixture("chronyc-tracking-phc.csv")).unwrap()),
             chrony_sources: Ok(sources),
             leaps: None,
+            leaps_refused: None,
             unix_now: 1_798_761_600,
         };
         let mut m = Memory::default();
@@ -568,6 +615,40 @@ mod tests {
         // Never believed locked: it stays at 248, and no lock is kept.
         assert!(f.sets.borrow().is_empty(), "{:?}", f.sets.borrow());
         assert!(m.last_lock.is_none());
+        // The last-lock file is to be removed.
+        assert!(m.forget_lock);
+    }
+
+    #[test]
+    fn an_expired_leap_file_makes_the_utc_offset_not_valid() {
+        let now = 1_798_761_600; // 2027-01-01
+        let fresh = LeapTable::parse("#@\t4102444800\n3692217600\t37\n");
+        let expired = LeapTable::parse("#@\t3960057600\n3692217600\t37\n");
+        assert_eq!(utc_offset(&fresh, now), Some(37));
+        assert_eq!(utc_offset(&expired, now), None);
+        assert_eq!(utc_offset(&LeapTable::default(), now), None);
+        // Sent to ptp4l as not valid.
+        let f = fake("pmc-leading.txt", false);
+        let readings = Readings {
+            pmc: f.snapshot(),
+            ts2phc: Some(Ok(ts2phc::last_sample(&fixture("ts2phc-journal.txt")))),
+            gpsd: Ok(gpsd::parse(&fixture("gpsd-no-device.jsonl"))),
+            chrony: Ok(chrony::parse_tracking(&fixture("chronyc-tracking-phc.csv")).unwrap()),
+            chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
+            leaps: None,
+            leaps_refused: None,
+            unix_now: now,
+        };
+        let report = status::assess(&settings(), readings, Role::Auto, None);
+        pass(
+            &f,
+            &report,
+            true,
+            utc_offset(&expired, now),
+            &mut Memory::default(),
+        );
+        let set = f.sets.borrow()[0].clone();
+        assert!(set.contains("currentUtcOffsetValid 0"), "{set}");
     }
 
     #[test]
@@ -588,6 +669,26 @@ mod tests {
         let t = c.get().as_ref().unwrap();
         assert_eq!(t.entries.len(), 2);
         assert!(t.expires.is_some());
+        assert!(c.refused.is_none());
+        // Half written (fewer entries): refused, the table kept.
+        std::fs::write(&p, "3692217600\t37\n").unwrap();
+        f.set_modified(SystemTime::now() + Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(c.get().as_ref().unwrap().entries.len(), 2);
+        assert!(c
+            .refused
+            .as_ref()
+            .unwrap()
+            .contains("fewer than the 2 held"));
+        // Gone: refused, the table kept.
+        std::fs::remove_file(&p).unwrap();
+        c.mtime = Some(SystemTime::UNIX_EPOCH);
+        assert_eq!(c.get().as_ref().unwrap().entries.len(), 2);
+        assert!(c.refused.as_ref().unwrap().contains("kept"));
+        // Whole again: taken.
+        std::fs::write(&p, "#@\t4102444800\n3692217600\t37\n4102444800\t38\n").unwrap();
+        assert!(c.get().is_ok());
+        assert!(c.refused.is_none());
         std::fs::remove_file(&p).unwrap();
         f.set_modified(SystemTime::now()).ok();
         let _ = std::fs::remove_dir_all(&dir);
