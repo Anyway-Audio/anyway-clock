@@ -124,6 +124,8 @@ impl Default for St2059 {
 pub struct LeapTable {
     /// (Unix seconds, TAI-UTC), in file order.
     pub entries: Vec<(i64, i16)>,
+    /// When the file stops being valid (its `#@` line), Unix seconds.
+    pub expires: Option<i64>,
 }
 
 impl LeapTable {
@@ -140,7 +142,18 @@ impl LeapTable {
             })
             .collect();
         entries.sort_by_key(|e| e.0);
-        LeapTable { entries }
+        let expires = text.lines().find_map(|l| {
+            let rest = l.trim_start().strip_prefix("#@")?;
+            let ntp: i64 = rest.split_whitespace().next()?.parse().ok()?;
+            Some(ntp - NTP_TO_UNIX)
+        });
+        LeapTable { entries, expires }
+    }
+
+    /// True when the file states an expiry and `unix` is past it: a leap
+    /// second announced after it was written may be missing.
+    pub fn expired(&self, unix: i64) -> bool {
+        self.expires.is_some_and(|e| unix > e)
     }
 
     /// TAI less UTC at `unix` seconds (None before the first entry or
@@ -229,12 +242,24 @@ pub struct Metadata {
 
 impl Metadata {
     /// The values at `unix_now` (UTC seconds) for `state`. None without a
-    /// leap table that covers now: currentLocalOffset depends on TAI-UTC,
-    /// and a guessed one is not sent.
+    /// leap table that covers now, or with one past its `#@` expiry:
+    /// currentLocalOffset depends on TAI-UTC, and a guessed one, or a
+    /// coming leap second the file may not know, is not sent.
+    ///
+    /// ST 2059-2 6.13.2 changes the values once the grandmaster's PTP
+    /// seconds are *greater* than timeOfNextJump, the PTP second after the
+    /// leap, which is the change's Unix second plus the new offset. So at
+    /// the change's own Unix second the old offset and the jump are still
+    /// sent, and from the next second the new offset with no jump: the
+    /// table is read at `unix_now - 1`.
     pub fn at(st: &St2059, state: State, leaps: &LeapTable, unix_now: i64) -> Option<Metadata> {
-        let tai_utc = leaps.offset_at(unix_now)?;
+        if leaps.expired(unix_now) {
+            return None;
+        }
+        let passed = unix_now - 1;
+        let tai_utc = leaps.offset_at(passed)?;
         let current = st.local_offset_s - i32::from(tai_utc);
-        let (jump, next_jump, leap_bit) = match leaps.next_after(unix_now) {
+        let (jump, next_jump, leap_bit) = match leaps.next_after(passed) {
             // An inserted second raises TAI-UTC by one and lowers
             // currentLocalOffset by one: jumpSeconds -1 (6.13.2). The PTP
             // second after it is the change's Unix time plus the new
@@ -319,7 +344,8 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    const LEAPS: &str = "#$\t 3676924800\n#@\t3960057600\n2272060800\t10\t# 1 Jan 1972\n3692217600\t37\t# 1 Jan 2017\n";
+    const LEAPS: &str =
+        "#$\t 3676924800\n2272060800\t10\t# 1 Jan 1972\n3692217600\t37\t# 1 Jan 2017\n";
 
     #[test]
     fn frame_rates_in_lowest_terms() {
@@ -400,11 +426,33 @@ mod tests {
             md.time_of_next_jump,
             (4_102_444_800 - NTP_TO_UNIX + 38) as u64
         );
+        // At the change's own Unix second (PTP second == timeOfNextJump):
+        // not yet passed, the old values still go out.
+        let t = 4_102_444_800 - NTP_TO_UNIX;
+        let at_t = Metadata::at(&st, State::Locked, &l2, t).unwrap();
+        assert_eq!((at_t.current_local_offset, at_t.jump_seconds), (-18037, -1));
+        assert_eq!(at_t.time_of_next_jump, (t + 38) as u64);
+        // One second later (PTP seconds greater than timeOfNextJump): moved.
+        let after_t = Metadata::at(&st, State::Locked, &l2, t + 1).unwrap();
+        assert_eq!(
+            (after_t.current_local_offset, after_t.jump_seconds),
+            (-18038, 0)
+        );
+        assert_eq!(after_t.leap_second_jump, 0);
         // Past it: the offset has moved and nothing is signalled.
         let after = 4_102_444_800 - NTP_TO_UNIX + 10;
         let md = Metadata::at(&st, State::Locked, &l2, after).unwrap();
         assert_eq!(md.current_local_offset, -18038);
         assert_eq!(md.jump_seconds, 0);
+        // An expired file (its #@ line, NTP 3960057600 = 2025-06-28): not
+        // trusted, not sent.
+        let expiring = LeapTable::parse(&format!("#@\t3960057600\n{LEAPS}"));
+        assert_eq!(expiring.expires, Some(3_960_057_600 - NTP_TO_UNIX));
+        assert!(expiring.expired(now));
+        assert!(Metadata::at(&st, State::Locked, &expiring, now).is_none());
+        let fresh = LeapTable::parse(&format!("#@\t4102444800\n{LEAPS}"));
+        assert!(!fresh.expired(now));
+        assert!(Metadata::at(&st, State::Locked, &fresh, now).is_some());
         // No leap table: not sent.
         assert!(Metadata::at(&st, State::Locked, &LeapTable::default(), now).is_none());
     }

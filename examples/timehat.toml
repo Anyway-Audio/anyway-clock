@@ -58,12 +58,18 @@ lock_limit_ns = 100
 holdover_s = 300
 # The class once out of holdover: "b" announces 187 (IEEE 1588-2008
 # 7.6.2.4's default); "aes67" announces AES67 Table A.2's 150 when
-# oscillator.tolerance_ppm is 1 or less, 158 when 10 or less, else 166.
+# oscillator.tolerance_ppm is 1 or less, 158 when 10 or less, else 166
+# (our interpretation: Table A.2 means a frequency synchronized to a
+# reference of that accuracy; the oscillator's own tolerance stands in).
 degraded_class = "b"
 
-# GNSS sanity (SMPTE ER 1009 5.3). While an alarm holds, class 6 is
-# withheld: the clock goes to holdover from its last believed lock.
+# GNSS sanity (SMPTE ER 1009 5.3). While an alarm holds, GNSS is doubted:
+# class 6 and 7 are withheld, and the clock announces degraded_class (248
+# if never believed locked) with accuracy unknown. ts2phc is not stopped.
 # sanity = true
+# A check that cannot run is not a pass: status warns when none ran. True
+# withholds class 6 the same way while none runs.
+# require_sanity_check = false
 # The fix may be this far from [gnss.survey], metres.
 # position_limit_m = 100
 # Satellites used falling by this many per cent, and by at least

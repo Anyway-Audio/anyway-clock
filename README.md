@@ -32,14 +32,16 @@ only with priority1, which IEEE 1588-2019 9.3.4 compares first.
 | Locked to GNSS, no GNSS sanity alarm | 6 | lock limit plus the receiver's stated error, else unknown |
 | Holdover, within its specification | 7 | that plus stated drift, else unknown |
 | Out of holdover specification, after a lock | 187 (or AES67 150/158/166 by choice) | as holdover |
-| Free running, never locked | 248 | unknown (0xFE) |
+| GNSS doubted by a sanity alarm, after a lock | 187 (or 150/158/166, as above) | unknown (0xFE) |
+| Free running, never locked (or doubted and never locked) | 248 | unknown (0xFE) |
 
 Holdover's specification is AES67's: the drift budget (lock limit plus the
 stated holdover drift times the time since the lock) within ±5 % of a
 96 kHz period, about 521 ns, and at most `holdover_s`. No stated drift, no
 class 7. A GNSS sanity alarm (the fix moved from its survey, satellites
-falling sharply, GNSS time against NTP time) withholds class 6
-([docs/design.md](docs/design.md)).
+falling sharply, GNSS time against NTP time) withholds class 6 and 7:
+ts2phc still steers from the doubted GNSS, so the clock is not holding
+over either ([docs/design.md](docs/design.md)).
 
 **TODO (oscillator figures):** this README states no figures for the
 TimeHAT's TCXO or the Raspberry Pi's crystal. Needed for each, from its

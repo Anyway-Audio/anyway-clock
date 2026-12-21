@@ -57,10 +57,10 @@ All gauges unless marked counter.
 
 | Metric | Meaning |
 |---|---|
-| `anyway_clock_quality_state{state}` | 1 for `locked`, `holdover`, `degraded` (out of holdover specification) or `free_running` |
+| `anyway_clock_quality_state{state}` | 1 for `locked`, `holdover`, `degraded` (out of holdover specification), `doubted` (a GNSS sanity alarm holds) or `free_running` |
 | `anyway_clock_honest_clock_class`, `_honest_clock_accuracy`, `_honest_offset_scaled_log_variance` | What the clock can show |
 | `anyway_clock_quality_honest` | 1 when announced equals honest |
-| `anyway_clock_holdover_seconds` | Since the last believed GNSS lock; only in holdover or degraded |
+| `anyway_clock_holdover_seconds` | Since the last believed GNSS lock; only in holdover, degraded or doubted |
 
 ### GNSS and the system clock
 

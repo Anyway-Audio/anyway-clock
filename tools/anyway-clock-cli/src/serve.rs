@@ -19,7 +19,7 @@ use anyway_clock_core::metrics::{self, Context};
 use anyway_clock_core::pin::{self, Action, Role};
 use anyway_clock_core::pmc::{GrandmasterSettings, Management, Pmc};
 use anyway_clock_core::quality::{Gnss, State};
-use anyway_clock_core::sanity::Tracker;
+use anyway_clock_core::sanity::{self, Tracker};
 use anyway_clock_core::settings::Settings;
 use anyway_clock_core::sm::LeapTable;
 use anyway_clock_core::status::{self, Programs, Report};
@@ -158,6 +158,50 @@ pub fn pass(
     lines
 }
 
+/// The leap-seconds file, re-read when its modification time changes
+/// (checked once a minute) and at least once an hour.
+struct LeapCache {
+    path: String,
+    table: Result<LeapTable, String>,
+    mtime: Option<SystemTime>,
+    loaded: Instant,
+    checked: Instant,
+    check_every: Duration,
+}
+
+impl LeapCache {
+    fn new(path: String) -> LeapCache {
+        let now = Instant::now();
+        LeapCache {
+            table: status::read_leaps(&path),
+            mtime: std::fs::metadata(&path).and_then(|m| m.modified()).ok(),
+            path,
+            loaded: now,
+            checked: now,
+            check_every: Duration::from_secs(60),
+        }
+    }
+
+    fn get(&mut self) -> &Result<LeapTable, String> {
+        if self.checked.elapsed() >= self.check_every {
+            self.checked = Instant::now();
+            let mtime = std::fs::metadata(&self.path)
+                .and_then(|m| m.modified())
+                .ok();
+            if mtime != self.mtime || self.loaded.elapsed() >= Duration::from_secs(3600) {
+                let table = status::read_leaps(&self.path);
+                if table != self.table {
+                    eprintln!("anyway-clock: leap-seconds file {} read again", self.path);
+                }
+                self.table = table;
+                self.mtime = mtime;
+                self.loaded = Instant::now();
+            }
+        }
+        &self.table
+    }
+}
+
 /// Sends this pass's SM TLV when one is due. Returns a line to say when
 /// the sending state changes (said once, not every pass).
 fn send_sm(
@@ -233,13 +277,14 @@ pub fn run(
         timeout: Duration::from_secs(3),
     };
     let programs = Programs::default();
-    let leaps = settings
-        .gnss
-        .as_ref()
-        .and_then(|g| std::fs::read_to_string(&g.leapfile).ok())
-        .or_else(|| std::fs::read_to_string("/usr/share/zoneinfo/leap-seconds.list").ok())
-        .map(|t| LeapTable::parse(&t))
-        .unwrap_or_default();
+    let mut memory_restore = None;
+    let mut leaps = LeapCache::new(status::leapfile_path(settings));
+    let held_path = last_lock_path.with_file_name("sanity-held");
+    let mut held_written = String::new();
+    if let Ok(text) = std::fs::read_to_string(&held_path) {
+        let left = sanity::decode_held(&text, unix_now(), settings.sanity.hold);
+        memory_restore = Some(left);
+    }
     let mut sm_socket = None;
     let mut sm_said = String::new();
     if smtx::wanted(settings) && options.interval != Duration::from_secs(1) {
@@ -249,6 +294,12 @@ pub fn run(
         );
     }
     let mut memory = Memory::default();
+    if let Some(left) = memory_restore {
+        memory.tracker.restore(started.elapsed(), left);
+        if left.iter().any(Option::is_some) {
+            eprintln!("anyway-clock: GNSS sanity alarms held from before the restart");
+        }
+    }
     let mut last_role_error = None;
     loop {
         let pass_start = Instant::now();
@@ -265,7 +316,9 @@ pub fn run(
                 Role::Auto
             }
         };
-        let readings = status::read(settings, &pmc, &programs);
+        let mut readings = status::read(settings, &pmc, &programs);
+        let table = leaps.get().clone();
+        readings.leaps = Some(table.clone());
         let since = memory.last_lock.map(|t| t.elapsed());
         let report = status::assess_with(
             settings,
@@ -276,6 +329,7 @@ pub fn run(
             started.elapsed(),
         );
         let now = unix_now() as i64;
+        let leaps = table.unwrap_or_default();
         let utc_offset = leaps.offset_at(now);
         let mut lines = pass(
             &pmc,
@@ -288,6 +342,17 @@ pub fn run(
             if line != sm_said {
                 eprintln!("anyway-clock: {line}");
                 sm_said = line;
+            }
+        }
+        // The held alarms, for a restart (only written when they change).
+        let held =
+            sanity::encode_held(unix_now(), memory.tracker.held_remaining(started.elapsed()));
+        if held != held_written {
+            if let Some(dir) = held_path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if std::fs::write(&held_path, &held).is_ok() {
+                held_written = held;
             }
         }
         lines.retain(|l| !l.is_empty());
@@ -394,6 +459,8 @@ mod tests {
             gpsd: Ok(gpsd::parse(&fixture("gpsd-no-device.jsonl"))),
             chrony: Ok(chrony::parse_tracking(&fixture("chronyc-tracking-phc.csv")).unwrap()),
             chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
+            leaps: None,
+            unix_now: 1_798_761_600,
         };
         let report = status::assess(&s, readings, role, memory.last_lock.map(|t| t.elapsed()));
         pass(f, &report, apply, Some(37), memory)
@@ -481,6 +548,8 @@ mod tests {
             gpsd: Ok(gpsd::parse(&fixture("gpsd-no-device.jsonl"))),
             chrony: Ok(chrony::parse_tracking(&fixture("chronyc-tracking-phc.csv")).unwrap()),
             chrony_sources: Ok(sources),
+            leaps: None,
+            unix_now: 1_798_761_600,
         };
         let mut m = Memory::default();
         let report = status::assess_with(
@@ -499,5 +568,28 @@ mod tests {
         // Never believed locked: it stays at 248, and no lock is kept.
         assert!(f.sets.borrow().is_empty(), "{:?}", f.sets.borrow());
         assert!(m.last_lock.is_none());
+    }
+
+    #[test]
+    fn the_leap_file_is_read_again_when_it_changes() {
+        let dir = std::env::temp_dir().join(format!("anyway-clock-leaps-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("leap-seconds.list");
+        std::fs::write(&p, "3692217600\t37\n").unwrap();
+        let mut c = LeapCache::new(p.to_str().unwrap().to_string());
+        c.check_every = Duration::ZERO;
+        assert_eq!(c.get().as_ref().unwrap().entries.len(), 1);
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&p, "#@\t4102444800\n3692217600\t37\n4102444800\t38\n").unwrap();
+        // Force a different modification time where the clock is coarse.
+        let f = std::fs::File::options().write(true).open(&p).unwrap();
+        f.set_modified(SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+        let t = c.get().as_ref().unwrap();
+        assert_eq!(t.entries.len(), 2);
+        assert!(t.expires.is_some());
+        std::fs::remove_file(&p).unwrap();
+        f.set_modified(SystemTime::now()).ok();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -106,11 +106,14 @@ pub enum Gnss {
 pub enum State {
     /// Locked to GNSS.
     Locked,
-    /// Lost GNSS (or GNSS is doubted) this long ago, still within the
-    /// holdover specification.
+    /// Lost GNSS this long ago, still within the holdover specification.
     Holdover(Duration),
     /// Was locked this long ago, now out of the holdover specification.
     Degraded(Duration),
+    /// A GNSS sanity alarm holds: GNSS is not believed. ts2phc still
+    /// steers the card's clock from it, so this is not holdover either.
+    /// The time since the last believed lock (None: none known).
+    Doubted(Option<Duration>),
     /// Never locked, or the lock is not known: free running.
     FreeRunning,
 }
@@ -122,12 +125,22 @@ impl State {
             State::Locked => "locked",
             State::Holdover(_) => "holdover",
             State::Degraded(_) => "degraded",
+            State::Doubted(_) => "doubted",
             State::FreeRunning => "free_running",
         }
     }
 
+    /// The time since the last believed lock, when there is one.
+    pub fn since_lock(self) -> Option<Duration> {
+        match self {
+            State::Holdover(d) | State::Degraded(d) | State::Doubted(Some(d)) => Some(d),
+            _ => None,
+        }
+    }
+
     /// Every label, for metrics.
-    pub const LABELS: [&'static str; 4] = ["locked", "holdover", "degraded", "free_running"];
+    pub const LABELS: [&'static str; 5] =
+        ["locked", "holdover", "degraded", "doubted", "free_running"];
 }
 
 impl fmt::Display for State {
@@ -140,6 +153,14 @@ impl fmt::Display for State {
                 "out of holdover specification, {} s since lock",
                 d.as_secs()
             ),
+            State::Doubted(Some(d)) => write!(
+                f,
+                "GNSS doubted (sanity alarm), {} s since the last believed lock",
+                d.as_secs()
+            ),
+            State::Doubted(None) => {
+                f.write_str("GNSS doubted (sanity alarm), never believed locked")
+            }
             State::FreeRunning => f.write_str("free running"),
         }
     }
@@ -159,6 +180,10 @@ pub enum Degradation {
     B,
     /// The AES67-2023 Table A.2 class for the stated free-running
     /// tolerance: 150 (±1 ppm), 158 (±10 ppm), else 166 (unspecified).
+    /// Our interpretation: Table A.2's 150 and 158 describe a clock whose
+    /// frequency is synchronized to a reference of that accuracy; here
+    /// the oscillator's own stated free-running tolerance stands in for
+    /// the reference.
     #[serde(rename = "aes67")]
     Aes67,
 }
@@ -193,7 +218,11 @@ pub struct Policy {
 
 /// The phase error, nanoseconds, the clock can have gathered `since` the
 /// lock: the lock limit plus the stated holdover drift times the time.
-/// None when no drift is stated.
+/// None when no drift is stated. It bounds the clock against the
+/// reference it was locked to (the GNSS pulse), not against UTC: the
+/// receiver's own error is excluded here, as AES67's holdover
+/// specification is about drift from the lock; the accuracy adds it
+/// separately.
 pub fn holdover_budget_ns(since: Duration, osc: &Oscillator, policy: &Policy) -> Option<f64> {
     let ppb = osc
         .holdover_drift_ppb
@@ -211,7 +240,8 @@ pub fn within_holdover(since: Duration, osc: &Oscillator, policy: &Policy) -> bo
 
 /// Decides the state from what is seen now, how long ago GNSS was last
 /// locked (None: never, or not known), and whether a GNSS sanity alarm
-/// holds (`doubted`: the lock is then not believed).
+/// holds (`doubted`: GNSS is then not believed, whatever ts2phc says, and
+/// the state is [`State::Doubted`]).
 pub fn state(
     gnss: Gnss,
     since_lock: Option<Duration>,
@@ -220,12 +250,11 @@ pub fn state(
     policy: &Policy,
 ) -> State {
     match gnss {
-        Gnss::Locked { offset_ns }
-            if !doubted && offset_ns.unsigned_abs() <= policy.lock_limit_ns =>
-        {
+        Gnss::Absent => State::FreeRunning,
+        _ if doubted => State::Doubted(since_lock),
+        Gnss::Locked { offset_ns } if offset_ns.unsigned_abs() <= policy.lock_limit_ns => {
             State::Locked
         }
-        Gnss::Absent => State::FreeRunning,
         _ => match since_lock {
             Some(d) if within_holdover(d, osc, policy) => State::Holdover(d),
             Some(d) => State::Degraded(d),
@@ -338,7 +367,7 @@ pub struct Honest {
     /// holdover specification.
     pub time_traceable: bool,
     /// timeSource: 0x20 GNSS while locked or in holdover, else 0xA0
-    /// internal oscillator.
+    /// internal oscillator (doubted GNSS included).
     pub time_source: u8,
 }
 
@@ -361,7 +390,10 @@ pub fn honest(state: State, osc: &Oscillator, policy: &Policy) -> Honest {
             holdover_accuracy(since, osc, policy),
             false,
         ),
-        State::FreeRunning => (248, ACCURACY_UNKNOWN, false),
+        // Doubted: nothing about the error is known, since the card's
+        // clock follows a GNSS that is not believed.
+        State::Doubted(Some(_)) => (degraded_class(osc, policy), ACCURACY_UNKNOWN, false),
+        State::Doubted(None) | State::FreeRunning => (248, ACCURACY_UNKNOWN, false),
     };
     Honest {
         state,
@@ -518,19 +550,32 @@ mod tests {
             st(Gnss::Absent, Some(Duration::from_secs(1)), false),
             State::FreeRunning
         );
-        // A doubted lock is not a lock: holdover from the last good one.
+        // A doubted lock is not a lock, nor holdover: ts2phc still
+        // steers from the doubted GNSS.
+        let two = Some(Duration::from_secs(2));
         assert_eq!(
-            st(
-                Gnss::Locked { offset_ns: 3 },
-                Some(Duration::from_secs(2)),
-                true
-            ),
-            State::Holdover(Duration::from_secs(2))
+            st(Gnss::Locked { offset_ns: 3 }, two, true),
+            State::Doubted(two)
         );
+        assert_eq!(st(Gnss::NoPulse, two, true), State::Doubted(two));
         assert_eq!(
             st(Gnss::Locked { offset_ns: 3 }, None, true),
-            State::FreeRunning
+            State::Doubted(None)
         );
+        // No receiver: nothing to doubt.
+        assert_eq!(st(Gnss::Absent, two, true), State::FreeRunning);
+        let mut o2 = o;
+        o2.holdover_drift_ppb = Some(1.0);
+        let pol = Policy {
+            receiver_accuracy_ns: Some(0.0),
+            ..POLICY
+        };
+        let h = honest(State::Doubted(two), &o2, &pol);
+        assert_eq!((h.quality.class, h.quality.accuracy), (187, 0xFE));
+        assert!(!h.time_traceable);
+        assert_eq!(h.time_source, 0xA0);
+        let h = honest(State::Doubted(None), &o2, &pol);
+        assert_eq!((h.quality.class, h.quality.accuracy), (248, 0xFE));
     }
 
     #[test]
@@ -601,6 +646,10 @@ mod tests {
         };
         assert_eq!(degraded_class(&o, &aes), 166);
         o.tolerance_ppm = Some(10.0);
+        assert_eq!(degraded_class(&o, &aes), 158);
+        o.tolerance_ppm = Some(1.5);
+        assert_eq!(degraded_class(&o, &aes), 158);
+        o.tolerance_ppm = Some(1.0001);
         assert_eq!(degraded_class(&o, &aes), 158);
         o.tolerance_ppm = Some(10.01);
         assert_eq!(degraded_class(&o, &aes), 166);

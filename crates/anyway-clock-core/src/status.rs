@@ -16,6 +16,7 @@ use crate::pmc::{ClockQuality, Management, Snapshot};
 use crate::quality::{self, Gnss, Honest, State};
 use crate::sanity::{self, Seen, Tracker, Verdict};
 use crate::settings::Settings;
+use crate::sm::LeapTable;
 use crate::ts2phc::{self, Sample};
 
 /// What was read, each source on its own.
@@ -33,6 +34,38 @@ pub struct Readings {
     /// chrony's sources (for the GNSS-against-NTP check). Not read on
     /// the plain profile.
     pub chrony_sources: Result<Vec<chrony::Source>, String>,
+    /// The leap-seconds file, when read ([`read_leaps`]; `serve` keeps
+    /// its own copy and re-reads it when it changes).
+    pub leaps: Option<Result<LeapTable, String>>,
+    /// When this was read, Unix seconds.
+    pub unix_now: i64,
+}
+
+/// The leap-seconds file the settings name (the timehat profile's
+/// `gnss.leapfile`), else the system's.
+pub fn leapfile_path(settings: &Settings) -> String {
+    settings
+        .gnss
+        .as_ref()
+        .map(|g| g.leapfile.clone())
+        .unwrap_or_else(|| "/usr/share/zoneinfo/leap-seconds.list".into())
+}
+
+/// Reads a leap-seconds file.
+pub fn read_leaps(path: &str) -> Result<LeapTable, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let t = LeapTable::parse(&text);
+    if t.entries.is_empty() {
+        return Err(format!("{path}: no entries"));
+    }
+    Ok(t)
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 /// Where the helper programs are, and how long each may take.
@@ -79,6 +112,8 @@ pub fn read(settings: &Settings, management: &dyn Management, programs: &Program
         } else {
             Err("not read".into())
         },
+        leaps: None,
+        unix_now: unix_now(),
     }
 }
 
@@ -428,7 +463,22 @@ pub fn assess_with(
             .iter()
             .map(|(c, s)| format!("{} {s}", c.label()))
             .collect();
-        if alarms.is_empty() {
+        if sanity.none_ran() {
+            // Not one check could run: nothing shows the GNSS is sane.
+            add(
+                Level::Warn,
+                "gnss sanity",
+                format!(
+                    "no check could run{}; {}",
+                    if sanity.unchecked_withheld {
+                        ": GNSS doubted, class 6 withheld (gnss.require_sanity_check)"
+                    } else {
+                        " (gnss.require_sanity_check = true would withhold class 6)"
+                    },
+                    text.join("; ")
+                ),
+            );
+        } else if alarms.is_empty() {
             add(Level::Pass, "gnss sanity", text.join("; "));
         } else {
             add(
@@ -457,6 +507,18 @@ pub fn assess_with(
                 "a survey is set but the position cannot be read".into(),
             );
         }
+    }
+    match &readings.leaps {
+        Some(Ok(l)) if l.expired(readings.unix_now) => add(
+            Level::Warn,
+            "leap seconds",
+            format!(
+                "the leap-seconds file expired (Unix {}): a newly announced leap second may be missing; the SM TLV is not sent",
+                l.expires.unwrap_or(0)
+            ),
+        ),
+        Some(Err(e)) => add(Level::Warn, "leap seconds", e.clone()),
+        _ => {}
     }
     if let Ok(g) = &readings.gpsd {
         if g.devices.unwrap_or(0) > 0 {
@@ -643,6 +705,8 @@ mod tests {
             gpsd: Ok(gpsd::parse(&fixture("gpsd-no-device.jsonl"))),
             chrony: Ok(chrony::parse_tracking(&fixture("chronyc-tracking-phc.csv")).unwrap()),
             chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
+            leaps: None,
+            unix_now: 1_798_761_600,
         }
     }
 
@@ -738,8 +802,11 @@ mod tests {
         }
         let r = assess(&s, rd.clone(), Role::Auto, Some(Duration::from_secs(2)));
         assert!(r.sanity.doubted());
-        assert_eq!(r.state, State::Degraded(Duration::from_secs(2)));
+        assert_eq!(r.state, State::Doubted(Some(Duration::from_secs(2))));
         assert_eq!(r.honest.quality.class, 187);
+        assert_eq!(r.honest.quality.accuracy, 0xFE);
+        assert!(!r.honest.time_traceable);
+        assert_eq!(r.honest.time_source, 0xA0);
         let f = finding(&r, "gnss sanity");
         assert_eq!(f.level, Level::Warn);
         assert!(
@@ -868,5 +935,45 @@ mod tests {
         let q = finding(&r, "quality");
         assert_eq!(q.level, Level::Warn);
         assert!(q.detail.contains("cannot judge"), "{}", q.detail);
+    }
+
+    #[test]
+    fn no_sanity_check_is_a_warning_and_may_withhold_class_6() {
+        let s = settings("timehat");
+        let mut rd = readings("pmc-leading.txt", "ts2phc-journal.txt");
+        rd.chrony_sources = Err("chronyc: not found".into());
+        let r = assess(&s, rd.clone(), Role::Auto, None);
+        let f = finding(&r, "gnss sanity");
+        assert_eq!(f.level, Level::Warn);
+        assert!(
+            f.detail
+                .starts_with("no check could run (gnss.require_sanity_check"),
+            "{}",
+            f.detail
+        );
+        assert_eq!(r.state, State::Locked);
+        let strict = Settings::parse(
+            "profile = \"timehat\"\ninterface = \"eth1\"\ndomain = 110\n[gnss]\nreceiver_accuracy_ns = 0\nrequire_sanity_check = true\n",
+        )
+        .unwrap();
+        let r = assess(&strict, rd, Role::Auto, Some(Duration::from_secs(5)));
+        assert_eq!(r.state, State::Doubted(Some(Duration::from_secs(5))));
+        assert_eq!(r.honest.quality.class, 187);
+        assert!(finding(&r, "gnss sanity")
+            .detail
+            .contains("class 6 withheld"));
+    }
+
+    #[test]
+    fn an_expired_or_unreadable_leap_file_is_a_warning() {
+        let s = settings("timehat");
+        let mut rd = readings("pmc-leading.txt", "ts2phc-journal.txt");
+        rd.leaps = Some(Ok(LeapTable::parse("#@\t3960057600\n3692217600\t37\n")));
+        let r = assess(&s, rd.clone(), Role::Auto, None);
+        assert!(finding(&r, "leap seconds").detail.contains("expired"));
+        rd.leaps = Some(Ok(LeapTable::parse("#@\t4102444800\n3692217600\t37\n")));
+        let r = assess(&s, rd.clone(), Role::Auto, None);
+        assert!(r.findings.iter().all(|f| f.what != "leap seconds"));
+        assert!(read_leaps("/nonexistent/leap-seconds.list").is_err());
     }
 }

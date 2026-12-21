@@ -131,6 +131,8 @@ mod tests {
             gpsd: Ok(gpsd::parse(&fixture("gpsd-no-device.jsonl"))),
             chrony: Ok(chrony::parse_tracking(&fixture("chronyc-tracking-phc.csv")).unwrap()),
             chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
+            leaps: None,
+            unix_now: 1_798_761_600,
         };
         assess(settings, readings, Role::Auto, None)
     }

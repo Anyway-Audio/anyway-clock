@@ -2,11 +2,18 @@
 // Copyright (C) 2026 Chase Fiore
 
 //! GNSS sanity: signs that the GNSS time may be jammed or spoofed (SMPTE
-//! ER 1009 5.3). While any alarm holds, the lock is doubted and the clock
-//! does not announce class 6: it falls to holdover from the last lock it
-//! believed, then to the degraded class ([`crate::quality::state`]). This
-//! is the truthful-quality rule applied: a clock that cannot show its lock
-//! is trustworthy does not claim it.
+//! ER 1009 5.3). While any alarm holds, GNSS is doubted and the clock
+//! does not announce class 6, nor 7: ts2phc keeps steering the card's
+//! clock from the doubted GNSS, so it is not holding over either. It
+//! announces the degraded class (187, or 248 when never believed locked),
+//! accuracy unknown, not traceable, time source internal oscillator
+//! ([`crate::quality::State::Doubted`]). This is the truthful-quality rule
+//! applied: a clock that cannot show its lock is trustworthy does not
+//! claim it.
+//!
+//! A check that cannot run is not a pass: `status` warns when none ran,
+//! and `gnss.require_sanity_check = true` (off by default) withholds
+//! class 6 the same way while no check runs.
 //!
 //! Three checks:
 //! - **position**: the fix has moved more than `position_limit_m` from the
@@ -94,6 +101,8 @@ pub struct Limits {
     pub ntp_limit_s: f64,
     /// The fewest reachable NTP sources for the NTP check.
     pub ntp_min_sources: usize,
+    /// Doubt GNSS while no check could run (off by default).
+    pub require_check: bool,
 }
 
 impl Default for Limits {
@@ -108,6 +117,7 @@ impl Default for Limits {
             hold: Duration::from_secs(60),
             ntp_limit_s: 0.1,
             ntp_min_sources: 2,
+            require_check: false,
         }
     }
 }
@@ -178,12 +188,24 @@ pub struct Verdict {
     pub position_error_m: Option<f64>,
     /// NTP time less GNSS time, seconds, when measured.
     pub ntp_offset_s: Option<f64>,
+    /// No check could run and `require_check` is set: GNSS is doubted.
+    pub unchecked_withheld: bool,
 }
 
 impl Verdict {
-    /// True while any alarm holds: the GNSS lock is not believed.
+    /// True while any alarm holds (or no check ran and one is required):
+    /// GNSS is not believed.
     pub fn doubted(&self) -> bool {
-        self.checks.iter().any(|(_, s)| s.alarm())
+        self.unchecked_withheld || self.checks.iter().any(|(_, s)| s.alarm())
+    }
+
+    /// True when the checks were asked for and not one could run.
+    pub fn none_ran(&self) -> bool {
+        !self.checks.is_empty()
+            && self
+                .checks
+                .iter()
+                .all(|(_, s)| matches!(s, Seen::NotChecked(_)))
     }
 
     /// The checks in alarm.
@@ -236,14 +258,31 @@ pub fn ntp_offset(sources: &[Source], min_sources: usize) -> Result<(f64, usize)
 }
 
 /// What the checks keep from pass to pass: the satellite counts of the
-/// window, and when each alarm last held.
+/// window, and until when each alarm is held.
 #[derive(Debug, Clone, Default)]
 pub struct Tracker {
     satellites: VecDeque<(Duration, u32)>,
-    last_alarm: [Option<Duration>; 3],
+    held_until: [Option<Duration>; 3],
 }
 
 impl Tracker {
+    /// How much longer each alarm is held after `now`, in
+    /// [`Check::ALL`] order (None: not held).
+    pub fn held_remaining(&self, now: Duration) -> [Option<Duration>; 3] {
+        self.held_until
+            .map(|u| u.and_then(|u| u.checked_sub(now)).filter(|r| !r.is_zero()))
+    }
+
+    /// Holds each alarm for `remaining` more from `now` (from
+    /// [`decode_held`] after a restart).
+    pub fn restore(&mut self, now: Duration, remaining: [Option<Duration>; 3]) {
+        for (h, r) in self.held_until.iter_mut().zip(remaining) {
+            if let Some(r) = r {
+                *h = Some((*h).map_or(now + r, |u| u.max(now + r)));
+            }
+        }
+    }
+
     /// Runs every check on what was read at `now` (any monotonic clock,
     /// the same from pass to pass). A fresh tracker has no history: the
     /// satellite check then has nothing to compare and passes.
@@ -347,22 +386,60 @@ impl Tracker {
         ] {
             let i = check.index();
             let seen = if seen.alarm() {
-                self.last_alarm[i] = Some(now);
+                self.held_until[i] = Some(now + limits.hold);
                 seen
             } else {
-                match self.last_alarm[i] {
-                    Some(t) if now.saturating_sub(t) < limits.hold => Seen::Alarm(format!(
-                        "held: cleared {} s ago, holds for {} s ({seen})",
-                        now.saturating_sub(t).as_secs(),
-                        limits.hold.as_secs()
+                match self.held_until[i] {
+                    Some(u) if now < u => Seen::Alarm(format!(
+                        "held {} s more after the alarm ({seen})",
+                        (u - now).as_secs().max(1)
                     )),
                     _ => seen,
                 }
             };
             v.checks.push((check, seen));
         }
+        v.unchecked_withheld = limits.require_check && v.none_ran();
         v
     }
+}
+
+/// The held alarms as a small state file, so a restart of `serve` does
+/// not drop them: one line per held check, `<label> <Unix second the hold
+/// ends>`.
+pub fn encode_held(unix_now: u64, remaining: [Option<Duration>; 3]) -> String {
+    let mut s = String::new();
+    for (c, r) in Check::ALL.iter().zip(remaining) {
+        if let Some(r) = r {
+            s.push_str(&format!(
+                "{} {}\n",
+                c.label(),
+                unix_now + r.as_secs().max(1)
+            ));
+        }
+    }
+    s
+}
+
+/// Reads [`encode_held`]'s text back as the time left on each hold at
+/// `unix_now`, never more than `hold` (a clock stepped back must not
+/// stretch a hold). Lines that cannot be read are skipped.
+pub fn decode_held(text: &str, unix_now: u64, hold: Duration) -> [Option<Duration>; 3] {
+    let mut out = [None; 3];
+    for line in text.lines() {
+        let mut w = line.split_whitespace();
+        let (Some(label), Some(until)) = (w.next(), w.next().and_then(|u| u.parse::<u64>().ok()))
+        else {
+            continue;
+        };
+        if let Some(c) = Check::ALL.iter().find(|c| c.label() == label) {
+            let left = Duration::from_secs(until.saturating_sub(unix_now)).min(hold);
+            if !left.is_zero() {
+                out[c.index()] = Some(left);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -439,10 +516,27 @@ mod tests {
         let v = t.observe(s(0), &l, &receiver(0.5, -30.25, 12.0, 14), &no_sources());
         assert!(!v.doubted(), "{v:?}");
         assert!(v.position_error_m.unwrap() < 3.0);
+        assert_eq!(t.held_remaining(s(0)), [None, None, None]);
         // 0.002 degree (about 221 m) away.
         let v = t.observe(s(1), &l, &receiver(0.502, -30.25, 10.0, 14), &no_sources());
         assert!(v.doubted());
         assert_eq!(v.alarms(), vec![Check::Position]);
+        assert_eq!(t.held_remaining(s(1))[0], Some(s(60)));
+        // A restart keeps the hold: a fresh tracker restored from the file.
+        let file = encode_held(1_000, t.held_remaining(s(1)));
+        assert_eq!(file, "position 1060\n");
+        let mut r = Tracker::default();
+        r.restore(s(0), decode_held(&file, 1_020, l.hold));
+        let v2 = r.observe(s(0), &l, &receiver(0.5, -30.25, 10.0, 14), &no_sources());
+        assert!(v2.doubted(), "{v2:?}");
+        let v2 = r.observe(s(41), &l, &receiver(0.5, -30.25, 10.0, 14), &no_sources());
+        assert!(!v2.doubted(), "{v2:?}");
+        // A clock stepped back cannot stretch a hold; junk is skipped.
+        assert_eq!(
+            decode_held("ntp 999999\nbogus 5\nntp x\n", 0, l.hold)[2],
+            Some(l.hold)
+        );
+        assert_eq!(decode_held("ntp 10\n", 20, l.hold), [None, None, None]);
         // Back: still held for 60 s after the last alarm.
         let v = t.observe(s(30), &l, &receiver(0.5, -30.25, 10.0, 14), &no_sources());
         assert!(v.doubted());
@@ -549,6 +643,21 @@ mod tests {
         assert!(ntp_offset(&none, 2)
             .unwrap_err()
             .contains("reference clock"));
+        // A dead reference clock (reach 0) with a stale offset is not used.
+        let dead: Vec<Source> = src
+            .iter()
+            .map(|s| {
+                let mut s = s.clone();
+                if s.is_refclock() {
+                    s.reach = 0;
+                    s.offset_s = 0.5;
+                }
+                s
+            })
+            .collect();
+        assert!(ntp_offset(&dead, 2)
+            .unwrap_err()
+            .contains("reference clock"));
     }
 
     #[test]
@@ -562,6 +671,18 @@ mod tests {
             Some(&Seen::NotChecked("gpsd does not have the receiver".into()))
         );
         assert!(matches!(v.seen(Check::Ntp), Some(Seen::NotChecked(_))));
+        assert!(v.none_ran());
+        // Asked to require a check: none ran, so GNSS is doubted.
+        let strict = Limits {
+            require_check: true,
+            ..limits()
+        };
+        let v = t.observe(Duration::ZERO, &strict, &gpsd, &no_sources());
+        assert!(v.doubted() && v.unchecked_withheld);
+        // One check running is enough.
+        let src = parse_sources(&fixture("chronyc-sources.csv")).unwrap();
+        let v = t.observe(Duration::ZERO, &strict, &gpsd, &Ok(src));
+        assert!(!v.none_ran() && !v.doubted(), "{v:?}");
         // Off: nothing runs.
         let off = Limits {
             enabled: false,

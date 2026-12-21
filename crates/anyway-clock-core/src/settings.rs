@@ -200,6 +200,7 @@ struct GnssFile {
     alarm_hold_s: Option<u64>,
     ntp_limit_ms: Option<f64>,
     ntp_min_sources: Option<usize>,
+    require_sanity_check: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -460,6 +461,7 @@ impl Settings {
             hold: g.alarm_hold_s.map_or(d.hold, Duration::from_secs),
             ntp_limit_s: g.ntp_limit_ms.map_or(d.ntp_limit_s, |ms| ms / 1e3),
             ntp_min_sources: g.ntp_min_sources.unwrap_or(d.ntp_min_sources),
+            require_check: g.require_sanity_check.unwrap_or(false),
         };
         if !(sanity.position_limit_m.is_finite() && sanity.position_limit_m > 0.0) {
             return Err(Error("gnss.position_limit_m: a positive number".into()));
@@ -642,6 +644,7 @@ mod tests {
         assert!(s.sanity.enabled);
         assert_eq!(s.sanity.survey, None);
         assert_eq!(s.sanity.ntp_limit_s, 0.1);
+        assert!(!s.sanity.require_check);
         assert!(!s.st2059.sm_tlv);
         assert_eq!(s.st2059.frame_rate.to_string(), "30000/1001");
         assert_eq!(s.st2059.boundary_hops, 1);
@@ -650,13 +653,14 @@ mod tests {
     #[test]
     fn sanity_survey_and_st2059_settings() {
         let s = Settings::parse(
-            "profile = \"timehat\"\ninterface = \"eth1\"\n[oscillator]\ntolerance_ppm = 2.0\n[gnss]\ndegraded_class = \"aes67\"\nntp_limit_ms = 20\nalarm_hold_s = 5\n[gnss.survey]\nlat = 0.5\nlon = -30.25\nalt_m = 10.0\n[st2059]\nframe_rate = \"50/2\"\nlocal_offset_s = -18000\nsm_tlv = true\nboundary_hops = 3\n",
+            "profile = \"timehat\"\ninterface = \"eth1\"\n[oscillator]\ntolerance_ppm = 2.0\n[gnss]\ndegraded_class = \"aes67\"\nntp_limit_ms = 20\nalarm_hold_s = 5\nrequire_sanity_check = true\n[gnss.survey]\nlat = 0.5\nlon = -30.25\nalt_m = 10.0\n[st2059]\nframe_rate = \"50/2\"\nlocal_offset_s = -18000\nsm_tlv = true\nboundary_hops = 3\n",
         )
         .unwrap();
         assert_eq!(s.oscillator.tolerance_ppm, Some(2.0));
         assert_eq!(s.policy.degradation, Degradation::Aes67);
         assert_eq!(s.sanity.ntp_limit_s, 0.02);
         assert_eq!(s.sanity.hold, Duration::from_secs(5));
+        assert!(s.sanity.require_check);
         assert_eq!(s.sanity.survey.unwrap().alt_m, Some(10.0));
         assert_eq!(s.st2059.frame_rate.to_string(), "25/1");
         assert_eq!(s.st2059.local_offset_s, -18000);

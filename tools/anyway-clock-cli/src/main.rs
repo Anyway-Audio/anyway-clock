@@ -100,9 +100,29 @@ fn since_lock(path: &Path) -> Option<Duration> {
 fn status(common: &Common) -> Result<ExitCode, String> {
     let s = common.settings()?;
     let pmc = pmc_for(&s);
-    let readings = status::read(&s, &pmc, &Programs::default());
+    let mut readings = status::read(&s, &pmc, &Programs::default());
+    readings.leaps = Some(status::read_leaps(&status::leapfile_path(&s)));
     let role = pin::read_role(&common.role_path()).unwrap_or(Role::Auto);
-    let report = status::assess(&s, readings, role, since_lock(&common.last_lock_path()));
+    // The alarms `serve` holds, so one pass agrees with it.
+    let mut tracker = anyway_clock_core::sanity::Tracker::default();
+    if let Ok(text) = std::fs::read_to_string(common.runtime.join("sanity-held")) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        tracker.restore(
+            Duration::ZERO,
+            anyway_clock_core::sanity::decode_held(&text, now, s.sanity.hold),
+        );
+    }
+    let report = status::assess_with(
+        &s,
+        readings,
+        role,
+        since_lock(&common.last_lock_path()),
+        &mut tracker,
+        Duration::ZERO,
+    );
     print!("{}", status::summary(&s, &report));
     Ok(ExitCode::from(report.exit_code() as u8))
 }

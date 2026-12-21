@@ -236,7 +236,7 @@ pub fn format(settings: &Settings, r: &Report, cx: &Context) -> String {
         "quality_state",
         "state",
         &states,
-        "1 for the clock's state now: locked to GNSS, holdover, out of holdover specification (degraded) or free running.",
+        "1 for the clock's state now: locked to GNSS, holdover, out of holdover specification (degraded), GNSS doubted by a sanity alarm, or free running.",
     );
     o.one(
         "honest_clock_class",
@@ -264,11 +264,11 @@ pub fn format(settings: &Settings, r: &Report, cx: &Context) -> String {
             b(a == h),
         );
     }
-    if let State::Holdover(d) | State::Degraded(d) = r.state {
+    if let Some(d) = r.state.since_lock() {
         o.one(
             "holdover_seconds",
             "gauge",
-            "Seconds since GNSS was last believed locked; only in holdover or out of it.",
+            "Seconds since GNSS was last believed locked; only in holdover, degraded or doubted.",
             d.as_secs() as f64,
         );
     }
@@ -474,6 +474,8 @@ mod tests {
             gpsd: Ok(gpsd::parse(&fixture("gpsd-3d-fix.jsonl"))),
             chrony: Ok(chrony::parse_tracking(&fixture("chronyc-tracking-phc.csv")).unwrap()),
             chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
+            leaps: None,
+            unix_now: 1_798_761_600,
         };
         let r = assess(&s, rd, Role::Primary, None);
         (s, r)
@@ -521,6 +523,7 @@ mod tests {
             "anyway_clock_source_up{source=\"ts2phc_journal\"} 1\n",
             "anyway_clock_healthy 1\n",
             "anyway_clock_quality_state{state=\"degraded\"} 0\n",
+            "anyway_clock_quality_state{state=\"doubted\"} 0\n",
             "anyway_clock_gnss_sanity_alarm{check=\"position\"} 0\n",
             "anyway_clock_gnss_sanity_alarm{check=\"satellites\"} 0\n",
             "anyway_clock_gnss_sanity_alarm{check=\"ntp\"} 0\n",
