@@ -3,7 +3,8 @@
 # Copyright (C) 2026 Chase Fiore
 #
 # The firewall's PTP management rules, run for real but out of the way: in
-# a private user and network namespace (no root, no network), the rendered
+# a private network namespace (in a user namespace too when not run as
+# root; no network), the rendered
 # provision/files/nftables.conf is loaded and PTP-shaped UDP packets are
 # sent to it over a veth pair from a second private namespace, from one
 # listed manager and one unlisted host. Documentation addresses only
@@ -22,6 +23,11 @@ for c in nft unshare nsenter ip python3; do
 done
 
 if [ "${1:-}" != "--inside" ]; then
+    # As root, a network namespace alone: a user namespace's root could not
+    # read files owned by an unmapped user (the CI checkout).
+    if [ "$(id -u)" -eq 0 ]; then
+        exec unshare -n bash "$0" --inside
+    fi
     if ! unshare -rn true 2>/dev/null; then
         echo "skip test-firewall: unprivileged user namespaces are not allowed here"
         exit 0
