@@ -13,7 +13,7 @@ ok()   { printf 'ok   %s\n' "$1"; }
 bad()  { printf 'FAIL %s\n' "$1"; fails=$((fails + 1)); }
 same() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: got '$2', want '$3'"; fi; }
 
-scripts=("$top"/provision/*.sh "$top"/monitor/anyway-clock-record)
+scripts=("$top"/provision/*.sh "$top"/monitor/anyway-clock-record "$top"/scripts/test-firewall.sh)
 for f in "${scripts[@]}"; do
     if bash -n "$f"; then ok "syntax $(basename "$f")"; else bad "syntax $(basename "$f")"; fi
 done
@@ -104,6 +104,23 @@ enable_uart=1' || true
     printf '[chrony]\nphc = "/dev/ptp7"\n' > "$work/c3.toml"
     clock_with_phc "$work/c3.toml" /dev/ptp-eth1 "$work/c3.out"
     same "clock_with_phc keeps a stated phc" "$(cat "$work/c3.out")" "$(cat "$work/c3.toml")"
+
+    nf="$top/provision/files/nftables.conf"
+    nft_with_managers "$nf" "192.0.2.20, 198.51.100.0/24 2001:db8::20" "$work/nft.conf"
+    same "managers: IPv4 set" "$(grep -c 'elements = { 192.0.2.20, 198.51.100.0/24 }' "$work/nft.conf")" 1
+    same "managers: IPv6 set" "$(grep -c 'elements = { 2001:db8::20 }' "$work/nft.conf")" 1
+    same "managers: nothing else changes" "$(diff "$nf" "$work/nft.conf" | grep -c '^[<>]')" 4
+    nft_with_managers "$nf" "" "$work/nft-none.conf"
+    same "managers: none leaves the file as it is" "$(cmp -s "$nf" "$work/nft-none.conf" && echo same)" same
+    for junk in "host.example" "192.0.2.1; flush ruleset" "*" "192.0.2.1}"; do
+        if nft_with_managers "$nf" "$junk" "$work/nft-junk.conf" 2>/dev/null; then
+            bad "managers: '$junk' is refused"
+        else
+            ok "managers: '$junk' is refused"
+        fi
+    done
+    same "the management rule matches messageType 13" \
+        "$(grep -c 'iif != "lo" udp dport { 319, 320 } @th,68,4 13 jump ptp_management' "$nf")" 1
 
     if is_placeholder CHANGEME && is_placeholder "" && ! is_placeholder x; then ok is_placeholder; else bad is_placeholder; fi
 

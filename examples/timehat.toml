@@ -25,6 +25,7 @@ kind = "tcxo"
 # adev_tau = 1.0            # seconds
 # timestamp_noise_ns = 8.0  # RMS
 # holdover_drift_ppb = 50.0 # worst-case frequency error once GNSS is lost
+# tolerance_ppm = 2.5       # free-running frequency tolerance (data sheet)
 
 [gnss]
 # The receiver's serial port and speed. Check both on your unit. The
@@ -49,8 +50,40 @@ lock_limit_ns = 100
 # cable correction leaves. Unstated: clockAccuracy stays unknown (0xFE) even
 # when locked, since the lock limit bounds the card against the pulse only.
 # receiver_accuracy_ns = 20
-# How long class 7 (holdover) may be announced after GNSS is lost.
+# The longest class 7 (holdover) may be announced after GNSS is lost.
+# Class 7 also ends once the drift budget (lock_limit_ns plus
+# holdover_drift_ppb times the time since the lock) passes 520.8 ns, 5 % of
+# a 96 kHz period (AES67-2023 A.2.2); with no holdover_drift_ppb stated
+# there is no budget to show, and the clock goes straight past 7.
 holdover_s = 300
+# The class once out of holdover: "b" announces 187 (IEEE 1588-2008
+# 7.6.2.4's default); "aes67" announces AES67 Table A.2's 150 when
+# oscillator.tolerance_ppm is 1 or less, 158 when 10 or less, else 166.
+degraded_class = "b"
+
+# GNSS sanity (SMPTE ER 1009 5.3). While an alarm holds, class 6 is
+# withheld: the clock goes to holdover from its last believed lock.
+# sanity = true
+# The fix may be this far from [gnss.survey], metres.
+# position_limit_m = 100
+# Satellites used falling by this many per cent, and by at least
+# satellites_drop_min, against the most in the last 60 s.
+# satellites_drop_percent = 50
+# satellites_drop_min = 4
+# NTP time (chrony's sources) and GNSS time (the card's clock) may differ
+# this much, with at least ntp_min_sources NTP sources reachable. A
+# starting figure, not a measured one.
+# ntp_limit_ms = 100
+# ntp_min_sources = 2
+# An alarm is held this long after it clears.
+# alarm_hold_s = 60
+# The surveyed antenna position (`anyway-clock survey` prints this block).
+# Checked only when gpsd has the receiver: on this profile ts2phc reads the
+# receiver's port itself, so gpsd usually has none.
+# [gnss.survey]
+# lat = 0.5000000
+# lon = -30.2500000
+# alt_m = 12.0
 
 [chrony]
 servers = ["pool.ntp.org"]
@@ -60,3 +93,15 @@ allow = []
 # interface name (chrony 4.7 or later). Default: the interface.
 # Provisioning sets "/dev/ptp-<port>", a udev link it installs.
 # phc = "/dev/ptp-eth1"
+
+# The ST 2059-2 SM TLV, sent by `anyway-clock serve` once a second while
+# leading with timing = "st2059-2" (ST 2059-2:2021 6.12). Nothing is sent
+# with the other timings.
+[st2059]
+sm_tlv = true
+# defaultSystemFrameRate, as a rational.
+frame_rate = "30000/1001"
+# Local Time less UTC, seconds; a fixed offset (no daylight saving).
+local_offset_s = 0
+# startingBoundaryHops of the message.
+boundary_hops = 1

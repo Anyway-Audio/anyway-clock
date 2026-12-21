@@ -35,6 +35,8 @@ pub struct Context<'a> {
     pub set_failures: u64,
     /// Add `anyway_clock_leader_info{leader}`.
     pub identities: bool,
+    /// SM TLV messages sent and failed, when the settings ask for them.
+    pub sm_tlv: Option<(u64, u64)>,
 }
 
 struct Out(String);
@@ -226,19 +228,15 @@ pub fn format(settings: &Settings, r: &Report, cx: &Context) -> String {
 
     // Honest quality.
     let h = r.honest.quality;
-    let states: Vec<(&str, f64)> = [
-        State::Locked,
-        State::Holdover(Default::default()),
-        State::FreeRunning,
-    ]
-    .iter()
-    .map(|s| (s.label(), b(s.label() == r.state.label())))
-    .collect();
+    let states: Vec<(&str, f64)> = State::LABELS
+        .iter()
+        .map(|l| (*l, b(*l == r.state.label())))
+        .collect();
     o.labelled(
         "quality_state",
         "state",
         &states,
-        "1 for the clock's state now: locked to GNSS, holdover or free running.",
+        "1 for the clock's state now: locked to GNSS, holdover, out of holdover specification (degraded) or free running.",
     );
     o.one(
         "honest_clock_class",
@@ -266,11 +264,11 @@ pub fn format(settings: &Settings, r: &Report, cx: &Context) -> String {
             b(a == h),
         );
     }
-    if let State::Holdover(d) = r.state {
+    if let State::Holdover(d) | State::Degraded(d) = r.state {
         o.one(
             "holdover_seconds",
             "gauge",
-            "Seconds since GNSS was last locked; only in holdover.",
+            "Seconds since GNSS was last believed locked; only in holdover or out of it.",
             d.as_secs() as f64,
         );
     }
@@ -285,6 +283,49 @@ pub fn format(settings: &Settings, r: &Report, cx: &Context) -> String {
             "1 when ts2phc's servo is locked within the lock limit.",
             b(matches!(g, Gnss::Locked { .. })),
         ),
+    }
+    if !r.sanity.checks.is_empty() {
+        let alarms: Vec<(&str, f64)> = r
+            .sanity
+            .checks
+            .iter()
+            .map(|(c, s)| (c.label(), b(s.alarm())))
+            .collect();
+        o.labelled(
+            "gnss_sanity_alarm",
+            "check",
+            &alarms,
+            "1 while a GNSS sanity alarm holds (class 6 is then withheld): position, satellites, ntp.",
+        );
+        let checked: Vec<(&str, f64)> = r
+            .sanity
+            .checks
+            .iter()
+            .map(|(c, s)| {
+                (
+                    c.label(),
+                    b(!matches!(s, crate::sanity::Seen::NotChecked(_))),
+                )
+            })
+            .collect();
+        o.labelled(
+            "gnss_sanity_checked",
+            "check",
+            &checked,
+            "1 when the check could run on the last pass.",
+        );
+        o.opt(
+            "gnss_position_error_meters",
+            "gauge",
+            "The fix's distance from the surveyed position.",
+            r.sanity.position_error_m,
+        );
+        o.opt(
+            "gnss_ntp_offset_seconds",
+            "gauge",
+            "NTP time less GNSS time: chrony's median NTP source offset less its PHC reference clock's.",
+            r.sanity.ntp_offset_s,
+        );
     }
     if let Some(Ok(Some(s))) = &r.readings.ts2phc {
         o.one(
@@ -372,6 +413,20 @@ pub fn format(settings: &Settings, r: &Report, cx: &Context) -> String {
         "pmc SETs that failed.",
         cx.set_failures as f64,
     );
+    if let Some((sent, failed)) = cx.sm_tlv {
+        o.one(
+            "sm_tlv_sent_total",
+            "counter",
+            "ST 2059-2 SM TLV management messages sent.",
+            sent as f64,
+        );
+        o.one(
+            "sm_tlv_failures_total",
+            "counter",
+            "ST 2059-2 SM TLV messages that could not be sent.",
+            failed as f64,
+        );
+    }
     o.one(
         "healthy",
         "gauge",
@@ -404,16 +459,21 @@ mod tests {
             priority1_changes: 1,
             set_failures: 0,
             identities,
+            sm_tlv: None,
         }
     }
 
     fn report(pmc: &str) -> (Settings, crate::status::Report) {
-        let s = Settings::parse("profile = \"timehat\"\ninterface = \"eth1\"\n").unwrap();
+        let s = Settings::parse(
+            "profile = \"timehat\"\ninterface = \"eth1\"\n[gnss.survey]\nlat = 0.5\nlon = -30.25\nalt_m = 12.5\n",
+        )
+        .unwrap();
         let rd = Readings {
             pmc: Snapshot::from_reply(&parse(&fixture(pmc))),
             ts2phc: Some(Ok(ts2phc::last_sample(&fixture("ts2phc-journal.txt")))),
             gpsd: Ok(gpsd::parse(&fixture("gpsd-3d-fix.jsonl"))),
             chrony: Ok(chrony::parse_tracking(&fixture("chronyc-tracking-phc.csv")).unwrap()),
+            chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
         };
         let r = assess(&s, rd, Role::Primary, None);
         (s, r)
@@ -460,6 +520,13 @@ mod tests {
             "anyway_clock_role_applied 0\n",
             "anyway_clock_source_up{source=\"ts2phc_journal\"} 1\n",
             "anyway_clock_healthy 1\n",
+            "anyway_clock_quality_state{state=\"degraded\"} 0\n",
+            "anyway_clock_gnss_sanity_alarm{check=\"position\"} 0\n",
+            "anyway_clock_gnss_sanity_alarm{check=\"satellites\"} 0\n",
+            "anyway_clock_gnss_sanity_alarm{check=\"ntp\"} 0\n",
+            "anyway_clock_gnss_sanity_checked{check=\"ntp\"} 1\n",
+            "anyway_clock_gnss_position_error_meters 0\n",
+            "anyway_clock_gnss_ntp_offset_seconds -1.8412185e-3\n",
         ] {
             assert!(t.contains(want), "missing {want:?} in\n{t}");
         }

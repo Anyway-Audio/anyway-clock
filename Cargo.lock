@@ -8,6 +8,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "anyway-clock-core",
  "if-addrs",
+ "socket2",
 ]
 
 [[package]]
@@ -137,6 +138,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
 dependencies = [
  "serde_core",
+]
+
+[[package]]
+name = "socket2"
+version = "0.6.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
+dependencies = [
+ "libc",
+ "windows-sys",
 ]
 
 [[package]]

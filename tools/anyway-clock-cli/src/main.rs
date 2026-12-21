@@ -6,6 +6,8 @@
 
 mod http;
 mod serve;
+mod smtx;
+mod survey;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -43,6 +45,10 @@ Usage:
       Run: check every pass, apply the role, and with --apply-quality
       announce the quality the clock can show. --metrics serves Prometheus
       text at http://ADDR:PORT/metrics, read-only, to the local subnet.
+  anyway-clock survey [--seconds N]
+      Average gpsd's 3D fixes for N seconds (default 600) and print the
+      [gnss.survey] block for clock.toml, which the GNSS sanity check
+      compares every fix with. Needs gpsd to have the receiver.
   anyway-clock version
 
 Common options:
@@ -180,6 +186,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     let mut out = None;
     let mut role = None;
     let mut serve_opts = serve::Options::default();
+    let mut survey_secs = 600u64;
     let mut i = 1;
     let value = |i: &mut usize, name: &str| -> Result<String, String> {
         *i += 1;
@@ -212,6 +219,14 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                     .ok_or_else(|| format!("--interval {v:?}: 1 to 60 seconds"))?;
                 serve_opts.interval = Duration::from_secs(secs);
             }
+            "--seconds" if command == "survey" => {
+                let v = value(&mut i, a)?;
+                survey_secs = v
+                    .parse()
+                    .ok()
+                    .filter(|s| (10..=86_400).contains(s))
+                    .ok_or_else(|| format!("--seconds {v:?}: 10 to 86400"))?;
+            }
             r if command == "pin" && role.is_none() && !r.starts_with('-') => {
                 role =
                     Some(Role::parse(r).ok_or_else(|| format!("{r:?}: primary, backup or auto"))?);
@@ -233,6 +248,18 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 &common.last_lock_path(),
                 VERSION,
             )
+        }
+        "survey" => {
+            let gpsd = Programs::default().gpsd;
+            eprintln!("anyway-clock: reading gpsd at {gpsd} for {survey_secs} s");
+            let fixes =
+                anyway_clock_core::gpsd::watch_positions(gpsd, Duration::from_secs(survey_secs))
+                    .map_err(|e| format!("gpsd at {gpsd}: {e}"))?;
+            let (m, spread) = survey::mean(&fixes).ok_or(
+                "no 3D fix from gpsd: does gpsd have the receiver, and the antenna the sky?",
+            )?;
+            print!("{}", survey::block(&m, fixes.len(), spread));
+            Ok(ExitCode::SUCCESS)
         }
         "version" | "--version" | "-V" => {
             println!("anyway-clock {VERSION}");
@@ -263,6 +290,8 @@ mod tests {
         assert!(run(&args(&["status", "--out", "x"])).is_err());
         assert!(run(&args(&["frobnicate"])).is_err());
         assert!(run(&args(&["status", "--config"])).is_err());
+        assert!(run(&args(&["survey", "--seconds", "1"])).is_err());
+        assert!(run(&args(&["status", "--seconds", "60"])).is_err());
     }
 
     #[test]

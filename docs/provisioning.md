@@ -54,7 +54,7 @@ files. It needs no reboot and serves no PTP.
 | `08-security.sh` | unattended security updates (no automatic reboot, kernel held); SSH by key only, after checking the key is installed | pre-HAT |
 | `01-packages.sh` | linuxptp, chrony, ethtool, nftables and the rest; dkms and kernel headers on timehat | pre-HAT |
 | `05-identity-network.sh` | host name (and `/etc/hosts`, and keeps cloud-init from resetting it); the PTP port's static address when `NET_APPLY=yes` and the port exists | pre-HAT (the address once the port exists) |
-| `09-base-system.sh` | persistent journal with a cap, hardware watchdog, chrony, the firewall | pre-HAT |
+| `09-base-system.sh` | persistent journal with a cap, hardware watchdog, chrony, the firewall (PTP management only from `PTP_MANAGERS`) | pre-HAT |
 | `02-overlay.sh` | timehat: the PCIe x1 and UART lines in a marked block of `config.txt` | full |
 | `03-igc-ppsfix.sh` | timehat: downloads the zip you named, checks its SHA-256, builds and installs it with DKMS | full |
 | `04-nic-check.sh` | hardware timestamps and a PTP clock on the port; on timehat the patched igc and the GNSS serial port | full |
@@ -70,6 +70,34 @@ What runs afterwards:
 | `chrony` | the system clock: the card's clock (`refclock PHC`, TAI to UTC) on timehat, NTP on plain-pi |
 | `anyway-clock` | `serve --apply-quality`: the honest quality, the pinned role, metrics if asked |
 | `anyway-clock-record.timer` | the record line (`journalctl -t anyway-clock-record`) |
+
+## The firewall and PTP management
+
+`09-base-system.sh` installs provision/files/nftables.conf with the two
+manager sets filled from `PTP_MANAGERS` in site.env (addresses or
+prefixes, IPv4 and IPv6). PTP management messages (messageType 13 on UDP
+319 and 320: pmc's GET, SET and COMMAND, their replies, and other
+grandmasters' ST 2059-2 SM TLVs) from any other host are dropped and
+counted (`nft list counter inet anyway_clock ptp_management_dropped`);
+the listed hosts' are limited to 20 a second, burst 40. Empty, the
+default: none from the network. `anyway-clock` itself talks to ptp4l over
+its local sockets. `scripts/test-firewall.sh` runs these rules in a
+private network namespace (no root needed). [proving.md](proving.md) step
+6 is the bench check that ptp4l itself refuses a network SET.
+
+## The surveyed position (optional)
+
+The GNSS sanity check compares every fix with a surveyed antenna position
+in clock.toml's `[gnss.survey]`. `anyway-clock survey --seconds 3600`
+averages gpsd's 3D fixes and prints the block; take it once, with the
+antenna where it will stay. It needs gpsd to have the receiver. On the
+timehat profile ts2phc holds the receiver's port, so gpsd has none, and
+the position (and satellite) checks then say "not checked" day to day;
+a survey there helps only on a set-up where gpsd shares the receiver
+(how, on the TimeHAT, is open: UNVERIFIED). To take one anyway: stop
+`anyway-ts2phc` (the clock goes to holdover), run
+`sudo gpsd -N -n /dev/ttyAMA0` in another shell, run the survey, stop gpsd
+and start `anyway-ts2phc`.
 
 ## Updates
 

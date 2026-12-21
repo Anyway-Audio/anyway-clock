@@ -2,10 +2,12 @@
 // Copyright (C) 2026 Chase Fiore
 
 //! `anyway-clock serve`: a pass every interval. Each pass reads every
-//! source, applies the kept role by the retake-once-locked rule, announces
-//! the honest quality when asked to, remembers the last GNSS lock, and
-//! renders the metrics text. A line goes to standard error (the journal
-//! under systemd) only when something changes.
+//! source, runs the GNSS sanity checks with their history, applies the
+//! kept role by the retake-once-locked rule, announces the honest quality
+//! when asked to, remembers the last believed GNSS lock, sends the ST
+//! 2059-2 SM TLV when the timing asks for it, and renders the metrics
+//! text. A line goes to standard error (the journal under systemd) only
+//! when something changes.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -17,10 +19,12 @@ use anyway_clock_core::metrics::{self, Context};
 use anyway_clock_core::pin::{self, Action, Role};
 use anyway_clock_core::pmc::{GrandmasterSettings, Management, Pmc};
 use anyway_clock_core::quality::{Gnss, State};
+use anyway_clock_core::sanity::Tracker;
 use anyway_clock_core::settings::Settings;
+use anyway_clock_core::sm::LeapTable;
 use anyway_clock_core::status::{self, Programs, Report};
 
-use crate::http;
+use crate::{http, smtx};
 
 /// serve's options.
 #[derive(Debug, Clone)]
@@ -59,6 +63,14 @@ pub struct Memory {
     pub set_failures: u64,
     /// The last line said, so a line repeats only on a change.
     pub said: Vec<String>,
+    /// The GNSS sanity checks' history.
+    pub tracker: Tracker,
+    /// The next SM TLV sequenceId.
+    pub sm_sequence: u16,
+    /// SM TLV messages sent.
+    pub sm_sent: u64,
+    /// SM TLV messages that could not be sent.
+    pub sm_failures: u64,
 }
 
 fn unix_now() -> u64 {
@@ -79,6 +91,17 @@ pub fn pass(
     let mut lines = Vec::new();
     if report.state == State::Locked {
         memory.last_lock = Some(Instant::now());
+    }
+    let alarms = report.sanity.alarms();
+    if !alarms.is_empty() {
+        lines.push(format!(
+            "gnss sanity alarm ({}): GNSS lock doubted, class 6 withheld",
+            alarms
+                .iter()
+                .map(|c| c.label())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
     }
     match &report.action {
         Some(Action::Set(v)) => match management.set_priority1(*v) {
@@ -135,6 +158,56 @@ pub fn pass(
     lines
 }
 
+/// Sends this pass's SM TLV when one is due. Returns a line to say when
+/// the sending state changes (said once, not every pass).
+fn send_sm(
+    settings: &Settings,
+    report: &Report,
+    leaps: &LeapTable,
+    unix_now: i64,
+    socket: &mut Option<std::net::UdpSocket>,
+    memory: &mut Memory,
+) -> Option<String> {
+    let m = match smtx::message(settings, report, leaps, unix_now, memory.sm_sequence) {
+        Ok(m) => m,
+        Err(smtx::Skip::Off) => return None,
+        Err(why) => return Some(format!("SM TLV not sent: {why}")),
+    };
+    if socket.is_none() {
+        let Some(via) = smtx::interface_v4(&settings.interface) else {
+            memory.sm_failures += 1;
+            return Some(format!(
+                "SM TLV not sent: {} has no IPv4 address",
+                settings.interface
+            ));
+        };
+        match smtx::socket(via, settings.dscp) {
+            Ok(s) => *socket = Some(s),
+            Err(e) => {
+                memory.sm_failures += 1;
+                return Some(format!("SM TLV not sent: {e}"));
+            }
+        }
+    }
+    let s = socket.as_ref()?;
+    match s.send_to(&m, smtx::destination()) {
+        Ok(_) => {
+            memory.sm_sent += 1;
+            memory.sm_sequence = memory.sm_sequence.wrapping_add(1);
+            Some(format!(
+                "SM TLV sending once a pass, gmLockingStatus {}",
+                m[48 + 18]
+            ))
+        }
+        Err(e) => {
+            memory.sm_failures += 1;
+            // A new socket next pass (the address may have changed).
+            *socket = None;
+            Some(format!("SM TLV not sent: {e}"))
+        }
+    }
+}
+
 /// Runs until killed.
 pub fn run(
     settings: &Settings,
@@ -160,12 +233,21 @@ pub fn run(
         timeout: Duration::from_secs(3),
     };
     let programs = Programs::default();
-    let utc_offset = settings
+    let leaps = settings
         .gnss
         .as_ref()
         .and_then(|g| std::fs::read_to_string(&g.leapfile).ok())
         .or_else(|| std::fs::read_to_string("/usr/share/zoneinfo/leap-seconds.list").ok())
-        .and_then(|t| status::utc_offset_from_leapfile(&t));
+        .map(|t| LeapTable::parse(&t))
+        .unwrap_or_default();
+    let mut sm_socket = None;
+    let mut sm_said = String::new();
+    if smtx::wanted(settings) && options.interval != Duration::from_secs(1) {
+        eprintln!(
+            "anyway-clock: the SM TLV goes out once a pass; ST 2059-2 6.12 asks for once a second, and --interval is {} s",
+            options.interval.as_secs()
+        );
+    }
     let mut memory = Memory::default();
     let mut last_role_error = None;
     loop {
@@ -185,14 +267,30 @@ pub fn run(
         };
         let readings = status::read(settings, &pmc, &programs);
         let since = memory.last_lock.map(|t| t.elapsed());
-        let report = status::assess(settings, readings, role, since);
-        let lines = pass(
+        let report = status::assess_with(
+            settings,
+            readings,
+            role,
+            since,
+            &mut memory.tracker,
+            started.elapsed(),
+        );
+        let now = unix_now() as i64;
+        let utc_offset = leaps.offset_at(now);
+        let mut lines = pass(
             &pmc,
             &report,
             options.apply_quality,
             utc_offset,
             &mut memory,
         );
+        if let Some(line) = send_sm(settings, &report, &leaps, now, &mut sm_socket, &mut memory) {
+            if line != sm_said {
+                eprintln!("anyway-clock: {line}");
+                sm_said = line;
+            }
+        }
+        lines.retain(|l| !l.is_empty());
         if lines != memory.said {
             for l in &lines {
                 eprintln!("anyway-clock: {l}");
@@ -218,6 +316,7 @@ pub fn run(
             priority1_changes: memory.priority1_changes,
             set_failures: memory.set_failures,
             identities: options.identities,
+            sm_tlv: smtx::wanted(settings).then_some((memory.sm_sent, memory.sm_failures)),
         };
         let rendered = metrics::format(settings, &report, &cx);
         if let Ok(mut t) = text.lock() {
@@ -294,6 +393,7 @@ mod tests {
             ts2phc: Some(Ok(ts2phc::last_sample(&fixture(ts)))),
             gpsd: Ok(gpsd::parse(&fixture("gpsd-no-device.jsonl"))),
             chrony: Ok(chrony::parse_tracking(&fixture("chronyc-tracking-phc.csv")).unwrap()),
+            chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
         };
         let report = status::assess(&s, readings, role, memory.last_lock.map(|t| t.elapsed()));
         pass(f, &report, apply, Some(37), memory)
@@ -365,5 +465,39 @@ mod tests {
         let lines = one_pass(&f, Role::Backup, "ts2phc-journal.txt", &mut m, false);
         assert_eq!(m.set_failures, 1);
         assert!(lines[0].contains("could not set priority1 2"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_sanity_alarm_is_said_and_class_6_is_not_announced() {
+        let f = fake("pmc-leading.txt", false);
+        let s = settings();
+        let mut sources = chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap();
+        for x in sources.iter_mut().filter(|x| !x.is_refclock()) {
+            x.offset_s -= 0.3;
+        }
+        let readings = Readings {
+            pmc: f.snapshot(),
+            ts2phc: Some(Ok(ts2phc::last_sample(&fixture("ts2phc-journal.txt")))),
+            gpsd: Ok(gpsd::parse(&fixture("gpsd-no-device.jsonl"))),
+            chrony: Ok(chrony::parse_tracking(&fixture("chronyc-tracking-phc.csv")).unwrap()),
+            chrony_sources: Ok(sources),
+        };
+        let mut m = Memory::default();
+        let report = status::assess_with(
+            &s,
+            readings,
+            Role::Auto,
+            None,
+            &mut m.tracker,
+            Duration::ZERO,
+        );
+        let lines = pass(&f, &report, true, Some(37), &mut m);
+        assert_eq!(
+            lines[0],
+            "gnss sanity alarm (ntp): GNSS lock doubted, class 6 withheld"
+        );
+        // Never believed locked: it stays at 248, and no lock is kept.
+        assert!(f.sets.borrow().is_empty(), "{:?}", f.sets.borrow());
+        assert!(m.last_lock.is_none());
     }
 }

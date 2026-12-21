@@ -9,8 +9,18 @@
 //! offsetScaledLogVariance; any forcing of rank is done with priority1 alone
 //! (see [`crate::pin`]).
 //!
-//! - **clockClass** (IEEE 1588-2019 Table 4): 6 while locked to GNSS, 7 in
-//!   holdover within its stated limit after a lock, 248 otherwise.
+//! - **clockClass** (IEEE 1588-2019 Table 4): 6 while locked to GNSS and
+//!   no GNSS sanity alarm holds ([`crate::sanity`]). 7 in holdover while
+//!   within its holdover specification: inside `holdover_s` and with the
+//!   drift budget (the lock limit plus the stated holdover drift times the
+//!   time since the lock) within ±5 % of a 96 kHz word-clock period, the
+//!   bound AES67-2023 A.2.2 (Table A.2 note) sets for every class. No
+//!   stated drift: no budget can be shown, so no 7. Out of that
+//!   specification after a lock: 187, degradation alternative B (the
+//!   IEEE 1588-2008 7.6.2.4 default), or by choice the AES67 Table A.2
+//!   class for the stated free-running tolerance (150 within ±1 ppm, AES11
+//!   5.2.1.1; 158 within ±10 ppm, AES11 5.2.1.2; else 166). Never locked,
+//!   or the lock forgotten: 248.
 //! - **clockAccuracy** (Table 5, 7.6.2.6): the smallest enumeration that
 //!   covers the error bound. Locked: the lock limit (the servo offset bound
 //!   that defines "locked"). Holdover: that limit plus the drift the stated
@@ -67,6 +77,10 @@ pub struct Oscillator {
     pub timestamp_noise_ns: Option<f64>,
     /// Worst-case frequency error in holdover, parts per billion.
     pub holdover_drift_ppb: Option<f64>,
+    /// Free-running frequency tolerance, parts per million, from the data
+    /// sheet (over temperature and ageing). Only used for the AES67
+    /// classes 150 and 158 after holdover.
+    pub tolerance_ppm: Option<f64>,
 }
 
 /// Whether the GNSS time source is locked, as seen now.
@@ -92,9 +106,12 @@ pub enum Gnss {
 pub enum State {
     /// Locked to GNSS.
     Locked,
-    /// Lost GNSS this long ago, still within the holdover limit.
+    /// Lost GNSS (or GNSS is doubted) this long ago, still within the
+    /// holdover specification.
     Holdover(Duration),
-    /// Neither: free running (or never locked).
+    /// Was locked this long ago, now out of the holdover specification.
+    Degraded(Duration),
+    /// Never locked, or the lock is not known: free running.
     FreeRunning,
 }
 
@@ -104,9 +121,13 @@ impl State {
         match self {
             State::Locked => "locked",
             State::Holdover(_) => "holdover",
+            State::Degraded(_) => "degraded",
             State::FreeRunning => "free_running",
         }
     }
+
+    /// Every label, for metrics.
+    pub const LABELS: [&'static str; 4] = ["locked", "holdover", "degraded", "free_running"];
 }
 
 impl fmt::Display for State {
@@ -114,7 +135,40 @@ impl fmt::Display for State {
         match self {
             State::Locked => f.write_str("locked to GNSS"),
             State::Holdover(d) => write!(f, "holdover, {} s since lock", d.as_secs()),
+            State::Degraded(d) => write!(
+                f,
+                "out of holdover specification, {} s since lock",
+                d.as_secs()
+            ),
             State::FreeRunning => f.write_str("free running"),
+        }
+    }
+}
+
+/// AES67-2023 A.2.2 (the note under Table A.2): the holdover
+/// specification of every class is ±5 % of a 96 kHz word-clock period,
+/// in nanoseconds (about 520.8 ns).
+pub const AES67_HOLDOVER_NS: f64 = 0.05 * 1e9 / 96_000.0;
+
+/// The class announced once out of the holdover specification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+pub enum Degradation {
+    /// 187: degradation alternative B (IEEE 1588-2019 Table 4), the
+    /// IEEE 1588-2008 7.6.2.4 default. May still be a follower.
+    #[serde(rename = "b")]
+    B,
+    /// The AES67-2023 Table A.2 class for the stated free-running
+    /// tolerance: 150 (±1 ppm), 158 (±10 ppm), else 166 (unspecified).
+    #[serde(rename = "aes67")]
+    Aes67,
+}
+
+impl Degradation {
+    /// Its name, as in the settings file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Degradation::B => "b",
+            Degradation::Aes67 => "aes67",
         }
     }
 }
@@ -125,8 +179,11 @@ pub struct Policy {
     /// The servo offset bound, nanoseconds, within which GNSS counts as
     /// locked.
     pub lock_limit_ns: u64,
-    /// How long after losing lock the clock may say holdover (class 7).
+    /// The longest the clock may say holdover (class 7) after losing lock,
+    /// whatever the drift budget says.
     pub holdover: Duration,
+    /// The class once out of the holdover specification.
+    pub degradation: Degradation,
     /// The receiver's stated pulse error against UTC plus what the antenna
     /// cable correction leaves, nanoseconds. None: not stated, and the
     /// accuracy is then unknown even while locked (the lock limit bounds
@@ -134,17 +191,57 @@ pub struct Policy {
     pub receiver_accuracy_ns: Option<f64>,
 }
 
-/// Decides the state from what is seen now and how long ago GNSS was last
-/// locked (None: never, or not known).
-pub fn state(gnss: Gnss, since_lock: Option<Duration>, policy: &Policy) -> State {
+/// The phase error, nanoseconds, the clock can have gathered `since` the
+/// lock: the lock limit plus the stated holdover drift times the time.
+/// None when no drift is stated.
+pub fn holdover_budget_ns(since: Duration, osc: &Oscillator, policy: &Policy) -> Option<f64> {
+    let ppb = osc
+        .holdover_drift_ppb
+        .filter(|p| p.is_finite() && *p > 0.0)?;
+    Some(policy.lock_limit_ns as f64 + ppb * since.as_secs_f64())
+}
+
+/// Whether the clock is within its holdover specification `since` the
+/// lock: inside `holdover_s` and with the budget within
+/// [`AES67_HOLDOVER_NS`].
+pub fn within_holdover(since: Duration, osc: &Oscillator, policy: &Policy) -> bool {
+    since <= policy.holdover
+        && holdover_budget_ns(since, osc, policy).is_some_and(|b| b <= AES67_HOLDOVER_NS)
+}
+
+/// Decides the state from what is seen now, how long ago GNSS was last
+/// locked (None: never, or not known), and whether a GNSS sanity alarm
+/// holds (`doubted`: the lock is then not believed).
+pub fn state(
+    gnss: Gnss,
+    since_lock: Option<Duration>,
+    doubted: bool,
+    osc: &Oscillator,
+    policy: &Policy,
+) -> State {
     match gnss {
-        Gnss::Locked { offset_ns } if offset_ns.unsigned_abs() <= policy.lock_limit_ns => {
+        Gnss::Locked { offset_ns }
+            if !doubted && offset_ns.unsigned_abs() <= policy.lock_limit_ns =>
+        {
             State::Locked
         }
         Gnss::Absent => State::FreeRunning,
         _ => match since_lock {
-            Some(d) if d <= policy.holdover => State::Holdover(d),
-            _ => State::FreeRunning,
+            Some(d) if within_holdover(d, osc, policy) => State::Holdover(d),
+            Some(d) => State::Degraded(d),
+            None => State::FreeRunning,
+        },
+    }
+}
+
+/// The class once out of the holdover specification.
+pub fn degraded_class(osc: &Oscillator, policy: &Policy) -> u8 {
+    match policy.degradation {
+        Degradation::B => 187,
+        Degradation::Aes67 => match osc.tolerance_ppm {
+            Some(t) if t.is_finite() && t > 0.0 && t <= 1.0 => 150,
+            Some(t) if t.is_finite() && t > 0.0 && t <= 10.0 => 158,
+            _ => 166,
         },
     }
 }
@@ -237,9 +334,10 @@ pub struct Honest {
     pub state: State,
     /// What to announce.
     pub quality: ClockQuality,
-    /// timeTraceable: locked to GNSS, or in holdover from it.
+    /// timeTraceable: locked to GNSS, or in holdover from it within the
+    /// holdover specification.
     pub time_traceable: bool,
-    /// timeSource: 0x20 GNSS while it has (or had) a lock, else 0xA0
+    /// timeSource: 0x20 GNSS while locked or in holdover, else 0xA0
     /// internal oscillator.
     pub time_source: u8,
 }
@@ -257,16 +355,12 @@ pub fn honest(state: State, osc: &Oscillator, policy: &Policy) -> Honest {
             };
             (6, accuracy, true)
         }
-        State::Holdover(since) => {
-            let accuracy = match (policy.receiver_accuracy_ns, osc.holdover_drift_ppb) {
-                (Some(r), Some(ppb)) if ppb > 0.0 => {
-                    let drift_ns = ppb * since.as_secs_f64();
-                    accuracy_for(policy.lock_limit_ns as f64 + r + drift_ns)
-                }
-                _ => ACCURACY_UNKNOWN,
-            };
-            (7, accuracy, true)
-        }
+        State::Holdover(since) => (7, holdover_accuracy(since, osc, policy), true),
+        State::Degraded(since) => (
+            degraded_class(osc, policy),
+            holdover_accuracy(since, osc, policy),
+            false,
+        ),
         State::FreeRunning => (248, ACCURACY_UNKNOWN, false),
     };
     Honest {
@@ -278,6 +372,18 @@ pub fn honest(state: State, osc: &Oscillator, policy: &Policy) -> Honest {
         },
         time_traceable: traceable,
         time_source: if traceable { 0x20 } else { 0xA0 },
+    }
+}
+
+/// The accuracy `since` the lock: the lock limit, the receiver's figure
+/// and the stated drift; unknown when either figure is not stated.
+fn holdover_accuracy(since: Duration, osc: &Oscillator, policy: &Policy) -> u8 {
+    match (
+        policy.receiver_accuracy_ns,
+        holdover_budget_ns(since, osc, policy),
+    ) {
+        (Some(r), Some(b)) => accuracy_for(b + r),
+        _ => ACCURACY_UNKNOWN,
     }
 }
 
@@ -302,9 +408,13 @@ pub fn class_text(class: u8) -> &'static str {
         7 => "holdover, within its limit",
         13 => "locked to an application-specific source",
         14 => "holdover from an application-specific source",
-        52 | 187 => "holdover, beyond its limit (degradation A)",
+        52 => "out of holdover specification (degradation A)",
+        187 => "out of holdover specification (degradation B)",
+        150 => "out of holdover, free running within 1 ppm (AES67 Table A.2)",
+        158 => "out of holdover, free running within 10 ppm (AES67 Table A.2)",
+        166 => "out of holdover, free running, tolerance unspecified (AES67 Table A.2)",
         58 | 193 => "holdover from an application-specific source, beyond its limit",
-        135 | 140 | 150 | 160 | 165 => "a profile's degraded class",
+        135 | 140 | 160 | 165 => "a profile's degraded class",
         248 => "default: free running, no traceable source",
         255 => "follower only",
         _ => "other",
@@ -318,6 +428,7 @@ mod tests {
     const POLICY: Policy = Policy {
         lock_limit_ns: 100,
         holdover: Duration::from_secs(300),
+        degradation: Degradation::B,
         receiver_accuracy_ns: Some(20.0),
     };
 
@@ -328,6 +439,16 @@ mod tests {
             adev_tau: 1.0,
             timestamp_noise_ns: None,
             holdover_drift_ppb: None,
+            tolerance_ppm: None,
+        }
+    }
+
+    /// A TCXO with a stated holdover drift of 10 ppb: from the 100 ns lock
+    /// limit, (520.83 - 100) / 10 = 42.08 s inside the AES67 bound.
+    fn stated() -> Oscillator {
+        Oscillator {
+            holdover_drift_ppb: Some(10.0),
+            ..tcxo()
         }
     }
 
@@ -375,25 +496,124 @@ mod tests {
 
     #[test]
     fn locked_holdover_and_free_running() {
-        let locked = state(Gnss::Locked { offset_ns: -40 }, None, &POLICY);
-        assert_eq!(locked, State::Locked);
-        // Locked but out of the limit is not locked.
+        let o = stated();
+        let st = |g, since, doubted| state(g, since, doubted, &o, &POLICY);
         assert_eq!(
-            state(Gnss::Locked { offset_ns: 250 }, None, &POLICY),
+            st(Gnss::Locked { offset_ns: -40 }, None, false),
+            State::Locked
+        );
+        // Locked but out of the limit is not locked; never locked before.
+        assert_eq!(
+            st(Gnss::Locked { offset_ns: 250 }, None, false),
             State::FreeRunning
         );
-        let h = state(Gnss::NoPulse, Some(Duration::from_secs(60)), &POLICY);
-        assert_eq!(h, State::Holdover(Duration::from_secs(60)));
+        let s60 = Some(Duration::from_secs(20));
         assert_eq!(
-            state(Gnss::Unlocked, Some(Duration::from_secs(301)), &POLICY),
-            State::FreeRunning
+            st(Gnss::NoPulse, s60, false),
+            State::Holdover(Duration::from_secs(20))
         );
-        assert_eq!(state(Gnss::Unknown, None, &POLICY), State::FreeRunning);
+        assert_eq!(st(Gnss::Unknown, None, false), State::FreeRunning);
         // A clock with no receiver never claims holdover.
         assert_eq!(
-            state(Gnss::Absent, Some(Duration::from_secs(1)), &POLICY),
+            st(Gnss::Absent, Some(Duration::from_secs(1)), false),
             State::FreeRunning
         );
+        // A doubted lock is not a lock: holdover from the last good one.
+        assert_eq!(
+            st(
+                Gnss::Locked { offset_ns: 3 },
+                Some(Duration::from_secs(2)),
+                true
+            ),
+            State::Holdover(Duration::from_secs(2))
+        );
+        assert_eq!(
+            st(Gnss::Locked { offset_ns: 3 }, None, true),
+            State::FreeRunning
+        );
+    }
+
+    #[test]
+    fn class_7_ends_where_the_drift_budget_passes_the_aes67_bound() {
+        assert!((AES67_HOLDOVER_NS - 520.833).abs() < 0.001);
+        let o = stated();
+        let st = |secs: u64| {
+            state(
+                Gnss::NoPulse,
+                Some(Duration::from_secs(secs)),
+                false,
+                &o,
+                &POLICY,
+            )
+        };
+        // 100 + 10 x 42 = 520 ns: inside. 43 s: 530 ns, outside.
+        assert_eq!(st(42), State::Holdover(Duration::from_secs(42)));
+        assert_eq!(st(43), State::Degraded(Duration::from_secs(43)));
+        assert_eq!(
+            holdover_budget_ns(Duration::from_secs(43), &o, &POLICY),
+            Some(530.0)
+        );
+        // A slow enough drift is still cut at holdover_s.
+        let slow = Oscillator {
+            holdover_drift_ppb: Some(0.001),
+            ..tcxo()
+        };
+        let at = |secs| {
+            state(
+                Gnss::NoPulse,
+                Some(Duration::from_secs(secs)),
+                false,
+                &slow,
+                &POLICY,
+            )
+        };
+        assert_eq!(at(300), State::Holdover(Duration::from_secs(300)));
+        assert_eq!(at(301), State::Degraded(Duration::from_secs(301)));
+        // No drift stated: no budget can be shown, so no 7 at all.
+        assert_eq!(
+            state(
+                Gnss::NoPulse,
+                Some(Duration::from_secs(1)),
+                false,
+                &tcxo(),
+                &POLICY
+            ),
+            State::Degraded(Duration::from_secs(1))
+        );
+        // A lock limit above the bound never allows 7.
+        let wide = Policy {
+            lock_limit_ns: 600,
+            ..POLICY
+        };
+        assert_eq!(
+            state(Gnss::NoPulse, Some(Duration::ZERO), false, &o, &wide),
+            State::Degraded(Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn the_class_after_holdover() {
+        let mut o = tcxo();
+        assert_eq!(degraded_class(&o, &POLICY), 187);
+        let aes = Policy {
+            degradation: Degradation::Aes67,
+            ..POLICY
+        };
+        assert_eq!(degraded_class(&o, &aes), 166);
+        o.tolerance_ppm = Some(10.0);
+        assert_eq!(degraded_class(&o, &aes), 158);
+        o.tolerance_ppm = Some(10.01);
+        assert_eq!(degraded_class(&o, &aes), 166);
+        o.tolerance_ppm = Some(1.0);
+        assert_eq!(degraded_class(&o, &aes), 150);
+        o.tolerance_ppm = Some(0.5);
+        assert_eq!(degraded_class(&o, &aes), 150);
+        // B ignores the tolerance.
+        assert_eq!(degraded_class(&o, &POLICY), 187);
+        let h = honest(State::Degraded(Duration::from_secs(600)), &o, &aes);
+        assert_eq!(h.quality.class, 150);
+        assert!(!h.time_traceable);
+        assert_eq!(h.time_source, 0xA0);
     }
 
     #[test]
@@ -419,7 +639,7 @@ mod tests {
         assert!(h.time_traceable);
         assert_eq!(h.time_source, 0x20);
 
-        // Holdover with no stated drift: class 7, accuracy unknown.
+        // Holdover with no stated drift: accuracy unknown.
         let h = honest(State::Holdover(Duration::from_secs(60)), &o, &POLICY);
         assert_eq!((h.quality.class, h.quality.accuracy), (7, 0xFE));
         // With a stated drift of 50 ppb, 60 s gathers 3000 ns: 3120 ns in all.
@@ -429,9 +649,14 @@ mod tests {
         // 1 s: 170 ns.
         let h = honest(State::Holdover(Duration::from_secs(1)), &o, &POLICY);
         assert_eq!(h.quality.accuracy, 0x22);
+        assert!(h.time_traceable);
         // No receiver figure: unknown in holdover too.
         let h = honest(State::Holdover(Duration::from_secs(1)), &o, &unstated);
         assert_eq!(h.quality.accuracy, 0xFE);
+        // Out of specification: 187, the accuracy still from the drift.
+        let h = honest(State::Degraded(Duration::from_secs(60)), &o, &POLICY);
+        assert_eq!((h.quality.class, h.quality.accuracy), (187, 0x25));
+        assert!(!h.time_traceable);
 
         let h = honest(State::FreeRunning, &o, &POLICY);
         assert_eq!((h.quality.class, h.quality.accuracy), (248, 0xFE));

@@ -33,14 +33,20 @@ fi
 systemctl enable --now chrony.service >/dev/null 2>&1 || warn "chrony could not be enabled"
 log "system clock: chrony"
 
-# Firewall. Syntax-check first; only then replace the live rules.
-nft -c -f "$FILES/nftables.conf" || die "nftables.conf failed the syntax check"
-if ! cmp -s "$FILES/nftables.conf" /etc/nftables.conf; then
+# Firewall, with the PTP managers from site.env. Syntax-check first; only
+# then replace the live rules.
+nft_conf="$(mktemp)"
+trap 'rm -f "$nft_conf"' EXIT
+nft_with_managers "$FILES/nftables.conf" "${PTP_MANAGERS:-}" "$nft_conf" ||
+    die "PTP_MANAGERS in site.env: addresses or prefixes, separated by spaces"
+nft -c -f "$nft_conf" || die "nftables.conf failed the syntax check"
+if ! cmp -s "$nft_conf" /etc/nftables.conf; then
     [ -f /etc/nftables.conf.anyway-clock.orig ] ||
         cp -p /etc/nftables.conf /etc/nftables.conf.anyway-clock.orig 2>/dev/null || true
-    install -m 0755 "$FILES/nftables.conf" /etc/nftables.conf
+    install -m 0755 "$nft_conf" /etc/nftables.conf
     log "firewall rules written"
 fi
 systemctl enable nftables.service >/dev/null 2>&1
 systemctl restart nftables.service
 log "firewall on: in = SSH, PTP 319/320, mDNS, DHCP replies, ICMP, IGMP; the rest dropped"
+log "PTP management (messageType 13) only from: ${PTP_MANAGERS:-nobody}"

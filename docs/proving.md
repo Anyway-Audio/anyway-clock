@@ -1,9 +1,9 @@
 # Proving a grandmaster
 
-Five steps before a clock built with this repository leads a network that
+Six steps before a clock built with this repository leads a network that
 people rely on. Run them on a **proving domain**: a PTP domain number that
 no device on your network uses (any of 1 to 127 that you have checked is
-free). Move it to the domain your followers use only after all five have
+free). Move it to the domain your followers use only after all six have
 passed and been recorded, and only when whoever runs the network agrees.
 
 Run every check as root (`sudo`): ts2phc's journal and ptp4l's read-write
@@ -82,8 +82,9 @@ explained, such as a deliberate antenna test); no ts2phc `s0`/`s1` after
 warm-up; no service restarts.
 
 Also pull the antenna lead once, for 30 s, early in the run: the honest
-state goes locked, then holdover (class 7, while within `gnss.holdover_s`),
-then locked again after the relock.
+state goes locked, then holdover (class 7, while the drift budget is
+within 521 ns and `gnss.holdover_s`; not at all when no holdover drift is
+stated), then 187, then locked again after the relock.
 
 ## Step 4: a follower measures offset and jitter
 
@@ -116,8 +117,9 @@ offsetScaledLogVariance, priority2, clockIdentity. priority1 comes first.
   announce 249). Losing the lock does not hand the lead back to them, and
   there is no lock-dependent priority. A plain-crystal Pi takes 250.
   `anyway-clock pin primary|backup` forces 1 or 2, taken only once locked.
-- **The quality is the truth:** class 6 while locked, 7 in holdover, 248
-  otherwise; the accuracy and variance only from figures stated in
+- **The quality is the truth:** class 6 while locked and no GNSS sanity
+  alarm holds, 7 in holdover within its specification, 187 out of it
+  after a lock, 248 when never locked; the accuracy and variance only from figures stated in
   clock.toml, else unknown (0xFE, 0xFFFF). It starts at 248 and is raised
   only when `serve --apply-quality` sees the lock.
 
@@ -141,15 +143,64 @@ class and accuracy (`pmc` from a follower, or its own interface). If its
 priority1 is below 128 it keeps the lead; changing that is a decision for
 whoever runs the network, not for this clock. Announce, Sync and Delay_Req
 rates must match within a domain (AES-R16-2021 4.8.2, 4.8.3); a mismatch is
-the likeliest cause of follower trouble. ptp4l here sends no SMPTE
-synchronisation metadata TLVs: note any follower that needs them.
+the likeliest cause of follower trouble. With `timing = "st2059-2"`,
+`anyway-clock serve` sends the SMPTE synchronisation metadata TLV beside
+ptp4l; with the other timings nothing sends it: note any follower that
+needs it. A linuxptp follower answers each one with a multicast error
+message (measured on linuxptp 4.4 in a namespace, not on the bench).
 
 Pass: the analysis is filled in with the real values, the trial confirms
 the behaviour above, and the measured time difference is recorded.
 
+## Step 6: network PTP management is refused
+
+Two layers keep a stranger from changing this clock's priority1 over the
+network (SMPTE ER 1009 5.14): the firewall drops PTP management from hosts
+not in `PTP_MANAGERS`, and linuxptp is believed to refuse a SET that
+arrives over the network rather than on its read-write local socket.
+**The second is UNVERIFIED for the TimeHAT's linuxptp version.** On
+linuxptp 4.4 in a private network namespace (Fedora, software stamps,
+12-20) a forwarded network `SET PRIORITY1` drew MANAGEMENT_ERROR_STATUS
+and priority1 did not change, while a network GET was answered: that is
+another build on other hardware, and does not settle this check.
+
+Needs a second Linux host B on the PTP network running ptp4l on the
+**proving domain** D (never 0, never the production domain), and root on
+both. `pmc -u -b 1` sends from B's own ptp4l over its local socket with
+boundaryHops 1, so B's ptp4l forwards the message out of its port to
+every clock in D. Add `-s` with B's `uds_address` when B's ptp4l does
+not use pmc's default socket.
+
+1. On the clock: `sudo ptp4l -v` (record the version), and
+   `sudo systemctl stop anyway-clock` (`serve` would put priority1 back
+   within a second and hide a change). Read priority1:
+   `sudo pmc -u -b 0 -s /var/run/ptp4l -d D 'GET PRIORITY1'`.
+2. **Firewall, B not listed.** On B:
+   `sudo pmc -u -b 1 -d D 'SET PRIORITY1 99'`. B's own priority1 becomes
+   99 (it answers for itself; so it did on linuxptp 4.4); set it back
+   afterwards. On the clock:
+   priority1 unchanged, and
+   `sudo nft list counter inet anyway_clock ptp_management_dropped` has
+   risen. Pass: no reply from the clock's identity on B, priority1
+   unchanged.
+3. **Firewall letting B through: ptp4l's own refusal.** Add B to
+   `PTP_MANAGERS` and run `sudo ./provision/09-base-system.sh`. Repeat the
+   SET from B. Record what B's pmc prints for the clock's identity
+   (`RESPONSE MANAGEMENT PRIORITY1` with 99, or
+   `MANAGEMENT_ERROR_STATUS`) and read priority1 on the clock again.
+   Pass: priority1 unchanged and an error status, or no reply. If
+   priority1 changed, ptp4l accepts network SETs on this version: record
+   it, keep `PTP_MANAGERS` to hosts you trust, and report it.
+4. From B, `sudo pmc -u -b 1 -d D 'GET PRIORITY1'`: with B listed the
+   clock answers; with B not listed it does not.
+5. Put things back: remove B from `PTP_MANAGERS` if it should not stay,
+   run `09-base-system.sh`, set B's priority1 back, and
+   `sudo systemctl start anyway-clock` (it sets the role's priority1
+   again if anything changed it).
+
 ## Moving to the production domain
 
-After steps 1 to 5 and the network owner's agreement:
+After steps 1 to 6 and the network owner's agreement:
 
 1. Pick a quiet moment and tell whoever uses the network.
 2. Set `domain` in clock.toml, commit it with the date and who agreed, and
@@ -166,4 +217,5 @@ After steps 1 to 5 and the network owner's agreement:
 | 3 24 h on the proving domain | | | restarts, exceptions |
 | 4 LAN follower | | | offset rms / peak, path delay |
 | 5 Best-master analysis and trial | | | current grandmaster's values, time difference |
+| 6 Network management refused | | | linuxptp version; counter; reply seen in step 3 |
 | Agreement to move | | | who, when |

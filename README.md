@@ -29,9 +29,22 @@ only with priority1, which IEEE 1588-2019 9.3.4 compares first.
 
 | State | clockClass | clockAccuracy |
 |---|---|---|
-| Locked to GNSS | 6 | lock limit plus the receiver's stated error, else unknown |
-| Holdover, within its limit | 7 | that plus stated drift, else unknown |
-| Free running | 248 | unknown (0xFE) |
+| Locked to GNSS, no GNSS sanity alarm | 6 | lock limit plus the receiver's stated error, else unknown |
+| Holdover, within its specification | 7 | that plus stated drift, else unknown |
+| Out of holdover specification, after a lock | 187 (or AES67 150/158/166 by choice) | as holdover |
+| Free running, never locked | 248 | unknown (0xFE) |
+
+Holdover's specification is AES67's: the drift budget (lock limit plus the
+stated holdover drift times the time since the lock) within ±5 % of a
+96 kHz period, about 521 ns, and at most `holdover_s`. No stated drift, no
+class 7. A GNSS sanity alarm (the fix moved from its survey, satellites
+falling sharply, GNSS time against NTP time) withholds class 6
+([docs/design.md](docs/design.md)).
+
+The oscillators' own figures are not yet stated here: the TimeHAT TCXO's
+and the Pi crystal's tolerance and holdover drift need their data sheets
+(part numbers not yet confirmed; UNVERIFIED). Until they are set in
+clock.toml the clock announces as if they were unknown.
 
 A TCXO or OCXO appliance announces priority1 128 locked or not: it is a
 better clock than an AVIO (249). A plain-crystal Pi takes 250.
