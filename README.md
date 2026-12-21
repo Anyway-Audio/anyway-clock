@@ -41,10 +41,13 @@ class 7. A GNSS sanity alarm (the fix moved from its survey, satellites
 falling sharply, GNSS time against NTP time) withholds class 6
 ([docs/design.md](docs/design.md)).
 
-The oscillators' own figures are not yet stated here: the TimeHAT TCXO's
-and the Pi crystal's tolerance and holdover drift need their data sheets
-(part numbers not yet confirmed; UNVERIFIED). Until they are set in
-clock.toml the clock announces as if they were unknown.
+**TODO (oscillator figures):** this README states no figures for the
+TimeHAT's TCXO or the Raspberry Pi's crystal. Needed for each, from its
+data sheet: the part number, the frequency tolerance over temperature and
+ageing (for `oscillator.tolerance_ppm`), the holdover drift (for
+`oscillator.holdover_drift_ppb`), and the Allan deviation with its τ (for
+`oscillator.adev` and `adev_tau`). Until they are set in clock.toml the
+clock announces these as unknown, and never claims class 7.
 
 A TCXO or OCXO appliance announces priority1 128 locked or not: it is a
 better clock than an AVIO (249). A plain-crystal Pi takes 250.

@@ -6,7 +6,8 @@
 //! locking status changes (ST 2059-2:2021 6.12), with the message layout
 //! of its Table 1 and the TLV layout of its Table 2. ptp4l does not send
 //! it (no linuxptp option for it is known; UNVERIFIED), so `anyway-clock
-//! serve` sends it beside ptp4l, from ptp4l's own port identity.
+//! serve` sends it beside ptp4l, from ptp4l's own port identity, when
+//! `[st2059] sm_tlv = true` (off by default).
 //!
 //! What is filled in:
 //! - defaultSystemFrameRate from `[st2059] frame_rate`, in lowest terms;
@@ -90,7 +91,10 @@ impl fmt::Display for FrameRate {
 /// The `[st2059]` settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct St2059 {
-    /// Send the SM TLV while leading under the `st2059-2` timing.
+    /// Send the SM TLV while leading under the `st2059-2` timing. Off by
+    /// default: a linuxptp follower answers each one with a multicast
+    /// MANAGEMENT_ERROR_STATUS (measured on linuxptp 4.4), one reply per
+    /// follower per second.
     pub sm_tlv: bool,
     /// defaultSystemFrameRate.
     pub frame_rate: FrameRate,
@@ -103,7 +107,7 @@ pub struct St2059 {
 impl Default for St2059 {
     fn default() -> Self {
         St2059 {
-            sm_tlv: true,
+            sm_tlv: false,
             frame_rate: FrameRate {
                 num: 30000,
                 den: 1001,

@@ -143,9 +143,11 @@ class and accuracy (`pmc` from a follower, or its own interface). If its
 priority1 is below 128 it keeps the lead; changing that is a decision for
 whoever runs the network, not for this clock. Announce, Sync and Delay_Req
 rates must match within a domain (AES-R16-2021 4.8.2, 4.8.3); a mismatch is
-the likeliest cause of follower trouble. With `timing = "st2059-2"`,
-`anyway-clock serve` sends the SMPTE synchronisation metadata TLV beside
-ptp4l; with the other timings nothing sends it: note any follower that
+the likeliest cause of follower trouble. With `timing = "st2059-2"` and
+`[st2059] sm_tlv = true` (off by default), `anyway-clock serve` sends the
+SMPTE synchronisation metadata TLV beside ptp4l, from an ephemeral UDP
+port (whether followers check it is UNVERIFIED); otherwise nothing sends
+it: note any follower that
 needs it. A linuxptp follower answers each one with a multicast error
 message (measured on linuxptp 4.4 in a namespace, not on the bench).
 

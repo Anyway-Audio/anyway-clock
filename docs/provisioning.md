@@ -93,8 +93,10 @@ averages gpsd's 3D fixes and prints the block; take it once, with the
 antenna where it will stay. It needs gpsd to have the receiver. On the
 timehat profile ts2phc holds the receiver's port, so gpsd has none, and
 the position (and satellite) checks then say "not checked" day to day;
-a survey there helps only on a set-up where gpsd shares the receiver
-(how, on the TimeHAT, is open: UNVERIFIED). To take one anyway: stop
+a survey there helps only on a set-up where gpsd shares the receiver.
+On the TimeHAT only the NTP check runs. One way to share it, not built
+and UNVERIFIED: gpsd owns the serial port and ts2phc takes its time of
+day over TCP (`ts2phc.nmea_remote_host`, `ts2phc.nmea_remote_port`). To take one anyway: stop
 `anyway-ts2phc` (the clock goes to holdover), run
 `sudo gpsd -N -n /dev/ttyAMA0` in another shell, run the survey, stop gpsd
 and start `anyway-ts2phc`.

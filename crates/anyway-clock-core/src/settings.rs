@@ -642,7 +642,7 @@ mod tests {
         assert!(s.sanity.enabled);
         assert_eq!(s.sanity.survey, None);
         assert_eq!(s.sanity.ntp_limit_s, 0.1);
-        assert!(s.st2059.sm_tlv);
+        assert!(!s.st2059.sm_tlv);
         assert_eq!(s.st2059.frame_rate.to_string(), "30000/1001");
         assert_eq!(s.st2059.boundary_hops, 1);
     }
@@ -650,7 +650,7 @@ mod tests {
     #[test]
     fn sanity_survey_and_st2059_settings() {
         let s = Settings::parse(
-            "profile = \"timehat\"\ninterface = \"eth1\"\n[oscillator]\ntolerance_ppm = 2.0\n[gnss]\ndegraded_class = \"aes67\"\nntp_limit_ms = 20\nalarm_hold_s = 5\n[gnss.survey]\nlat = 0.5\nlon = -30.25\nalt_m = 10.0\n[st2059]\nframe_rate = \"50/2\"\nlocal_offset_s = -18000\nsm_tlv = false\n",
+            "profile = \"timehat\"\ninterface = \"eth1\"\n[oscillator]\ntolerance_ppm = 2.0\n[gnss]\ndegraded_class = \"aes67\"\nntp_limit_ms = 20\nalarm_hold_s = 5\n[gnss.survey]\nlat = 0.5\nlon = -30.25\nalt_m = 10.0\n[st2059]\nframe_rate = \"50/2\"\nlocal_offset_s = -18000\nsm_tlv = true\nboundary_hops = 3\n",
         )
         .unwrap();
         assert_eq!(s.oscillator.tolerance_ppm, Some(2.0));
@@ -660,7 +660,8 @@ mod tests {
         assert_eq!(s.sanity.survey.unwrap().alt_m, Some(10.0));
         assert_eq!(s.st2059.frame_rate.to_string(), "25/1");
         assert_eq!(s.st2059.local_offset_s, -18000);
-        assert!(!s.st2059.sm_tlv);
+        assert!(s.st2059.sm_tlv);
+        assert_eq!(s.st2059.boundary_hops, 3);
         // plain-pi has no receiver: the checks are off.
         let p = Settings::parse("profile = \"plain-pi\"\ninterface = \"eth0\"\n").unwrap();
         assert!(!p.sanity.enabled);

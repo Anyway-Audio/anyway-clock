@@ -23,13 +23,16 @@
   158 or 166 from the new `oscillator.tolerance_ppm`. 248 is kept for a
   clock never locked. New `degraded` state in
   `anyway_clock_quality_state`.
-- ST 2059-2 SM TLV: with `timing = "st2059-2"`, `serve` sends the
+- ST 2059-2 SM TLV, off by default (`[st2059] sm_tlv = true` turns it
+  on; every linuxptp follower answers each one with a multicast error,
+  measured on linuxptp 4.4): with `timing = "st2059-2"`, `serve` sends the
   Synchronization Metadata management message once a pass while ptp4l's
   port leads (ST 2059-2:2021 6.12, Tables 1 and 2), from ptp4l's port
   identity: locking status, local offset (`[st2059] local_offset_s`, from
   the leap-seconds file), a coming leap second; no Daily Jam, no daylight
-  saving. `[st2059]` settings: `sm_tlv`, `frame_rate`, `local_offset_s`,
-  `boundary_hops`. Counters `anyway_clock_sm_tlv_sent_total` and
+  saving; sent from an ephemeral UDP port. `[st2059]` settings: `sm_tlv`
+  (default false), `frame_rate` (30000/1001), `local_offset_s` (0),
+  `boundary_hops` (1). Counters `anyway_clock_sm_tlv_sent_total` and
   `_sm_tlv_failures_total`.
 - Firewall (backlog F64): PTP management (messageType 13 on UDP 319/320)
   is dropped unless it comes from a host in site.env's new

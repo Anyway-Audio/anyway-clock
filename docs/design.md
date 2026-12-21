@@ -67,11 +67,15 @@ Rust servo sit on the same library.
   from the last lock it believed, then out of it. The first two need gpsd
   to have the receiver; on the timehat profile ts2phc reads the
   receiver's port itself, so they say "not checked" there, and only the
-  NTP check runs. A satellite fall needs history: `serve` keeps it,
+  NTP check runs. A way round it, not built and UNVERIFIED: let gpsd own
+  the serial port and give ts2phc its time of day over TCP
+  (`ts2phc.nmea_remote_host` and `ts2phc.nmea_remote_port`, ts2phc(8)),
+  so gpsd's position and satellite counts become readable again. A satellite fall needs history: `serve` keeps it,
   `status` (one pass) cannot see one. Not checked: signal strength
   (C/N0) jumps.
-- **The ST 2059-2 SM TLV** (`sm.rs`, sent by `serve`). With `timing =
-  "st2059-2"`, while ptp4l's port leads, a management COMMAND with the
+- **The ST 2059-2 SM TLV** (`sm.rs`, sent by `serve`). Off by default;
+  with `[st2059] sm_tlv = true` and `timing = "st2059-2"`, while ptp4l's
+  port leads, a management COMMAND with the
   Synchronization Metadata TLV goes out once a pass (one second) to
   224.0.1.129:320 from ptp4l's port identity (ST 2059-2:2021 6.12, Tables
   1 and 2): gmLockingStatus 4 while locked to GNSS, else 1;
@@ -82,7 +86,13 @@ Rust servo sit on the same library.
   linuxptp 4.4 in a private network namespace (12-20): a ptp4l follower
   answers each SM TLV with a multicast MANAGEMENT_ERROR_STATUS
   (NOT_SUPPORTED), the reply ST 2059-2 Note 1 warns of, so on a network of
-  linuxptp followers every SM TLV draws one multicast reply per follower.
+  linuxptp followers every SM TLV draws one multicast reply per follower:
+  N followers add N multicast packets a second. That is why it is off by
+  default. `[st2059] frame_rate` (default 30000/1001) and `boundary_hops`
+  (default 1) set defaultSystemFrameRate and startingBoundaryHops. The
+  message leaves from an ephemeral UDP source port, not 320, because
+  ptp4l holds 320; whether any follower checks the source port of
+  management messages is UNVERIFIED.
 - **PTP management only from listed hosts** (provision/files/nftables.conf,
   SMPTE ER 1009 5.9 and 5.14). messageType 13 on UDP 319/320 is dropped
   unless its source is in `PTP_MANAGERS` (site.env), and those are

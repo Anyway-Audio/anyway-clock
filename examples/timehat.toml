@@ -94,14 +94,19 @@ allow = []
 # Provisioning sets "/dev/ptp-<port>", a udev link it installs.
 # phc = "/dev/ptp-eth1"
 
-# The ST 2059-2 SM TLV, sent by `anyway-clock serve` once a second while
-# leading with timing = "st2059-2" (ST 2059-2:2021 6.12). Nothing is sent
-# with the other timings.
+# The ST 2059-2 SM TLV (ST 2059-2:2021 6.12): with sm_tlv = true,
+# `anyway-clock serve` sends it once a second while leading with
+# timing = "st2059-2"; nothing is sent with the other timings. Off by
+# default: every linuxptp follower answers each one with a multicast
+# error message (measured on linuxptp 4.4), so N such followers add N
+# multicast packets a second. Turn it on where followers need the
+# metadata (time addresses per ST 2059-1).
 [st2059]
-sm_tlv = true
-# defaultSystemFrameRate, as a rational.
+sm_tlv = false
+# defaultSystemFrameRate, as a rational ("30000/1001", "25", "60000/1001").
 frame_rate = "30000/1001"
 # Local Time less UTC, seconds; a fixed offset (no daylight saving).
 local_offset_s = 0
-# startingBoundaryHops of the message.
+# startingBoundaryHops (and boundaryHops) of the message: how many
+# boundary clocks may forward it.
 boundary_hops = 1

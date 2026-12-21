@@ -3,7 +3,8 @@
 
 //! Sends the ST 2059-2 SM TLV management message (see
 //! [`anyway_clock_core::sm`]) beside ptp4l: once a pass (one second by
-//! default) while the timing is `st2059-2`, `[st2059] sm_tlv` is on and
+//! default) while the timing is `st2059-2`, `[st2059] sm_tlv` is on (it
+//! is off by default) and
 //! ptp4l's port leads.
 //!
 //! It goes to 224.0.1.129, UDP port 320, out of the PTP interface, with
@@ -136,7 +137,7 @@ mod tests {
 
     fn st2059() -> Settings {
         Settings::parse(
-            "profile = \"timehat\"\ninterface = \"eth1\"\ntiming = \"st2059-2\"\ndomain = 110\n",
+            "profile = \"timehat\"\ninterface = \"eth1\"\ntiming = \"st2059-2\"\ndomain = 110\n[st2059]\nsm_tlv = true\n",
         )
         .unwrap()
     }
@@ -172,11 +173,13 @@ mod tests {
         // The media timing, or switched off: nothing.
         let media = Settings::parse("profile = \"timehat\"\ninterface = \"eth1\"\n").unwrap();
         assert_eq!(message(&media, &r, &leaps, JAN_2027, 0), Err(Skip::Off));
-        let off = Settings::parse(
-            "profile = \"timehat\"\ninterface = \"eth1\"\ntiming = \"st2059-2\"\n[st2059]\nsm_tlv = false\n",
-        )
-        .unwrap();
-        assert_eq!(message(&off, &r, &leaps, JAN_2027, 0), Err(Skip::Off));
+        for extra in ["", "[st2059]\nsm_tlv = false\n"] {
+            let off = Settings::parse(&format!(
+                "profile = \"timehat\"\ninterface = \"eth1\"\ntiming = \"st2059-2\"\n{extra}"
+            ))
+            .unwrap();
+            assert_eq!(message(&off, &r, &leaps, JAN_2027, 0), Err(Skip::Off));
+        }
     }
 
     #[test]

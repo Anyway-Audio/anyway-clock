@@ -84,7 +84,7 @@ All gauges unless marked counter.
 | `anyway_clock_role_applied` | 1 when nothing is left to do: priority1 is the role's, or 0 set by a person (left alone) |
 | `anyway_clock_priority1_changes_total` | counter: priority1 changes made |
 | `anyway_clock_set_failures_total` | counter: pmc SETs that failed |
-| `anyway_clock_sm_tlv_sent_total`, `_sm_tlv_failures_total` | counters: ST 2059-2 SM TLV messages sent and not sent; only with `timing = "st2059-2"` and `[st2059] sm_tlv` |
+| `anyway_clock_sm_tlv_sent_total`, `_sm_tlv_failures_total` | counters: ST 2059-2 SM TLV messages sent and not sent; only with `timing = "st2059-2"` and `[st2059] sm_tlv = true` (off by default) |
 
 ## Alerts worth writing
 
