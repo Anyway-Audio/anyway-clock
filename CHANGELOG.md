@@ -72,6 +72,9 @@
   can undo that step. When its grant ends the servers are asked at once.
   All sources are asked on one grid of time, and only samples of the
   round itself steer.
+  After a gap in the answers while a large offset was being steered out,
+  it no longer steers the wrong way; and the samples kept move with the
+  steering, so that a right new one is not held to old ones.
   Its state is given with the estimated error and the largest possible
   (`summary` in `tracking`), and stated to the kernel.
   It reads reference clocks itself (`phc`, `pps`, with `error_s`; a systemd

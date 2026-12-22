@@ -1983,6 +1983,67 @@ mod tests {
         );
     }
 
+    /// The answers stop while a large offset is being steered out, and come
+    /// back: the servo must not hold the right readings for outliers and
+    /// steer the wrong way.
+    #[test]
+    fn answers_that_come_back_after_a_gap_are_steered_by() {
+        for off_s in [0.1, -0.06] {
+            for (from, to) in [(30, 300), (60, 200), (90, 400), (200, 700)] {
+                for shift_s in [0.0, 13.0, 30.0, 47.0] {
+                    let what = format!("{off_s} s off, silent from {from} to {to} s, {shift_s}");
+                    let mut w = World::shifted(off_s, good(3, 0.001), None, shift_s);
+                    let mut then = 0.0;
+                    for t in 1..=3000 {
+                        let silent = (from..to).contains(&t);
+                        w.servers
+                            .iter_mut()
+                            .for_each(|p| p.wrong_s = (!silent).then_some(0.0));
+                        w.second(t);
+                        let off = w.off_s().abs();
+                        // A poll after they came back.
+                        if t <= to + 70 {
+                            then = off;
+                        }
+                        assert!(
+                            off < then + 0.001 || t < from,
+                            "{what}: at {t} s {off} s off, {then} s with the first of them"
+                        );
+                    }
+                    assert!(w.off_s().abs() < 0.002, "{what}: {} s", w.off_s());
+                }
+            }
+        }
+    }
+
+    /// While a large offset is being steered out, the servers do not all
+    /// answer every time: the answers kept of the silent ones are from when
+    /// the clock was further off.
+    #[test]
+    fn a_new_answer_is_not_held_to_old_ones_from_before_the_steering() {
+        for off_s in [0.12, -0.12] {
+            for (alone, shift_s) in [(0, 0.0), (1, 21.0), (2, 45.0)] {
+                let what = format!("{off_s} s off, server {alone} alone, {shift_s}");
+                let mut w = World::shifted(off_s, good(3, 0.001), None, shift_s);
+                for t in 1..=2000 {
+                    if t == 40 {
+                        for (i, p) in w.servers.iter_mut().enumerate() {
+                            p.wrong_s = (i == alone).then_some(0.0);
+                        }
+                    }
+                    w.second(t);
+                    let off = w.off_s() / off_s;
+                    assert!(
+                        (-0.1..1.01).contains(&off),
+                        "{what}: at {t} s {} s",
+                        w.off_s()
+                    );
+                }
+                assert!(w.off_s().abs() < 0.002, "{what}: {} s", w.off_s());
+            }
+        }
+    }
+
     const TEN_YEARS: f64 = 10.0 * 365.25 * 86_400.0;
 
     /// The review's case: the clock right, three good servers, and a
