@@ -117,6 +117,7 @@ struct Path {
     loss: f64,
 }
 
+#[derive(Clone, Copy)]
 struct Scenario {
     name: &'static str,
     servers: usize,
@@ -143,7 +144,27 @@ struct Figures {
     final_polls: Vec<i8>,
 }
 
-fn run(sc: &Scenario, seed: u64, config: PeersConfig) -> Figures {
+/// How the loop is run: the peers' settings, the servo, and how many
+/// times the poll interval the servo is told its updates are apart.
+#[derive(Clone, Copy)]
+struct Loop {
+    peers: PeersConfig,
+    servo: ServoKind,
+    told: f64,
+}
+
+impl Default for Loop {
+    fn default() -> Self {
+        Loop {
+            peers: PeersConfig::default(),
+            servo: ServoKind::Kalman,
+            told: 1.0,
+        }
+    }
+}
+
+fn run(sc: &Scenario, seed: u64, how: Loop) -> Figures {
+    let config = how.peers;
     let mut rng = Rng(seed);
     let mut cfg = config;
     (cfg.source.minpoll, cfg.source.maxpoll) = sc.polls;
@@ -164,8 +185,8 @@ fn run(sc: &Scenario, seed: u64, config: PeersConfig) -> Figures {
         steps: Vec::new(),
     };
     let mut disc = Discipline::new(
-        ServoKind::Kalman,
-        anyway_ntp::time::log2_seconds(sc.polls.0),
+        how.servo,
+        anyway_ntp::time::log2_seconds(sc.polls.0) * how.told,
         0.0,
     );
     let state = ServerState {
@@ -182,6 +203,26 @@ fn run(sc: &Scenario, seed: u64, config: PeersConfig) -> Figures {
     let mut served: Option<(f64, f64)> = None;
     let mut nonce = 1u64;
     let mut t = 0.0;
+    macro_rules! take_update {
+        () => {{
+            let back = clock.t;
+            if let Ok(u) = peers.update(back, false) {
+                updates += 1;
+                let poll_s = peers
+                    .report(back)
+                    .iter()
+                    .find(|r| r.id == u.system_peer)
+                    .map(|r| anyway_ntp::time::log2_seconds(r.poll))
+                    .unwrap_or(64.0);
+                let leap = effective_leap(u.leap, (clock.unix_ns() / 1_000_000_000) as i64);
+                let a = disc.apply(&u, poll_s * how.told, leap, &mut clock).unwrap();
+                if a.step_ns.is_some() {
+                    peers.after_step();
+                }
+                served = Some((back, u.root_distance_s()));
+            }
+        }};
+    }
     while t < sc.duration_s {
         for (id, _) in peers.due(t) {
             // Each request leaves when the one before it is done.
@@ -214,28 +255,16 @@ fn run(sc: &Scenario, seed: u64, config: PeersConfig) -> Figures {
             let back = at + 0.00002 + up;
             clock.advance(back, &mut rng, 3e-9);
             peers.receive(id, &answer, ntp(clock.local_s()), back);
+            if peers.ready(back) {
+                take_update!();
+            }
         }
-        // The round's answers are in, or the last wait for one is over.
+        // The last wait for a lost answer is over.
         if !peers.ready(clock.t) && peers.ready(clock.t + ANSWER_WAIT_S) {
             clock.advance(clock.t + ANSWER_WAIT_S, &mut rng, 3e-9);
         }
-        let back = clock.t;
-        if peers.ready(back)
-            && let Ok(u) = peers.update(back, false)
-        {
-            updates += 1;
-            let poll_s = peers
-                .report(back)
-                .iter()
-                .find(|r| r.id == u.system_peer)
-                .map(|r| anyway_ntp::time::log2_seconds(r.poll))
-                .unwrap_or(64.0);
-            let leap = effective_leap(u.leap, (clock.unix_ns() / 1_000_000_000) as i64);
-            let a = disc.apply(&u, poll_s, leap, &mut clock).unwrap();
-            if a.step_ns.is_some() {
-                peers.after_step();
-            }
-            served = Some((back, u.root_distance_s()));
+        if peers.ready(clock.t) {
+            take_update!();
         }
         let next = peers.next_due_s().unwrap_or(t + 1.0).max(t + 0.001);
         // Sample the true error once a second between polls.
@@ -273,7 +302,7 @@ fn run(sc: &Scenario, seed: u64, config: PeersConfig) -> Figures {
 
 fn check(sc: &Scenario) {
     for seed in [1, 2, 3] {
-        let f = run(sc, seed, PeersConfig::default());
+        let f = run(sc, seed, Loop::default());
         eprintln!(
             "{} seed {seed}: RMS {:.1} µs, peak {:.1} µs, {} steps ({} late), {} updates, {} untruthful, polls {:?}",
             sc.name,
@@ -382,45 +411,81 @@ fn one_of_four_false_at_short_polls() {
     check(&one_false());
 }
 
+/// Ten seeds of one loop: a line of a table.
+fn line(sc: &Scenario, how: Loop, label: &str) {
+    let mut rms = Vec::new();
+    let (mut peak, mut steps, mut untruthful, mut updates) = (0.0f64, 0, 0, 0);
+    for seed in 1..=10 {
+        let f = run(sc, seed, how);
+        rms.push(f.rms_s * 1e3);
+        peak = peak.max(f.peak_s * 1e3);
+        steps = steps.max(f.steps);
+        untruthful += f.untruthful;
+        updates += f.updates;
+    }
+    rms.sort_by(f64::total_cmp);
+    eprintln!(
+        "{:<36} {label:<34} RMS ms median {:8.3} best {:8.3} worst {:8.3}, peak {peak:8.2}, steps {steps}, updates {}, understated s {untruthful}",
+        sc.name,
+        (rms[4] + rms[5]) / 2.0,
+        rms[0],
+        rms[9],
+        updates / 10
+    );
+}
+
 /// The daemon's two departures from RFC 5905 against its own rules
 /// (docs/design/ntp-daemon.md, "Departures"): what the clock is steered
 /// on (section 11.2.3) and when the filter's dispersion moves (section
-/// 10). Ten seeds each; run with `-- --ignored --nocapture` for the table.
+/// 10). Run with `-- --ignored --nocapture` for the table.
 #[test]
 #[ignore = "a table for the design document"]
 fn the_departures_from_rfc_5905_compared() {
     for sc in [lan(), internet(), one_false()] {
-        for (steer_on, refresh) in [
-            (SteerOn::Newest, true),
-            (SteerOn::Newest, false),
-            (SteerOn::Filter, true),
-            (SteerOn::Filter, false),
-        ] {
-            let mut rms = Vec::new();
-            let (mut peak, mut steps, mut untruthful, mut updates) = (0.0f64, 0, 0, 0);
-            for seed in 1..=10 {
-                let mut cfg = PeersConfig {
-                    steer_on,
-                    ..PeersConfig::default()
+        for servo in [ServoKind::Kalman, ServoKind::Pi] {
+            for (steer_on, refresh, told) in [
+                (SteerOn::Newest, true, 1.0),
+                (SteerOn::Newest, false, 1.0),
+                (SteerOn::Filter { paced: false }, false, 1.0),
+                (SteerOn::Filter { paced: false }, false, 4.0),
+                (SteerOn::Filter { paced: true }, false, 1.0),
+                (SteerOn::Filter { paced: true }, false, 4.0),
+                (SteerOn::Filter { paced: true }, false, 8.0),
+            ] {
+                let mut how = Loop {
+                    servo,
+                    told,
+                    ..Loop::default()
                 };
-                cfg.source.refresh_dispersion = refresh;
-                let f = run(&sc, seed, cfg);
-                rms.push(f.rms_s * 1e6);
-                peak = peak.max(f.peak_s);
-                steps = steps.max(f.steps);
-                untruthful += f.untruthful;
-                updates += f.updates;
+                how.peers.steer_on = steer_on;
+                how.peers.source.refresh_dispersion = refresh;
+                let on = match steer_on {
+                    SteerOn::Newest => "newest",
+                    SteerOn::Filter { paced: true } => "filter, paced",
+                    SteerOn::Filter { paced: false } => "filter",
+                };
+                let label = format!("{} {on} refresh {refresh} x{told}", servo.name());
+                line(&sc, how, &label);
             }
-            rms.sort_by(f64::total_cmp);
-            eprintln!(
-                "{:<38} {steer_on:?}, refresh {refresh}: RMS median {:.0} (best {:.0}, worst {:.0}) us, peak {:.2} ms, steps {steps}, updates {}, untruthful s {untruthful}",
-                sc.name,
-                (rms[4] + rms[5]) / 2.0,
-                rms[0],
-                rms[9],
-                peak * 1e3,
-                updates / 10
-            );
+        }
+    }
+}
+
+/// The two servos at each poll interval, held fixed, and with the poll
+/// adapting from 64 s up to each maxpoll.
+#[test]
+#[ignore = "a table for the design document"]
+fn the_servos_by_poll_interval() {
+    for base in [lan(), internet()] {
+        for polls in (4..=10).map(|p| (p, p)).chain((8..=10).map(|p| (6, p))) {
+            for servo in [ServoKind::Kalman, ServoKind::Pi] {
+                let sc = Scenario { polls, ..base };
+                let how = Loop {
+                    servo,
+                    ..Loop::default()
+                };
+                line(&sc, how, &format!("{} polls {polls:?}", servo.name()));
+            }
         }
     }
 }

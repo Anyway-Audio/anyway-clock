@@ -23,8 +23,8 @@
 //! The offset to steer by. RFC 5905's combine works on each filter's
 //! least-delay sample, which can be up to eight polls old. A servo that
 //! takes each offset as of now corrects again what it has corrected
-//! since: in `anyway-ntpd`'s closed-loop simulation the LAN's median RMS
-//! error is 12 ms that way and 0.4 ms with the newest samples. So, a
+//! since: in `anyway-ntpd`'s closed-loop simulation the newest samples do
+//! 5 times better or more with the same servo, tuned for each. So, a
 //! departure ([`SteerOn`]), the update also carries
 //! [`Update::steer_offset_s`]: the survivors' newest samples, each taken
 //! only if it arrived within its last poll interval and its delay exceeds
@@ -123,7 +123,15 @@ pub enum SteerOn {
     /// The combined offset of the clock filters, one update per sample of
     /// the system peer the filter passes for the first time: section
     /// 11.2.3 as written.
-    Filter,
+    ///
+    /// `paced` false is the rule alone: an update as each answer comes
+    /// in, in a burst too. True adds what [`SteerOn::Newest`] does for the
+    /// servo's sake: once a round, not in a burst, and at most once in
+    /// half a poll.
+    Filter {
+        /// Whether updates wait for the round and the burst.
+        paced: bool,
+    },
 }
 
 /// One source as a status line shows it.
@@ -468,6 +476,7 @@ impl Peers {
         self.candidates = cands.iter().map(|c| c.id).collect();
         (self.fresh, self.fresh_ref) = (false, false);
         let newest_only = self.cfg.steer_on == SteerOn::Newest;
+        let paced = self.paced();
         let before = self.system.clone();
         let mut system = std::mem::take(&mut self.system);
         let r = system.update_with(
@@ -486,6 +495,7 @@ impl Peers {
             if let Some(Entry {
                 kind: Kind::Net(s), ..
             }) = self.entries.get(u.system_peer).and_then(Option::as_ref)
+                && paced
                 && s.in_burst()
             {
                 // Not used, so still new when the burst ends.
@@ -505,9 +515,10 @@ impl Peers {
                 }) => r.config().interval_s,
                 None => 0.0,
             };
-            if self
-                .last_update_s
-                .is_some_and(|t| now_s - t < interval_s / 2.0)
+            if paced
+                && self
+                    .last_update_s
+                    .is_some_and(|t| now_s - t < interval_s / 2.0)
             {
                 self.system = before;
                 return Err(NoUpdate::Stale);
@@ -549,14 +560,20 @@ impl Peers {
     /// Whether it is time for [`Peers::update`]: a sample came in, and no
     /// answer of its round is still to come (or a reference clock's did,
     /// which waits for nobody).
+    /// Under the RFC's rule alone, as soon as a sample came in.
     pub fn ready(&self, now_s: f64) -> bool {
         self.fresh_ref
+            || (self.fresh && !self.paced())
             || (self.fresh
                 && !self
                     .entries
                     .iter()
                     .flatten()
                     .any(|e| matches!(&e.kind, Kind::Net(s) if s.waiting(now_s))))
+    }
+
+    fn paced(&self) -> bool {
+        self.cfg.steer_on != (SteerOn::Filter { paced: false })
     }
 
     fn newest_at(&self, id: usize) -> Option<f64> {

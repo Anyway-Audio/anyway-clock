@@ -19,7 +19,8 @@
   `sources` and `tracking` queries; reference clock samples and grants
   over the control socket. Two departures from RFC 5905 are on by
   default, each with a setting for the RFC's rule (`steer_on`,
-  `refresh_dispersion`). A step of the system clock by someone else, or
+  `refresh_dispersion`). Its systemd drop-in
+  (`anyway-ntpd-steer.conf`) is for `steer = "system"`. A step of the system clock by someone else, or
   a suspend, voids what was measured and served.
 - `anyway-ntpd`, its server (phase 2; not installed, chrony still serves):
   answers the allowed networks within a per-address rate limit

@@ -97,10 +97,10 @@ pub struct Grant {
 /// How long a connection may take over its request, and again over its
 /// answer; also how long [`ask`] waits in all, twice over.
 pub const DEADLINE: Duration = Duration::from_secs(2);
-/// The longest request, bytes.
-const MAX_REQUEST: usize = 65_536;
-/// The longest line read at all (an answer lists every client).
-const MAX_LINE: usize = 256 << 20;
+/// The longest request, bytes: no more of a line than this is kept.
+pub const MAX_REQUEST: usize = 65_536;
+/// The longest answer [`ask`] takes (it may list a million clients).
+const MAX_ANSWER: usize = 256 << 20;
 
 /// The clocks as an offer's maker read them ([`crate::clocks::read`]) when
 /// it judged its clock: the offer's lease and dispersion count from then,
@@ -272,8 +272,10 @@ fn left(until: Instant) -> io::Result<Duration> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "too slow"))
 }
 
-/// Reads one line (without its end) before `until`, however it comes in.
-pub fn read_line(s: &UnixStream, until: Instant) -> io::Result<String> {
+/// Reads one line (without its end) of at most `max` bytes before
+/// `until`, however it comes in. A longer one is an error as soon as it is
+/// longer: the peer does not decide how much memory is used.
+pub fn read_line(s: &UnixStream, until: Instant, max: usize) -> io::Result<String> {
     let mut line = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
@@ -284,13 +286,14 @@ pub fn read_line(s: &UnixStream, until: Instant) -> io::Result<String> {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
-        if let Some(end) = buf[..n].iter().position(|b| *b == b'\n') {
-            line.extend_from_slice(&buf[..end]);
-            break;
-        }
-        line.extend_from_slice(&buf[..n]);
-        if line.len() > MAX_LINE {
+        let end = buf[..n].iter().position(|b| *b == b'\n');
+        let more = &buf[..end.unwrap_or(n)];
+        if line.len() + more.len() > max {
             return Err(io::Error::other("the line is too long"));
+        }
+        line.extend_from_slice(more);
+        if end.is_some() {
+            break;
         }
     }
     String::from_utf8(line).map_err(io::Error::other)
@@ -327,7 +330,7 @@ pub fn ask(path: &Path, request: &Request) -> io::Result<Value> {
     let s = connect(path, until)?;
     let line = serde_json::to_string(request).map_err(io::Error::other)?;
     write_line(&s, &line, until)?;
-    let answer = read_line(&s, until)?;
+    let answer = read_line(&s, until, MAX_ANSWER)?;
     serde_json::from_str(&answer).map_err(io::Error::other)
 }
 

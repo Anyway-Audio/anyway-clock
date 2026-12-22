@@ -31,7 +31,8 @@
 //! first_step_any = true   # the first step may pass 1000 s (no RTC)
 //! # Two departures from RFC 5905, on by default; the other value is the
 //! # RFC's own rule (docs/design/ntp-daemon.md, "Departures").
-//! steer_on = "newest"     # or "filter" (section 11.2.3)
+//! steer_on = "newest"     # or "filter" (section 11.2.3; to compare: the
+//!                         # servo is not tuned for it)
 //! refresh_dispersion = true   # false: section 10 to the letter
 //!
 //! [[refclock]]
@@ -257,7 +258,7 @@ fn client_config(c: ClientFile, refclocks: &[RefclockFile]) -> Result<ClientConf
     };
     let steer_on = match c.steer_on.as_deref().unwrap_or("newest") {
         "newest" => SteerOn::Newest,
-        "filter" => SteerOn::Filter,
+        "filter" => SteerOn::Filter { paced: false },
         o => return Err(format!("client: steer_on {o:?}: newest or filter")),
     };
     let pool_sources = c.pool_sources.unwrap_or(anyway_ntp::pool::DEFAULT_WANT);

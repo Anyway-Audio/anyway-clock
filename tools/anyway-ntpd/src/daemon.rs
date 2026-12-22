@@ -381,7 +381,11 @@ fn serve_control(shared: &Arc<Shared>, listener: &UnixListener) {
 
 fn answer_control(shared: &Shared, stream: &UnixStream) -> io::Result<()> {
     stream.set_nonblocking(false)?;
-    let line = control::read_line(stream, Instant::now() + control::DEADLINE)?;
+    let line = control::read_line(
+        stream,
+        Instant::now() + control::DEADLINE,
+        control::MAX_REQUEST,
+    )?;
     let answer = match control::parse(&line) {
         Ok(r) => handle(shared, r),
         Err(e) => control::error(e),

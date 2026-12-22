@@ -39,6 +39,8 @@ pub struct Received {
     /// Which of this machine's addresses it was sent to, when the kernel
     /// says and it is one address (not a broadcast or multicast one).
     pub to: Option<IpAddr>,
+    /// The index of the interface it came in on, 0 when not known.
+    pub interface: u32,
     /// When it arrived.
     pub at: Timestamp,
     /// True when `at` is the kernel's stamp.
@@ -98,6 +100,7 @@ impl StampedSocket {
         };
         let mut kernel = None;
         let mut to = None;
+        let mut interface = 0;
         if let Ok(cmsgs) = msg.cmsgs() {
             for c in cmsgs {
                 match c {
@@ -108,9 +111,11 @@ impl StampedSocket {
                     // broadcast (ip(7)).
                     ControlMessageOwned::Ipv4PacketInfo(i) => {
                         to = Some(IpAddr::from(i.ipi_spec_dst.s_addr.to_ne_bytes()));
+                        interface = u32::try_from(i.ipi_ifindex).unwrap_or(0);
                     }
                     ControlMessageOwned::Ipv6PacketInfo(i) => {
                         to = Some(IpAddr::from(i.ipi6_addr.s6_addr));
+                        interface = i.ipi6_ifindex;
                     }
                     _ => {}
                 }
@@ -132,6 +137,7 @@ impl StampedSocket {
             len: msg.bytes,
             from,
             to: to.filter(|a| !a.is_multicast() && !a.is_unspecified()),
+            interface,
             at: kernel.unwrap_or_else(Timestamp::now),
             kernel: kernel.is_some(),
         }))
@@ -141,13 +147,18 @@ impl StampedSocket {
     pub fn reply(&self, bytes: &[u8], r: &Received) -> io::Result<usize> {
         let iov = [io::IoSlice::new(bytes)];
         let peer = SockaddrStorage::from(r.from);
-        // The interface is left to routing (0), except that a link-local
-        // peer's own address carries it (its scope).
+        // The interface is left to routing (0), except when the address
+        // asked is link-local: that means nothing without its interface.
+        let interface = match r.to {
+            Some(IpAddr::V4(a)) if a.is_link_local() => r.interface,
+            Some(IpAddr::V6(a)) if a.is_unicast_link_local() => r.interface,
+            _ => 0,
+        };
         let (v4, v6);
         let control = match r.to {
             Some(IpAddr::V4(a)) => {
                 v4 = in_pktinfo {
-                    ipi_ifindex: 0,
+                    ipi_ifindex: i32::try_from(interface).unwrap_or(0),
                     ipi_spec_dst: nix::libc::in_addr {
                         s_addr: u32::from_ne_bytes(a.octets()),
                     },
@@ -160,7 +171,7 @@ impl StampedSocket {
                     ipi6_addr: nix::libc::in6_addr {
                         s6_addr: a.octets(),
                     },
-                    ipi6_ifindex: 0,
+                    ipi6_ifindex: interface,
                 };
                 Some(ControlMessage::Ipv6PacketInfo(&v6))
             }

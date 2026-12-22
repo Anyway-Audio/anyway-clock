@@ -284,8 +284,13 @@ chrony on a device before phase 5's A-B-A.
   - the command line: `anyway-ntpd run --config FILE`, and `serverstats`,
     `clients`, `state` to query a running daemon, `offer` and `withdraw`
     for the bench;
-  - `contrib/systemd/anyway-ntpd.service`: a user of its own with one
-    capability, to bind port 123. Not installed by provisioning.
+  - `contrib/systemd/anyway-ntpd.service`: a user and group of its own
+    (`contrib/sysusers.d`), one capability, to bind port 123, and a
+    memory limit. It only serves, so it stops no other program:
+    something else must keep the clock right. The drop-in
+    `anyway-ntpd-steer.conf` is for `steer = "system"`: it adds
+    `CAP_SYS_TIME` and stops the other programs that steer. Not
+    installed by provisioning.
 - Tests: the codec and service units; `fuzz/` (cargo-fuzz: a datagram
   through the codec and the whole server, a control line through to the
   state it would serve); `tests/review.rs`, one test for each fault an
@@ -354,53 +359,102 @@ is the servo Stream uses, and it is what makes the first one needed.
 Selection, cluster, combine and every variable served are the RFC's
 either way.
 
-Why the first. A filter's least-delay sample can be up to eight polls
-old. The servo takes an offset as of now, so it corrects again what it
-has corrected since. Why the second. To the letter, a first sample that
-happens to have the least delay keeps the dispersion of a filter with
-seven dummies, nearly 8 s, and the source is past MAXDIST until that
-sample leaves, eight polls on. (Appendix A, which is not normative,
-computes them each time.)
+`steer_on = "filter"` is the clause alone: an update as each answer
+comes in, in a burst too. What the daemon adds for its servo (once a
+round, not in a burst, at most once in half a poll) is off there.
+
+Why the first. A filter passes its least-delay sample once, and that
+sample can be up to eight polls old. Two things follow for a servo.
+Updates come irregularly, often several polls apart: in the runs below
+some 100 to 190 in two days, where newest samples give 200. And each offset is of
+some polls ago, while the servo takes it as of now and corrects again
+what it has corrected since. A servo told that its updates come at every
+poll steers far too hard on them, so part of the difference below is a
+mistuned loop, not the clause. Telling it a longer interval removes that
+part; the age of the offsets remains.
+
+Why the second. To the letter, a first sample that happens to have the
+least delay keeps the dispersion of a filter with seven dummies, nearly
+8 s, and the source is past MAXDIST until that sample leaves, eight
+polls on. (Appendix A, which is not normative, computes them each time.)
 
 The evidence, from `anyway-ntpd/tests/closed_loop.rs`
 (`the_departures_from_rfc_5905_compared`, `-- --ignored --nocapture`):
-the whole loop with the Kalman servo and a simulated Pi crystal, 10
-seeds each. RMS is the median over the seeds, with the worst seed;
-"understated" counts seconds, over all seeds, in which the true error
-was past the root distance served.
+the whole loop with a simulated Pi crystal, 10 seeds, two days at 64 to
+1024 s polls. RMS error, median and worst seed, ms:
 
-| Path | Steered on | Refresh | RMS, median (worst) | Peak | Understated |
-|---|---|---|---|---|---|
-| LAN, 64 to 1024 s polls, 2 days | newest | yes | 0.40 ms (0.49) | 2.9 ms | 0 s |
-| | newest | no | 0.36 ms (0.61) | 3.0 ms | 0 s |
-| | filter | yes | 23 ms (377) | 1.0 s | 21 449 s |
-| | filter (the RFC) | no | 12 ms (55) | 0.24 s | 0 s |
-| Internet, the same polls, 2 days | newest | yes | 0.82 ms (1.0) | 3.5 ms | 0 s |
-| | newest | no | 0.89 ms (1.6) | 5.8 ms | 0 s |
-| | filter | yes | 16 ms (126) | 0.45 s | 4 633 s |
-| | filter (the RFC) | no | 15 ms (312) | 1.4 s | 6 303 s |
-| One of four 100 ms ahead, 16 s polls, 1 hour | newest | yes | 0.06 ms (0.10) | 0.3 ms | 0 s |
-| | newest | no | 0.14 ms (2.5) | 8.1 ms | 0 s |
-| | filter | yes | 0.15 ms (40) | 0.16 s | 0 s |
-| | filter (the RFC) | no | 20 ms (140) | 0.37 s | 954 s |
+| Steered on | Servo, and the interval it is told | LAN | Internet |
+|---|---|---|---|
+| newest | Kalman, the poll (the daemon) | 0.40 (0.49) | 0.82 (1.0) |
+| newest | PI, the poll | 0.23 (0.27) | 0.54 (0.65) |
+| filter, paced as the daemon does | PI, 4 polls | 2.6 (11) | 3.1 (6.4) |
+| filter, paced | PI, 8 polls | 1.7 (2.1) | 2.6 (4.6) |
+| filter, paced | Kalman, 4 polls | 8.2 (61) | 13 (22) |
+| filter, paced | Kalman, 8 polls | 4.7 (9.5) | 5.9 (24) |
+| filter, the clause alone | PI, 4 polls | 2.5 (3.6) | 4.5 (71) |
+| filter, the clause alone | Kalman, 4 polls | 3.6 (25) | 11 (135) |
+| filter, the clause alone | Kalman, the poll | 8.3 (12) | 28 (40 243) |
+| filter, the clause alone | PI, the poll | unstable | unstable |
 
-So the first departure decides whether the loop works with this servo.
-The second is worth having at short polls and at the start; at long
-polls it makes no difference that ten seeds can show. These are
-simulations: the bench has not measured either. They say nothing
+So with the same servo, told an interval that suits it, newest samples
+do about 5 to 11 times better than the clause (PI, best of the rows
+above), and 7 to 13 times with Kalman. That is the figure for the first
+departure. The rows told one poll show the mistuning, not the clause.
+At 16 s polls with one of four servers 100 ms ahead, newest samples
+give 0.06 ms with Kalman and 0.18 with PI; the filters' best is 1.5.
+
+The second departure shows at short polls and at the start: with that
+falseticker, Kalman on newest samples, the worst seed is 0.10 ms with it
+and 2.5 ms without. At long polls ten seeds show no difference.
+
+These are simulations; the bench has measured neither. They say nothing
 against RFC 5905's rule with RFC 5905's own discipline, which was not
-tried.
+tried. Two earlier claims are withdrawn: 0.67 s for the RFC's rule (that
+run used old offsets again and again, which the clause forbids), and 12
+against 0.4 ms (that compared a mistuned loop with a tuned one).
 
-(An earlier version of this page gave 0.67 s for steering on the
-filters. That run handed the servo the same old offset at every poll,
-which section 11.2.3 forbids, so it was not the RFC's rule.)
+### Which servo, and how long a poll
 
-At 1024 s polls the crystal's own wander between updates sets the LAN
-figure. With maxpoll 8 (256 s) the same run gives 0.045 ms (worst
-0.050) on the LAN and 0.28 ms (0.32) on the internet.
+PI beats Kalman on the LAN at 1024 s polls, so choosing the servo by the
+poll interval was looked into (`the_servos_by_poll_interval`; polls held
+fixed, newest samples, 10 seeds, median RMS in ms):
+
+| Poll | LAN, Kalman | LAN, PI | Internet, Kalman | Internet, PI |
+|---|---|---|---|---|
+| 16 s | 0.004 | 0.007 | 0.12 | 0.35 |
+| 64 s | 0.010 | 0.019 | 0.16 | 0.99 |
+| 128 s | 0.023 | 0.024 | 0.19 | 1.0 |
+| 256 s | 0.062 | 0.044 | 0.27 | 0.95 |
+| 512 s | 0.16 | 0.11 | 0.37 | 0.92 |
+| 1024 s | 7.0 | 0.37 | 8.4 | 0.92 |
+
+The interval alone does not decide it. On a quiet LAN PI is better from
+256 s; on an internet path Kalman is, by 2.5 to 6 times, up to 512 s.
+(Kalman started at 1024 s has not converged in the six hours left out:
+over days 6 to 12 it is at 0.62 ms on the LAN and 0.81 on the internet,
+against PI's 0.32 and 0.92. The daemon does not start there: it gets
+there from 64 s.) A rule on the interval would gain 0.02 to 0.05 ms on
+a LAN and lose 0.5 ms or more on the internet.
+
+A shorter longest poll gains more than either servo, on both paths (the
+same test; polls from 64 s up to maxpoll, as the daemon adapts them):
+
+| maxpoll | LAN, Kalman | LAN, PI | Internet, Kalman | Internet, PI |
+|---|---|---|---|---|
+| 10 (1024 s, the default) | 0.40 | 0.23 | 0.82 | 0.54 |
+| 9 (512 s) | 0.12 | 0.08 | 0.45 | 0.54 |
+| 8 (256 s) | 0.045 | 0.029 | 0.28 | 0.55 |
+
+So the servo stays Kalman everywhere, with `servo = "pi"` for a LAN,
+and maxpoll 8 is what the bench should compare with 10 (question 4).
 
 ### Time and trust in the client
 
+- A leap second the kernel inserts or deletes is a step of the wall
+  clock like any other. The server says LI 3, stratum 0, INIT from the
+  leap until the next offer: at most until `serve`'s next pass, or, with
+  the client steering, until its sources have answered a new burst. That
+  is a gap in service, not a wrong time.
 - Times are `CLOCK_BOOTTIME`. A step of the system clock by someone
   else, or a suspend, voids every sample, the state served and every
   grant; the sources start again with a burst and the servo may step

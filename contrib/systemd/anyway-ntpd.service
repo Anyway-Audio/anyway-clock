@@ -2,32 +2,49 @@
 # Copyright (C) 2026 Chase Fiore
 #
 # anyway-ntpd: answers NTP. Not installed by provisioning yet: chrony
-# still serves (docs/design/ntp-daemon.md, phase 5). Only one program may
-# hold UDP 123.
+# still serves (docs/design/ntp-daemon.md, phase 5).
 #
-# Runs as a user of its own that owns nothing, with one capability: to
-# bind port 123. It cannot set the clock. The control socket is
-# /run/anyway-ntpd/control, for root (who makes the offers) and the group.
+# This unit only serves: it does not set the clock, and cannot (it has one
+# capability, to bind port 123). Another program must keep the system
+# clock right, so none is stopped here. chronyd may go on doing that, but
+# not serving: `port 0` in chrony.conf. If something else holds UDP 123,
+# this unit fails and says so.
+#
+# To have it steer the system clock too (`steer = "system"` in the
+# settings), install anyway-ntpd-steer.conf beside this file as
+# /etc/systemd/system/anyway-ntpd.service.d/steer.conf. That adds the
+# capability and stops the other programs that steer. Without it, those
+# settings make the daemon fail at the start.
+#
+# It runs as the user anyway-ntpd, made by contrib/sysusers.d/
+# anyway-ntpd.conf (install it in /etc/sysusers.d and run
+# systemd-sysusers). The control socket is /run/anyway-ntpd/control, for
+# root, who makes the offers, and members of the group anyway-ntpd.
 [Unit]
 Description=Anyway NTP server
 After=network.target
-Conflicts=chronyd.service chrony.service systemd-timesyncd.service ntpd.service
 
 [Service]
 Type=exec
 ExecStart=/usr/local/bin/anyway-ntpd run --config /etc/anyway-ntpd/ntpd.toml
 Restart=on-failure
 RestartSec=2
-DynamicUser=yes
 User=anyway-ntpd
+Group=anyway-ntpd
 RuntimeDirectory=anyway-ntpd
 RuntimeDirectoryMode=0750
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+# Enough for the default 4096 client records many times over; about 200
+# bytes each, so raise it with a `clients` past 100 000.
+MemoryMax=64M
+MemorySwapMax=0
+TasksMax=64
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+RemoveIPC=yes
 PrivateDevices=yes
 ProtectClock=yes
 ProtectHostname=yes
