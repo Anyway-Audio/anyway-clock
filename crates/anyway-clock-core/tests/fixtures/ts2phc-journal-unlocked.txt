@@ -1,3 +1,3 @@
-1797729003.104000 clock ts2phc[612]: /dev/ptp1 offset  -999999920 s0 freq      +0
-1797729004.104000 clock ts2phc[612]: /dev/ptp1 offset  -999999911 s1 freq     +21
-1797729005.104000 clock ts2phc[612]: UTC-TAI offset not set in system! Trying to revert to leapfile
+[   43.104000] clock ts2phc[612]: /dev/ptp1 offset  -999999920 s0 freq      +0
+[   44.104000] clock ts2phc[612]: /dev/ptp1 offset  -999999911 s1 freq     +21
+[   45.104000] clock ts2phc[612]: UTC-TAI offset not set in system! Trying to revert to leapfile

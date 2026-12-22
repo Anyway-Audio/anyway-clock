@@ -1,0 +1,319 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+#
+# The fail-safe for what this clock claims. `anyway-clock serve` raises
+# ptp4l's clock class while GNSS is locked and lowers it when the lock
+# goes, and asks for chrony to be allowed the card's clock (NTP stratum
+# 1) on the same ground. ptp4l and chronyd keep what they were last
+# given, so with serve gone nothing would take it back: this script
+# returns ptp4l to what it starts with (class 248, accuracy unknown,
+# nothing traceable) and chrony's card to `noselect`.
+#
+#   anyway-clock-failsafe stop    serve has just stopped: take both back
+#                                 now. The ExecStopPost of
+#                                 anyway-clock.service, run on every stop:
+#                                 by hand, a crash, a hang the watchdog
+#                                 ended, a settings file serve refused.
+#   anyway-clock-failsafe check   take both back unless serve's heartbeat
+#                                 is fresh. Run by
+#                                 anyway-clock-failsafe.timer every 10 s,
+#                                 for what `stop` cannot see: serve hung,
+#                                 serve unable to make ptp4l take a lower
+#                                 class, or `stop` itself failing.
+#   anyway-clock-failsafe ntp     chrony's part alone, when serve changes
+#                                 what it asks for (anyway-clock-ntp-gate
+#                                 .path). serve is not root and cannot
+#                                 tell chronyd itself.
+#
+# It lowers the class, not priority1: with serve gone ptp4l keeps its
+# rank and announces class 248 at it.
+#
+# It needs sh, awk, pmc, chronyc and systemctl, and the rendered configs.
+# It does not need the anyway-clock program or its settings file, so a
+# bad program or a bad clock.toml cannot stop it.
+#
+# When ptp4l does not take the SET (or does not answer while running) it
+# is restarted: it starts at class 248 from its config. The restart is
+# asked for and not waited for (`stop` runs inside the stop of a unit the
+# restart is ordered against). A ptp4l that does not answer is restarted
+# once: the mark names the instance that was running when the restart was
+# asked for, and a different instance with the mark still standing was
+# started since and given nothing, because serve leaves a note before it
+# raises anything and the mark does not stand beside the note.
+#
+# serve is not trusted with root's files. The mark is in a folder of
+# root's alone. In serve's folder this script only tests that names are
+# there, reads plain files (never a link or a pipe), and removes names;
+# it writes nothing there.
+#
+# The heartbeat (serve writes it while ptp4l announces no more than the
+# clock can show) is two numbers: the time since boot it was written at,
+# and for how many seconds it stands. Time since boot, not the wall
+# clock: a step of the system clock neither ages nor freshens it, and a
+# reboot clears /run.
+set -u
+
+conf="${ANYWAY_PTP4L_CONF:-/etc/anyway-clock/ptp4l.conf}"
+heartbeat="${ANYWAY_HEARTBEAT:-/run/anyway-clock/heartbeat}"
+uptime_file="${ANYWAY_UPTIME:-/proc/uptime}"
+pmc="${ANYWAY_PMC:-pmc}"
+systemctl="${ANYWAY_SYSTEMCTL:-systemctl}"
+unit="${ANYWAY_PTP4L_UNIT:-anyway-ptp4l.service}"
+# "<the instance a restart was asked to replace> <when, s since boot>",
+# while ptp4l stays silent. In a folder of root's alone.
+mark="${ANYWAY_FAILSAFE_MARK:-/run/anyway-clock-failsafe/restarted}"
+# serve's note, in its own folder: "something has been raised since".
+raised="${ANYWAY_RAISED:-/run/anyway-clock/raised}"
+# What serve asks of chrony: the one word "open", or anything else.
+gate="${ANYWAY_NTP_GATE:-/run/anyway-clock/ntp-gate}"
+chronyc="${ANYWAY_CHRONYC:-chronyc}"
+chrony_conf="${ANYWAY_CHRONY_CONF:-/etc/chrony/chrony.conf}"
+# No heartbeat stands longer than this, whatever it says: serve writes
+# one at least every 5 s, for that long and its margin (30 s).
+max_lease=40
+# A restart that was asked for is asked for again after this long.
+restart_wait=20
+
+say() { printf 'anyway-clock-failsafe: %s\n' "$*" >&2; }
+
+# A whole number of at most 12 digits, or nothing.
+number() {
+    case "$1" in
+        '' | *[!0-9]*) return 1 ;;
+    esac
+    [ "${#1}" -le 12 ]
+}
+
+# The value of a key of ptp4l.conf ("key value" lines), or nothing.
+conf_value() {
+    [ -r "$conf" ] || return 0
+    awk -v k="$1" '$1 == k { print $2; exit }' "$conf"
+}
+
+# Whole seconds since boot, or nothing.
+uptime_s() { awk 'NR == 1 { sub(/\..*/, "", $1); print $1 }' "$uptime_file" 2>/dev/null; }
+
+# With a time limit when the system has `timeout` (coreutils).
+limited() {
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 3 "$@"
+    else
+        "$@"
+    fi
+}
+
+# True for a plain file that can be read: not a link, a pipe or a folder.
+plain() { [ ! -L "$1" ] && [ -f "$1" ] && [ -r "$1" ]; }
+
+# True when serve's heartbeat stands.
+fresh() {
+    plain "$heartbeat" || return 1
+    at=
+    lease=
+    rest=
+    read -r at lease rest < "$heartbeat" || :
+    [ -z "$rest" ] || return 1
+    number "$at" && number "$lease" || return 1
+    now="$(uptime_s)"
+    number "$now" || return 1
+    [ "$lease" -le "$max_lease" ] || lease=$max_lease
+    # Not from the future, and not older than its lease.
+    awk -v now="$now" -v at="$at" -v lease="$lease" \
+        'BEGIN { exit !(at <= now && now - at <= lease) }'
+}
+
+# One pmc command on ptp4l's read-write socket; prints pmc's output.
+ask() {
+    client="$(dirname "$uds")/anyway-clock-failsafe.$$"
+    limited "$pmc" -u -b 0 -d "$domain" -s "$uds" -i "$client" "$1"
+    rm -f "$client"
+}
+
+# The value of a field of the GRANDMASTER_SETTINGS_NP response in $reply.
+field() {
+    printf '%s\n' "$reply" | awk -v k="$1" '
+        /RESPONSE MANAGEMENT GRANDMASTER_SETTINGS_NP/ { seen = 1; next }
+        seen && $1 == k { print $2; exit }'
+}
+
+answered() {
+    printf '%s\n' "$reply" | grep -q 'RESPONSE MANAGEMENT GRANDMASTER_SETTINGS_NP'
+}
+
+# The running ptp4l's invocation: new at every start of the unit.
+instance() { "$systemctl" show -p InvocationID --value "$unit" 2>/dev/null; }
+
+restart() {
+    "$systemctl" is-active --quiet "$unit" || return 0
+    say "$1: restarting ptp4l (it starts at class 248)"
+    # The mark first, and the instance as it is before the restart.
+    # Kept when it can be; when not, the next silence restarts again,
+    # which is the safe side.
+    now="$(uptime_s)"
+    id="$(instance)"
+    # serve's note is about the instance that goes now.
+    rm -f "$raised" 2>/dev/null
+    dir="$(dirname "$mark")"
+    case "$id" in
+        '' | *[!0-9a-f]*) rm -f "$mark" 2>/dev/null ;;
+        *)
+            # A new file moved over the name: nothing is written through
+            # whatever stands there.
+            if number "$now" && mkdir -p "$dir" 2>/dev/null && chmod 0700 "$dir" 2>/dev/null &&
+                { printf '%s %s\n' "$id" "$now" > "$mark.new.$$"; } 2>/dev/null &&
+                mv -f -T "$mark.new.$$" "$mark" 2>/dev/null; then
+                :
+            else
+                rm -f "$mark.new.$$" "$mark" 2>/dev/null
+            fi
+            ;;
+    esac
+    "$systemctl" --no-block try-restart "$unit"
+}
+
+# True when a restart of the silent ptp4l is already in hand: it was
+# asked for less than $restart_wait ago, or it has happened (another
+# instance runs) and, the mark still being there, nobody has given that
+# instance anything.
+restart_in_hand() {
+    plain "$mark" || return 1
+    # serve has raised something since: the mark says nothing.
+    if [ -e "$raised" ] || [ -L "$raised" ]; then return 1; fi
+    was=
+    at=
+    rest=
+    read -r was at rest < "$mark" || :
+    [ -z "$rest" ] && [ -n "$was" ] && number "$at" || return 1
+    id="$(instance)"
+    case "$id" in
+        '' | *[!0-9a-f]*) return 1 ;;
+    esac
+    [ "$id" != "$was" ] && return 0
+    now="$(uptime_s)"
+    number "$now" || return 1
+    awk -v now="$now" -v at="$at" -v wait="$restart_wait" \
+        'BEGIN { exit !(at <= now && now - at < wait) }'
+}
+
+# Whether chronyd's config holds the card back (`noselect` on the
+# refclock named GNSS): 0 yes, 1 no (there is no gate to keep), 2 the
+# config cannot be read.
+ntp_gated() {
+    [ -r "$chrony_conf" ] || return 2
+    awk '$1 == "refclock" { g = 0; n = 0
+            for (i = 2; i <= NF; i++) { if ($i == "refid" && $(i + 1) == "GNSS") g = 1; if ($i == "noselect") n = 1 }
+            if (g && n) found = 1 }
+         END { exit !found }' "$chrony_conf"
+}
+
+# Gives chrony the card's clock ("open") or takes it back (anything
+# else). Asks first, so a standing state costs no command and no line in
+# chronyd's log; when the answer cannot be read the command is sent.
+# With a config that cannot be read the card is taken back all the same
+# and never given.
+ntp_set() {
+    ntp_gated
+    known=$?
+    [ "$known" -eq 1 ] && return 0
+    has="$(limited "$chronyc" selectdata 2>/dev/null | awk '$2 == "GNSS" { print $4; exit }')"
+    if [ "$1" = open ] && [ "$known" -eq 0 ]; then
+        case "$has" in
+            '' | N*) limited "$chronyc" selectopts GNSS -noselect >/dev/null 2>&1 ;;
+        esac
+    else
+        case "$has" in
+            N*) ;;
+            *) limited "$chronyc" selectopts GNSS +noselect >/dev/null 2>&1 ||
+                { [ "$known" -eq 0 ] && say "chrony did not take noselect for the card (is chronyd running?)"; } ;;
+        esac
+    fi
+    return 0
+}
+
+# What chrony may have now: the card only when serve asks for it and
+# serve's heartbeat stands.
+ntp() {
+    if plain "$gate" && [ "$(cat "$gate" 2>/dev/null)" = open ] && fresh; then
+        ntp_set open
+    else
+        ntp_set closed
+    fi
+}
+
+lower() {
+    why="$1"
+    uds="$(conf_value uds_address)"
+    case "$uds" in
+        /*) ;;
+        *) uds=/run/anyway-ptp4l/ptp4l ;;
+    esac
+    domain="$(conf_value domainNumber)"
+    number "$domain" && [ "$domain" -le 255 ] || domain=0
+    variance="$(conf_value offsetScaledLogVariance)"
+    case "$variance" in
+        0[xX][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) ;;
+        *) variance=0xffff ;;
+    esac
+
+    reply="$(ask 'GET GRANDMASTER_SETTINGS_NP' 2>/dev/null)"
+    if ! answered; then
+        restart_in_hand || restart "$why, and ptp4l does not answer"
+        return 0
+    fi
+    rm -f "$mark" 2>/dev/null
+    class="$(field clockClass)"
+    if [ "$class" = 248 ] &&
+        [ "$(field clockAccuracy)" = 0xfe ] &&
+        [ "$(field leap61)" = 0 ] && [ "$(field leap59)" = 0 ] &&
+        [ "$(field currentUtcOffsetValid)" = 0 ] &&
+        [ "$(field ptpTimescale)" = 0 ] &&
+        [ "$(field timeTraceable)" = 0 ] &&
+        [ "$(field frequencyTraceable)" = 0 ] &&
+        [ "$(field timeSource)" = 0xa0 ]; then
+        # Already what ptp4l starts with: nothing to lower.
+        return 0
+    fi
+    offset="$(field currentUtcOffset)"
+    number "$offset" && [ "$offset" -le 32767 ] || offset=37
+
+    reply="$(ask "SET GRANDMASTER_SETTINGS_NP clockClass 248 clockAccuracy 0xfe offsetScaledLogVariance $variance currentUtcOffset $offset leap61 0 leap59 0 currentUtcOffsetValid 0 ptpTimescale 0 timeTraceable 0 frequencyTraceable 0 timeSource 0xa0" 2>/dev/null)"
+    if answered && [ "$(field clockClass)" = 248 ] && [ "$(field timeTraceable)" = 0 ]; then
+        say "$why: ptp4l returned to class 248 (was class ${class:-?})"
+    else
+        restart "$why, and ptp4l did not take class 248 (was class ${class:-?})"
+    fi
+    return 0
+}
+
+case "${1:-}" in
+    stop)
+        # A whole pass of serve ran against this ptp4l: an older mark
+        # says nothing about it.
+        if [ -e "$heartbeat" ] || [ -L "$heartbeat" ]; then rm -f "$mark" 2>/dev/null; fi
+        # Neither speaks for a serve that is gone: without them the guard
+        # acts on its next run, not when the lease ends.
+        rm -f "$heartbeat" "$gate" 2>/dev/null
+        # chrony first: it is one quick command, and ptp4l may take its
+        # time limits.
+        ntp_set closed
+        lower "serve stopped"
+        ;;
+    check)
+        # ptp4l first: a chronyd that hangs takes 3 s a command.
+        if fresh; then
+            # serve read ptp4l within its lease: it answers.
+            rm -f "$mark" 2>/dev/null
+        else
+            lower "no fresh heartbeat from serve"
+        fi
+        ntp
+        ;;
+    ntp)
+        ntp
+        ;;
+    *)
+        echo "usage: anyway-clock-failsafe stop|check|ntp" >&2
+        exit 2
+        ;;
+esac

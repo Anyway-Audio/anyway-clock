@@ -135,6 +135,7 @@ mod tests {
             leaps_refused: None,
             unix_now: 1_798_761_600,
             ntp: None,
+            uptime: None,
         };
         assess(settings, readings, Role::Auto, None)
     }

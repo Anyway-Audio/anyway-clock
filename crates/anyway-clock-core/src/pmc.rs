@@ -422,7 +422,7 @@ impl DefaultDataSet {
     }
 }
 
-/// The four data sets `status` reads, each on its own so one bad data set
+/// The data sets `status` reads, each on its own so one bad data set
 /// does not hide the others.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
@@ -434,18 +434,22 @@ pub struct Snapshot {
     pub port: Result<PortDataSet, Error>,
     /// DEFAULT_DATA_SET
     pub default: Result<DefaultDataSet, Error>,
+    /// GRANDMASTER_SETTINGS_NP: everything it announces as a grandmaster,
+    /// the UTC offset and leap flags included.
+    pub grandmaster: Result<GrandmasterSettings, Error>,
 }
 
 /// The management IDs a snapshot asks for, in order.
-pub const SNAPSHOT_IDS: [&str; 4] = [
+pub const SNAPSHOT_IDS: [&str; 5] = [
     "PARENT_DATA_SET",
     "TIME_STATUS_NP",
     "PORT_DATA_SET",
     "DEFAULT_DATA_SET",
+    "GRANDMASTER_SETTINGS_NP",
 ];
 
 impl Snapshot {
-    /// Reads a snapshot from pmc's output for the four GETs.
+    /// Reads a snapshot from pmc's output for the GETs.
     pub fn from_reply(reply: &Reply) -> Snapshot {
         fn one<T>(
             reply: &Reply,
@@ -462,6 +466,11 @@ impl Snapshot {
             time: one(reply, "TIME_STATUS_NP", TimeStatus::from_response),
             port: one(reply, "PORT_DATA_SET", PortDataSet::from_response),
             default: one(reply, "DEFAULT_DATA_SET", DefaultDataSet::from_response),
+            grandmaster: one(
+                reply,
+                "GRANDMASTER_SETTINGS_NP",
+                GrandmasterSettings::from_response,
+            ),
         }
     }
 
@@ -476,7 +485,7 @@ impl Snapshot {
 
 /// What talks to ptp4l. The real one runs pmc; tests use a recording fake.
 pub trait Management {
-    /// The four GETs of a snapshot.
+    /// The GETs of a snapshot.
     fn snapshot(&self) -> Snapshot;
     /// `SET PRIORITY1 value`. Ok when ptp4l answered with the new value.
     fn set_priority1(&self, value: u8) -> Result<(), Error>;
@@ -484,15 +493,24 @@ pub trait Management {
     fn set_grandmaster_settings(&self, settings: &GrandmasterSettings) -> Result<(), Error>;
 }
 
-/// The fields of GRANDMASTER_SETTINGS_NP that ptp4l takes in a SET.
+/// GRANDMASTER_SETTINGS_NP, whole: what ptp4l announces as a grandmaster
+/// (its clockQuality and timePropertiesDS, IEEE 1588-2019 8.2.1.3 and
+/// 8.2.4). Read with GET and written with SET.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GrandmasterSettings {
     /// The quality to announce.
     pub quality: ClockQuality,
     /// currentUtcOffset, seconds (TAI less UTC).
     pub utc_offset: i16,
+    /// leap61: the last minute of this UTC day has 61 seconds.
+    pub leap61: bool,
+    /// leap59: the last minute of this UTC day has 59 seconds.
+    pub leap59: bool,
     /// currentUtcOffsetValid
     pub utc_offset_valid: bool,
+    /// ptpTimescale: the time is on the PTP timescale (TAI), not an
+    /// arbitrary one.
+    pub ptp_timescale: bool,
     /// timeTraceable
     pub time_traceable: bool,
     /// frequencyTraceable
@@ -502,15 +520,62 @@ pub struct GrandmasterSettings {
 }
 
 impl GrandmasterSettings {
+    /// What a clock that can show nothing announces, and what ptp4l
+    /// starts with from the rendered config: class 248, accuracy unknown,
+    /// `variance` (the config's), an arbitrary timescale, nothing
+    /// traceable, the UTC offset not valid, internal oscillator.
+    pub fn startup(variance: u16) -> GrandmasterSettings {
+        GrandmasterSettings {
+            quality: ClockQuality {
+                class: 248,
+                accuracy: 0xfe,
+                variance,
+            },
+            utc_offset: 37,
+            leap61: false,
+            leap59: false,
+            utc_offset_valid: false,
+            ptp_timescale: false,
+            time_traceable: false,
+            frequency_traceable: false,
+            time_source: 0xa0,
+        }
+    }
+
+    /// Reads a GET's or a SET's response.
+    pub fn from_response(r: &Response) -> Result<Self, Error> {
+        let offset = r.need("currentUtcOffset")?;
+        Ok(GrandmasterSettings {
+            quality: ClockQuality {
+                class: r.need_u8("clockClass")?,
+                accuracy: r.need_u8("clockAccuracy")?,
+                variance: r.need_u16("offsetScaledLogVariance")?,
+            },
+            utc_offset: offset
+                .parse::<i16>()
+                .map_err(|_| r.bad("currentUtcOffset", offset))?,
+            leap61: r.need_bool("leap61")?,
+            leap59: r.need_bool("leap59")?,
+            utc_offset_valid: r.need_bool("currentUtcOffsetValid")?,
+            ptp_timescale: r.need_bool("ptpTimescale")?,
+            time_traceable: r.need_bool("timeTraceable")?,
+            frequency_traceable: r.need_bool("frequencyTraceable")?,
+            time_source: r.need_u8("timeSource")?,
+        })
+    }
+
     /// The pmc command text.
     pub fn command(&self) -> String {
         format!(
-            "SET GRANDMASTER_SETTINGS_NP clockClass {} clockAccuracy 0x{:02x} offsetScaledLogVariance 0x{:04x} currentUtcOffset {} leap61 0 leap59 0 currentUtcOffsetValid {} ptpTimescale 1 timeTraceable {} frequencyTraceable {} timeSource 0x{:02x}",
+            "SET GRANDMASTER_SETTINGS_NP clockClass {} clockAccuracy 0x{:02x} offsetScaledLogVariance 0x{:04x} currentUtcOffset {} leap61 {} leap59 {} currentUtcOffsetValid {} ptpTimescale {} timeTraceable {} frequencyTraceable {} timeSource 0x{:02x}",
             self.quality.class,
             self.quality.accuracy,
             self.quality.variance,
             self.utc_offset,
+            u8::from(self.leap61),
+            u8::from(self.leap59),
             u8::from(self.utc_offset_valid),
+            u8::from(self.ptp_timescale),
             u8::from(self.time_traceable),
             u8::from(self.frequency_traceable),
             self.time_source,
@@ -536,7 +601,8 @@ pub struct Pmc {
 
 impl Pmc {
     fn run(&self, socket: &str, commands: &[String]) -> Result<Reply, Error> {
-        let client = run::client_socket_path("pmc");
+        let client = run::ClientSocket::create("pmc", std::path::Path::new(socket))
+            .map_err(|e| Error::Run(format!("no place for pmc's own socket: {e}")))?;
         let mut args: Vec<String> = vec![
             "-u".into(),
             "-b".into(),
@@ -546,11 +612,11 @@ impl Pmc {
             "-s".into(),
             socket.to_string(),
             "-i".into(),
-            client.display().to_string(),
+            client.path().display().to_string(),
         ];
         args.extend(commands.iter().cloned());
         let out = Command::new(&self.program, &args, self.timeout).output();
-        let _ = std::fs::remove_file(&client);
+        drop(client);
         let out = out.map_err(|e| Error::Run(e.to_string()))?;
         Ok(parse(&out))
     }
@@ -576,7 +642,8 @@ impl Management for Pmc {
                 parent: Err(e.clone()),
                 time: Err(e.clone()),
                 port: Err(e.clone()),
-                default: Err(e),
+                default: Err(e.clone()),
+                grandmaster: Err(e),
             },
         }
     }
@@ -722,6 +789,62 @@ mod tests {
     }
 
     #[test]
+    fn the_grandmaster_settings_are_read_back_whole() {
+        let s = Snapshot::from_reply(&parse(&fixture("pmc-leading.txt")));
+        assert_eq!(
+            s.grandmaster,
+            Ok(GrandmasterSettings {
+                quality: ClockQuality {
+                    class: 248,
+                    accuracy: 0xfe,
+                    variance: 0xffff
+                },
+                utc_offset: 37,
+                leap61: false,
+                leap59: false,
+                utc_offset_valid: false,
+                ptp_timescale: false,
+                time_traceable: false,
+                frequency_traceable: false,
+                time_source: 0xa0,
+            })
+        );
+        let g = Snapshot::from_reply(&parse(&fixture("pmc-leading-gnss.txt")))
+            .grandmaster
+            .unwrap();
+        assert_eq!(g.quality.class, 6);
+        assert!(g.utc_offset_valid && g.ptp_timescale && g.time_traceable);
+        assert_eq!(g.time_source, 0x20);
+        // What a SET answers reads the same way.
+        let set = parse(&fixture("pmc-set-grandmaster.txt"));
+        let g = GrandmasterSettings::from_response(set.find("GRANDMASTER_SETTINGS_NP").unwrap())
+            .unwrap();
+        assert_eq!(g.quality.variance, 0x3bfa);
+        // A ptp4l that does not answer it: an error for this data set only.
+        let s = Snapshot::from_reply(&parse(&fixture("pmc-following.txt")));
+        assert_eq!(
+            s.grandmaster,
+            Err(Error::NoAnswer("GRANDMASTER_SETTINGS_NP".into()))
+        );
+        assert!(s.default.is_ok());
+        assert_eq!(SNAPSHOT_IDS.len(), 5);
+    }
+
+    #[test]
+    fn a_leap_second_is_written_into_the_command() {
+        let mut s = GrandmasterSettings::startup(0xffff);
+        assert_eq!(
+            s.command(),
+            "SET GRANDMASTER_SETTINGS_NP clockClass 248 clockAccuracy 0xfe offsetScaledLogVariance 0xffff currentUtcOffset 37 leap61 0 leap59 0 currentUtcOffsetValid 0 ptpTimescale 0 timeTraceable 0 frequencyTraceable 0 timeSource 0xa0"
+        );
+        s.leap61 = true;
+        assert!(s.command().contains(" leap61 1 leap59 0 "));
+        s.leap61 = false;
+        s.leap59 = true;
+        assert!(s.command().contains(" leap61 0 leap59 1 "));
+    }
+
+    #[test]
     fn the_grandmaster_settings_command_is_written_in_full() {
         let s = GrandmasterSettings {
             quality: ClockQuality {
@@ -730,7 +853,10 @@ mod tests {
                 variance: 0x3bfa,
             },
             utc_offset: 37,
+            leap61: false,
+            leap59: false,
             utc_offset_valid: true,
+            ptp_timescale: true,
             time_traceable: true,
             frequency_traceable: true,
             time_source: 0x20,

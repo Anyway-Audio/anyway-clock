@@ -2,15 +2,63 @@
 # Copyright (C) 2026 Chase Fiore
 #
 # ptp4l with the config `anyway-clock config --out /etc/anyway-clock` wrote.
+#
+# ptp4l reads packets from every host on the PTP network, so it runs with
+# as little as it can use: root in name (it opens the card's clock and
+# asks the driver for hardware timestamps), but with four capabilities,
+# a read-only file system, one folder to write (its sockets) and one kind
+# of device (PTP clocks). Not ProtectClock=: that would take the clock
+# away.
 [Unit]
 Description=PTP grandmaster (ptp4l, configured by anyway-clock)
 Wants=network-online.target
 After=network-online.target
+# Whatever ptp4l announces, the fail-safe watches it (class 248 unless
+# `anyway-clock serve` is running and healthy).
+Wants=anyway-clock-failsafe.timer
+# Restart for ever: a clock that gave up after five quick failures would
+# stay down until a person came.
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=/usr/sbin/ptp4l -f /etc/anyway-clock/ptp4l.conf
 Restart=always
 RestartSec=2
+# The fail-safe restarts a ptp4l that will not take a lower class: one
+# that does not end at SIGTERM is killed after 5 s, not 90.
+TimeoutStopSec=5
+# The sockets (ptp4l.conf: uds_address, uds_ro_address) are in
+# /run/anyway-ptp4l. The read-write one is made with mode 0660 (ptp4l(8),
+# uds_file_mode) in this group: root and `anyway-clock serve`.
+Group=anyway-clock
+RuntimeDirectory=anyway-ptp4l
+RuntimeDirectoryMode=0755
+# NET_ADMIN: hardware timestamping on the port. NET_RAW: binding to the
+# port. NET_BIND_SERVICE: UDP 319 and 320. SYS_TIME: the card's clock.
+# No DAC_OVERRIDE: it answers pmc only on sockets root or the group may
+# write (see docs/design.md, "Who may ask ptp4l").
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_TIME
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+DevicePolicy=closed
+DeviceAllow=char-ptp rw
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service @clock
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target

@@ -8,6 +8,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "anyway-clock-core",
  "if-addrs",
+ "libc",
  "socket2",
 ]
 

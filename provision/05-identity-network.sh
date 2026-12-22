@@ -10,6 +10,8 @@ require_root
 load_site_env
 
 is_placeholder "${CLOCK_HOSTNAME:-}" && die "set CLOCK_HOSTNAME in site.env"
+valid_hostname "$CLOCK_HOSTNAME" ||
+    die "CLOCK_HOSTNAME: lower-case letters, digits and hyphens only, 1 to 63, no hyphen first or last"
 cur="$(hostnamectl --static 2>/dev/null || hostname)"
 if [ "$cur" != "$CLOCK_HOSTNAME" ]; then
     hostnamectl set-hostname "$CLOCK_HOSTNAME"
