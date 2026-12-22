@@ -31,11 +31,24 @@ trap cleanup EXIT
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
             systemd systemd-sysv dbus linuxptp chrony procps util-linux >/tmp/apt.log 2>&1
         exec /sbin/init' >/dev/null
+# Up: the packages are in, init is systemd and the system bus answers
+# (serve asks systemd over it). Not "is-system-running": one unit of the
+# image that is slow or failed in a container is not this test's matter.
 up=0
-for _ in $(seq 1 120); do
-    state="$("${engine[@]}" exec "$name" systemctl is-system-running 2>/dev/null || true)"
-    case "$state" in running | degraded) up=1; break ;; esac
+for _ in $(seq 1 150); do
+    if "${engine[@]}" exec "$name" systemctl is-active --quiet basic.target dbus.service 2>/dev/null; then
+        up=1
+        break
+    fi
     sleep 2
 done
-[ "$up" -eq 1 ] || { echo "test-units: systemd did not come up in the container" >&2; "${engine[@]}" logs "$name" 2>&1 | tail -n 20 >&2; exit 2; }
+if [ "$up" -ne 1 ]; then
+    echo "test-units: systemd did not come up in the container" >&2
+    {
+        "${engine[@]}" ps -a --filter "name=$name"
+        "${engine[@]}" logs "$name" 2>&1 | tail -n 30
+        "${engine[@]}" exec "$name" sh -c 'tail -n 20 /tmp/apt.log; ps -e -o pid,args | head -n 30; systemctl is-system-running; systemctl list-jobs --no-pager | head -n 20; systemctl --failed --no-pager | head -n 20' 2>&1
+    } >&2 || true
+    exit 2
+fi
 "${engine[@]}" exec "$name" bash /src/scripts/test-units-inside.sh
