@@ -57,7 +57,7 @@ pub fn ptp4l(s: &Settings) -> String {
         let _ = writeln!(t, "{k:<26}{v}");
     };
     kv("domainNumber", s.domain.to_string());
-    kv("priority1", s.priority1.to_string());
+    kv("priority1", s.start_priority1().to_string());
     kv("priority2", s.priority2.to_string());
     kv("clockClass", "248".into());
     kv("clockAccuracy", "0xFE".into());
@@ -92,6 +92,15 @@ pub fn ptp4l(s: &Settings) -> String {
     kv("summary_interval", "4".into());
     if s.profile == Profile::TimeHat {
         t.push_str("# free_running 1: ts2phc steers the card's clock to GNSS; ptp4l must not.\n");
+    }
+    if s.start_priority1() != s.priority1 {
+        let _ = writeln!(
+            t,
+            "# priority1 {}: last in rank at every start, before ts2phc has set the\n# card's clock. `anyway-clock serve` sets {} (or a pinned 1 or 2) once GNSS\n# has locked, or {} s after boot without a lock.",
+            s.start_priority1(),
+            s.priority1,
+            s.first_lock_wait.as_secs()
+        );
     }
     let _ = write!(t, "\n[{}]\n", s.interface);
     t
@@ -164,6 +173,14 @@ pub fn chrony(s: &Settings) -> String {
             "server"
         };
         let _ = writeln!(t, "{kind} {server} iburst");
+    }
+    if !s.chrony.nts_servers.is_empty() {
+        t.push_str("# Authenticated (Network Time Security): these answers cannot be forged\n# on the path. Needs TCP 4460 out and a date near enough for the\n# servers' certificates to be in their validity.\n");
+        for server in &s.chrony.nts_servers {
+            let _ = writeln!(t, "server {server} iburst nts");
+        }
+        t.push_str("# Keeps the NTS cookies across a restart of chronyd.\n");
+        t.push_str("ntsdumpdir /var/lib/chrony\n");
     }
     t.push('\n');
     let _ = writeln!(t, "leapsectz {}", s.chrony.leapsectz);
@@ -244,6 +261,40 @@ mod tests {
     }
 
     #[test]
+    fn a_gnss_clock_starts_last_in_rank() {
+        // I3: ptp4l starts from this file after every reboot and restart,
+        // before ts2phc has set the card's clock. 255 here; `serve` raises
+        // it once GNSS has locked (or the wait is over).
+        let t = ptp4l(&example("timehat.toml"));
+        assert!(
+            t.lines()
+                .any(|l| l.split_whitespace().eq(["priority1", "255"])),
+            "{t}"
+        );
+        let p = ptp4l(&example("plain-pi.toml"));
+        assert!(
+            p.lines()
+                .any(|l| l.split_whitespace().eq(["priority1", "250"])),
+            "{p}"
+        );
+    }
+
+    #[test]
+    fn nts_servers_are_rendered_with_the_nts_option() {
+        let s = Settings::parse(
+            "profile = \"plain-pi\"\ninterface = \"eth0\"\n[chrony]\nservers = [\"pool.ntp.org\"]\nnts_servers = [\"nts.example.net\"]\n",
+        )
+        .unwrap();
+        let t = chrony(&s);
+        assert!(t.contains("\nserver nts.example.net iburst nts\n"), "{t}");
+        assert!(t.contains("\npool pool.ntp.org iburst\n"), "{t}");
+        assert!(t.contains("\nntsdumpdir /var/lib/chrony\n"), "{t}");
+        // Without any, nothing about NTS is written.
+        assert!(!chrony(&example("plain-pi.toml")).contains(" nts"));
+        assert!(!chrony(&example("plain-pi.toml")).contains("ntsdumpdir"));
+    }
+
+    #[test]
     fn the_timehat_example_renders_its_golden_files() {
         let s = example("timehat.toml");
         let f = files(&s);
@@ -271,7 +322,7 @@ mod tests {
         let p = ptp4l(&s);
         for line in [
             "domainNumber              0\n",
-            "priority1                 128\n",
+            "priority1                 255\n",
             "clockClass                248\n",
             "clockAccuracy             0xFE\n",
             "offsetScaledLogVariance   0xFFFF\n",

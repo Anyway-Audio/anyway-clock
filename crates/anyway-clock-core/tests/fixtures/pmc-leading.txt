@@ -44,3 +44,16 @@ sending: GET DEFAULT_DATA_SET
 		priority2               128
 		clockIdentity           0a0000.fffe.000001
 		domainNumber            110
+sending: GET GRANDMASTER_SETTINGS_NP
+	0a0000.fffe.000001-0 seq 0 RESPONSE MANAGEMENT GRANDMASTER_SETTINGS_NP 
+		clockClass              248
+		clockAccuracy           0xfe
+		offsetScaledLogVariance 0xffff
+		currentUtcOffset        37
+		leap61                  0
+		leap59                  0
+		currentUtcOffsetValid   0
+		ptpTimescale            0
+		timeTraceable           0
+		frequencyTraceable      0
+		timeSource              0xa0

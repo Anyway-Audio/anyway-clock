@@ -153,6 +153,13 @@ enable_uart=1' || true
 
     if is_placeholder CHANGEME && is_placeholder "" && ! is_placeholder x; then ok is_placeholder; else bad is_placeholder; fi
 
+    for name in clock anyway-clock-1 a 0a "$(printf 'a%.0s' $(seq 63))"; do
+        if valid_hostname "$name"; then ok "hostname '$name' is taken"; else bad "hostname '$name' is taken"; fi
+    done
+    for name in "" -clock clock- Clock "clock.lan" "a b" 'x/;s/.*/pwned/' 'a\tb' "a&b" "$(printf 'a%.0s' $(seq 64))"; do
+        if valid_hostname "$name"; then bad "hostname '$name' is refused"; else ok "hostname '$name' is refused"; fi
+    done
+
     if ANYWAY_CLOCK_BIN="$work/none" PATH=/nonexistent REPO_ROOT="$work" anyway_clock_bin >/dev/null; then
         bad "anyway_clock_bin fails when there is none"
     else

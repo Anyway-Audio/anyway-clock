@@ -61,31 +61,44 @@ pub fn last_sample(text: &str) -> Option<Sample> {
     text.lines().rev().find_map(parse_line)
 }
 
-/// Reads journal lines in `-o short-unix` form (`<unix seconds> <host>
-/// <tag>: <message>`) and returns the last servo sample no older than
-/// `window` before `now` (Unix seconds).
+/// Splits a journal line in `-o short-monotonic` form,
+/// `[<seconds since boot>] <host> <tag>: <message>`, into its stamp and
+/// the rest. None when the line does not start that way.
+pub fn split_stamp(line: &str) -> Option<(f64, &str)> {
+    let (stamp, rest) = line.strip_prefix('[')?.split_once(']')?;
+    let t: f64 = stamp.trim().parse().ok()?;
+    (t.is_finite() && t >= 0.0).then_some((t, rest.trim_start()))
+}
+
+/// Reads journal lines in `-o short-monotonic` form and returns the last
+/// servo sample no older than `window` before `now`, both in seconds
+/// since boot.
 ///
-/// - `Err`: not one line could be read. ts2phc has never logged, or (the
-///   usual case for a normal user) the journal is not readable: reading
-///   another unit's journal needs root or the systemd-journal group, and
-///   journalctl says nothing when it cannot.
+/// The age of a sample is `now` less its stamp. Neither moves when the
+/// system clock is stepped, so a step back cannot make an old sample look
+/// fresh (with wall-clock stamps the last "s2" line would be fresh again
+/// for the size of the step, and once more when the clock reached its
+/// stamp). A sample stamped after `now` is not of this boot's past: it is
+/// refused.
+///
+/// - `Err`: not one line could be read. ts2phc has not logged in this
+///   boot, or (the usual case for a normal user) the journal is not
+///   readable: reading another unit's journal needs root or the
+///   systemd-journal group, and journalctl says nothing when it cannot.
 /// - `Ok(None)`: lines were read, but no sample in the window: no pulse is
 ///   arriving, or ts2phc stopped.
 pub fn from_journal(text: &str, now: f64, window: Duration) -> Result<Option<Sample>, String> {
     let mut readable = false;
     let mut last = None;
     for line in text.lines() {
-        let Some((stamp, rest)) = line.split_once(' ') else {
-            continue;
-        };
-        let Ok(t) = stamp.parse::<f64>() else {
+        let Some((t, rest)) = split_stamp(line) else {
             continue;
         };
         readable = true;
         let age = now - t;
-        if age <= window.as_secs_f64() {
+        if (0.0..=window.as_secs_f64()).contains(&age) {
             if let Some(mut s) = parse_line(rest) {
-                s.age_ms = (age.max(0.0) * 1000.0) as u64;
+                s.age_ms = (age * 1000.0) as u64;
                 last = Some(s);
             }
         }
@@ -93,12 +106,49 @@ pub fn from_journal(text: &str, now: f64, window: Duration) -> Result<Option<Sam
     if readable {
         Ok(last)
     } else {
-        Err("nothing readable in ts2phc's journal: not started yet, or no permission".into())
+        Err(
+            "nothing readable in ts2phc's journal: not started in this boot, or no permission"
+                .into(),
+        )
     }
 }
 
-/// Reads the last servo sample of the systemd unit `unit` from the
-/// journal (its last 64 lines), within the last `window`. See
+/// The first field of `/proc/uptime`: seconds since boot.
+pub fn parse_uptime(text: &str) -> Option<f64> {
+    let t: f64 = text.split_whitespace().next()?.parse().ok()?;
+    (t.is_finite() && t >= 0.0).then_some(t)
+}
+
+/// Seconds since boot, from `/proc/uptime` (proc(5)). It counts time
+/// asleep, which the journal's monotonic stamps do not: on a machine that
+/// has slept since boot every sample reads older than it is, which is the
+/// safe side (no lock). A clock appliance does not sleep.
+pub fn uptime() -> Result<f64, String> {
+    let text = std::fs::read_to_string("/proc/uptime").map_err(|e| format!("/proc/uptime: {e}"))?;
+    parse_uptime(&text).ok_or_else(|| "/proc/uptime: not a number of seconds".into())
+}
+
+/// journalctl's arguments for the last lines of `unit` in this boot, with
+/// monotonic stamps (journalctl(1): `-b`, `-o short-monotonic`).
+pub fn journal_args(unit: &str) -> Vec<String> {
+    [
+        "-b",
+        "-u",
+        unit,
+        "-n",
+        "64",
+        "--no-pager",
+        "-q",
+        "-o",
+        "short-monotonic",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// Reads the last servo sample of the systemd unit `unit` from this
+/// boot's journal (its last 64 lines), within the last `window`. See
 /// [`from_journal`].
 pub fn read_journal(
     journalctl: &str,
@@ -106,24 +156,11 @@ pub fn read_journal(
     window: Duration,
     timeout: Duration,
 ) -> Result<Option<Sample>, String> {
-    let args = vec![
-        "-u".to_string(),
-        unit.to_string(),
-        "-n".to_string(),
-        "64".to_string(),
-        "--no-pager".to_string(),
-        "-q".to_string(),
-        "-o".to_string(),
-        "short-unix".to_string(),
-    ];
+    let args = journal_args(unit);
     let out = Command::new(journalctl, &args, timeout)
         .output()
         .map_err(|e| e.to_string())?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_secs_f64();
-    from_journal(&out, now, window)
+    from_journal(&out, uptime()?, window)
 }
 
 #[cfg(test)]
@@ -171,8 +208,8 @@ mod tests {
     #[test]
     fn the_journal_window_and_an_unreadable_journal() {
         let text = fixture("ts2phc-journal.txt");
-        // The fixture's last sample is at 1797729940.004512.
-        let at = 1_797_729_940.004_512;
+        // The fixture's last sample is 5140.004512 s after boot.
+        let at = 5_140.004_512;
         let w = Duration::from_secs(20);
         assert_eq!(
             from_journal(&text, at + 1.0, w),
@@ -188,6 +225,68 @@ mod tests {
         // Nothing at all: unreadable, not "no pulse".
         assert!(from_journal("", at, w).is_err());
         assert!(from_journal("-- No entries --\n", at, w).is_err());
+        // Wall-clock stamps (short-unix) are not read as seconds since
+        // boot: a journal in another form is unreadable, not a lock.
+        assert!(from_journal(
+            "1797729940.004512 clock ts2phc[612]: /dev/ptp1 offset 3 s2 freq -8719\n",
+            1_797_729_941.0,
+            w
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_sample_stamped_after_now_is_never_fresh() {
+        // I2: ages come from the journal's monotonic stamps against the
+        // time since boot, which no step of the system clock moves. A
+        // stamp later than now cannot be a sample of this boot's past: it
+        // is refused, whatever the distance.
+        let w = Duration::from_secs(20);
+        let line = "[ 5140.004512] clock ts2phc[612]: /dev/ptp1 offset 3 s2 freq -8719\n";
+        for ahead in [0.5, 3.0, 3600.0] {
+            assert_eq!(
+                from_journal(line, 5_140.004_512 - ahead, w),
+                Ok(None),
+                "{ahead} s ahead"
+            );
+        }
+        // An older true sample is still read beside a refused one.
+        let two =
+            format!("[ 5100.000000] clock ts2phc[612]: /dev/ptp1 offset 9 s2 freq -1\n{line}");
+        let s = from_journal(&two, 5_101.0, w).unwrap().unwrap();
+        assert_eq!((s.offset_ns, s.age_ms), (9, 1000));
+    }
+
+    #[test]
+    fn the_monotonic_stamp_of_a_journal_line() {
+        assert_eq!(
+            split_stamp("[ 5140.004512] clock ts2phc[612]: x"),
+            Some((5_140.004_512, "clock ts2phc[612]: x"))
+        );
+        assert_eq!(
+            split_stamp("[260423.102866] h t: m").unwrap().0,
+            260_423.102_866
+        );
+        assert_eq!(split_stamp("-- No entries --"), None);
+        assert_eq!(split_stamp("[nan] h t: m"), None);
+        assert_eq!(split_stamp("[-1.0] h t: m"), None);
+        assert_eq!(split_stamp("[inf] h t: m"), None);
+        // /proc/uptime's first field.
+        assert_eq!(parse_uptime("261966.82 2835960.75\n"), Some(261_966.82));
+        assert_eq!(parse_uptime(""), None);
+        assert_eq!(parse_uptime("-5 1"), None);
+    }
+
+    #[test]
+    fn the_journal_is_asked_for_this_boot_in_monotonic_form() {
+        // A line of an earlier boot carries that boot's seconds, which
+        // could read as fresh in this one: only this boot is asked for.
+        let a = journal_args("anyway-ts2phc.service");
+        assert!(a.iter().any(|x| x == "-b"), "{a:?}");
+        let o = a.iter().position(|x| x == "-o").unwrap();
+        assert_eq!(a[o + 1], "short-monotonic");
+        let u = a.iter().position(|x| x == "-u").unwrap();
+        assert_eq!(a[u + 1], "anyway-ts2phc.service");
     }
 
     #[test]

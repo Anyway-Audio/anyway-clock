@@ -16,15 +16,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyway_clock_core::chrony;
+use anyway_clock_core::files::write_atomic;
 use anyway_clock_core::metrics::{self, Context};
 use anyway_clock_core::pin::{self, Action, Role};
 use anyway_clock_core::pmc::{GrandmasterSettings, Management, Pmc};
-use anyway_clock_core::quality::{Gnss, State};
+use anyway_clock_core::quality::State;
 use anyway_clock_core::render::GNSS_REFID;
 use anyway_clock_core::sanity::{self, Tracker};
 use anyway_clock_core::settings::Settings;
 use anyway_clock_core::sm::LeapTable;
 use anyway_clock_core::status::{self, Programs, Report};
+use anyway_clock_core::ts2phc;
 
 use crate::{http, smtx};
 
@@ -80,6 +82,11 @@ pub struct Memory {
     pub ntp_selectable: Option<(bool, Instant)>,
     /// `chronyc selectopts` runs that failed.
     pub ntp_gate_failures: u64,
+    /// The grandmaster settings last sent and answered.
+    pub sent: Option<GrandmasterSettings>,
+    /// After the last pass ptp4l answered and announces no more than the
+    /// clock can show: the heartbeat may be written.
+    pub claim_in_hand: bool,
 }
 
 /// How often the NTP gate is sent again unchanged: chronyd, restarted,
@@ -129,13 +136,100 @@ pub fn ntp_gate(
     }
 }
 
-/// currentUtcOffset for ptp4l: TAI-UTC at `unix_now`, None (sent as not
-/// valid) without a table that covers now or past its `#@` expiry.
-pub fn utc_offset(leaps: &LeapTable, unix_now: i64) -> Option<i16> {
-    if leaps.expired(unix_now) {
-        return None;
+/// The UTC part of what is announced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Utc {
+    /// currentUtcOffset (TAI less UTC), seconds.
+    pub offset: i16,
+    /// currentUtcOffsetValid: the offset and the leap flags are known to
+    /// be right (IEEE 1588-2019 8.2.4.3).
+    pub valid: bool,
+    /// leap61
+    pub leap61: bool,
+    /// leap59
+    pub leap59: bool,
+}
+
+/// The UTC offset and leap flags for ptp4l at `unix_now`, from the
+/// leap-seconds table (the file ts2phc converts the receiver's UTC with).
+/// Valid only when the table covers now, has not passed its `#@` expiry,
+/// and `date_trusted`: the date that picks the table's entry is the
+/// system clock's, which is trusted only while chrony is synchronised.
+/// Otherwise the offset is the table's best (37 without one), sent as not
+/// valid, and no leap second is announced.
+pub fn utc(leaps: &LeapTable, unix_now: i64, date_trusted: bool) -> Utc {
+    let p = leaps.utc_properties(unix_now);
+    match p.offset {
+        Some(offset) if date_trusted => Utc {
+            offset,
+            valid: true,
+            leap61: p.leap61,
+            leap59: p.leap59,
+        },
+        _ => Utc {
+            offset: leaps.offset_at(unix_now).unwrap_or(37),
+            valid: false,
+            leap61: false,
+            leap59: false,
+        },
     }
-    leaps.offset_at(unix_now)
+}
+
+/// Everything ptp4l should announce as a grandmaster now.
+///
+/// A clock that has not been locked (free-running, or doubted with no
+/// lock before) has a card clock nobody set: its timescale is arbitrary,
+/// so ptpTimescale, the UTC offset's validity and the leap flags are all
+/// false (IEEE 1588-2019 9.4), which is also what ptp4l starts with.
+pub fn wanted(report: &Report, utc: &Utc) -> GrandmasterSettings {
+    let h = report.honest;
+    let set = !matches!(report.state, State::FreeRunning | State::Doubted(None));
+    GrandmasterSettings {
+        quality: h.quality,
+        utc_offset: utc.offset,
+        leap61: set && utc.leap61,
+        leap59: set && utc.leap59,
+        utc_offset_valid: set && utc.valid,
+        ptp_timescale: set,
+        time_traceable: h.time_traceable,
+        frequency_traceable: h.time_traceable,
+        time_source: h.time_source,
+    }
+}
+
+/// True when `a` claims more than `b` in any field: a better quality, a
+/// traceability, a timescale or a UTC validity that `b` does not have.
+pub fn claims_more(a: &GrandmasterSettings, b: &GrandmasterSettings) -> bool {
+    status::overstates(a.quality, b.quality)
+        || (a.time_traceable && !b.time_traceable)
+        || (a.frequency_traceable && !b.frequency_traceable)
+        || (a.ptp_timescale && !b.ptp_timescale)
+        || (a.utc_offset_valid && !b.utc_offset_valid)
+}
+
+/// How long a heartbeat stands beyond the pass interval: a pass may take
+/// about 20 s when every program it runs reaches its time limit.
+pub const HEARTBEAT_MARGIN: Duration = Duration::from_secs(30);
+
+/// The heartbeat file's text: the time since boot it was written at, and
+/// for how many seconds it stands (`interval` plus [`HEARTBEAT_MARGIN`]).
+pub fn heartbeat_text(uptime_s: f64, interval: Duration) -> String {
+    format!(
+        "{} {}\n",
+        uptime_s as u64,
+        (interval + HEARTBEAT_MARGIN).as_secs()
+    )
+}
+
+/// Writes the heartbeat: "serve is running and ptp4l announces no more
+/// than the clock can show". `anyway-clock-failsafe check` (a systemd
+/// timer) returns ptp4l to class 248 when it is missing or too old, so a
+/// `serve` that died, hung or lost its hold on ptp4l cannot leave a good
+/// class standing. Time since boot, not the wall clock: a step of the
+/// system clock does not age or freshen it.
+pub fn write_heartbeat(path: &Path, interval: Duration) -> Result<(), String> {
+    let text = heartbeat_text(ts2phc::uptime()?, interval);
+    write_atomic(path, &text, false).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn unix_now() -> u64 {
@@ -145,12 +239,14 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// One pass's decisions, given what was read. Returns the lines to say.
+/// One pass's decisions, given what was read. Returns the lines to say,
+/// and leaves in `memory.claim_in_hand` whether ptp4l now announces no
+/// more than the clock can show.
 pub fn pass(
     management: &dyn Management,
     report: &Report,
     apply_quality: bool,
-    utc_offset: Option<i16>,
+    utc: &Utc,
     memory: &mut Memory,
 ) -> Vec<String> {
     let mut lines = Vec::new();
@@ -198,27 +294,65 @@ pub fn pass(
         )),
         _ => {}
     }
-    // Without ts2phc's journal the honest figure is not known: keep what
-    // ptp4l announces rather than flap it.
-    if apply_quality && report.gnss != Gnss::Unknown {
+    // A journal that cannot be read shows no pulse: the honest figure is
+    // then the one for "not locked now" (holdover from the last believed
+    // lock, then degraded), as the NTP gate takes it in the same pass. A
+    // class kept because nothing could be seen would be a claim with
+    // nothing behind it.
+    let want = wanted(report, utc);
+    let current = report.readings.pmc.grandmaster.as_ref().ok().copied();
+    memory.claim_in_hand = match (report.announced(), current) {
+        // ptp4l does not answer: what it announces is not known.
+        (None, _) => false,
+        (Some(_), Some(c)) => !claims_more(&c, &want),
+        // The quality is known, the rest is not: in hand only once a SET
+        // of exactly this has been answered.
+        (Some(a), None) => !status::overstates(a, want.quality) && memory.sent == Some(want),
+    };
+    if apply_quality {
         if let Some(announced) = report.announced() {
-            let h = report.honest;
-            if announced != h.quality {
-                let gm = GrandmasterSettings {
-                    quality: h.quality,
-                    utc_offset: utc_offset.unwrap_or(37),
-                    utc_offset_valid: utc_offset.is_some(),
-                    time_traceable: h.time_traceable,
-                    frequency_traceable: h.time_traceable,
-                    time_source: h.time_source,
-                };
-                match management.set_grandmaster_settings(&gm) {
-                    Ok(()) => lines.push(format!(
-                        "quality: {} -> {} ({})",
-                        status::quality_text(announced),
-                        status::quality_text(h.quality),
-                        report.state
-                    )),
+            // Every field is compared, every pass: the UTC offset, its
+            // validity and the leap flags change while the class stands.
+            let differs = match current {
+                Some(c) => c != want,
+                None => announced != want.quality || memory.sent != Some(want),
+            };
+            if differs {
+                match management.set_grandmaster_settings(&want) {
+                    Ok(()) => {
+                        memory.sent = Some(want);
+                        memory.claim_in_hand = true;
+                        if announced != want.quality {
+                            lines.push(format!(
+                                "quality: {} -> {} ({})",
+                                status::quality_text(announced),
+                                status::quality_text(want.quality),
+                                report.state
+                            ));
+                        } else {
+                            lines.push(format!(
+                                "time properties: currentUtcOffset {}{}{}{}, {} timescale, {}",
+                                want.utc_offset,
+                                if want.utc_offset_valid {
+                                    ""
+                                } else {
+                                    " (not valid)"
+                                },
+                                if want.leap61 { ", leap61" } else { "" },
+                                if want.leap59 { ", leap59" } else { "" },
+                                if want.ptp_timescale {
+                                    "PTP"
+                                } else {
+                                    "arbitrary"
+                                },
+                                if want.time_traceable {
+                                    "traceable"
+                                } else {
+                                    "not traceable"
+                                },
+                            ));
+                        }
+                    }
                     Err(e) => {
                         memory.set_failures += 1;
                         lines.push(format!("quality: could not announce it: {e}"));
@@ -348,9 +482,10 @@ fn send_sm(
 }
 
 /// systemd's notification socket (`NOTIFY_SOCKET`, sd_notify(3)): READY
-/// once, WATCHDOG each pass, so a hung `serve` is killed and restarted by
-/// the unit's `WatchdogSec` (and its `ExecStopPost` puts chrony's
-/// noselect back). Not under systemd: does nothing.
+/// once, WATCHDOG after each pass that ran to its end, so a hung `serve`
+/// is killed and restarted by the unit's `WatchdogSec` (and its
+/// `ExecStopPost` returns ptp4l to class 248 and puts chrony's noselect
+/// back). Not under systemd: does nothing.
 pub struct Notifier {
     socket: Option<(
         std::os::unix::net::UnixDatagram,
@@ -393,6 +528,32 @@ impl Notifier {
     pub fn send(&self, msg: &str) {
         if let Some((s, a)) = &self.socket {
             let _ = s.send_to_addr(msg.as_bytes(), a);
+        }
+    }
+}
+
+/// The role for this pass from a read of the role file. A file that
+/// cannot be read or is not a role does not unpin the clock: the last
+/// role read is kept (auto when there has been none), and the error is
+/// said once.
+pub fn kept_role(
+    read: Result<Role, String>,
+    last: &mut Option<Role>,
+    said: &mut Option<String>,
+) -> Role {
+    match read {
+        Ok(r) => {
+            *said = None;
+            *last = Some(r);
+            r
+        }
+        Err(e) => {
+            let role = last.unwrap_or(Role::Auto);
+            if said.as_ref() != Some(&e) {
+                eprintln!("anyway-clock: {e}; the role stays {role}");
+                *said = Some(e);
+            }
+            role
         }
     }
 }
@@ -449,24 +610,18 @@ pub fn run(
         }
     }
     let mut last_role_error = None;
+    let mut last_role = None;
+    let heartbeat_path = last_lock_path.with_file_name("heartbeat");
+    let mut heartbeat_said = None;
     let notifier = Notifier::from_env();
     notifier.send("READY=1");
     loop {
         let pass_start = Instant::now();
-        notifier.send("WATCHDOG=1");
-        let role = match pin::read_role(role_path) {
-            Ok(r) => {
-                last_role_error = None;
-                r
-            }
-            Err(e) => {
-                if last_role_error.as_ref() != Some(&e) {
-                    eprintln!("anyway-clock: {e}; taken as auto");
-                    last_role_error = Some(e);
-                }
-                Role::Auto
-            }
-        };
+        let role = kept_role(
+            pin::read_role(role_path),
+            &mut last_role,
+            &mut last_role_error,
+        );
         let mut readings = status::read(settings, &pmc, &programs);
         let table = leaps.get().clone();
         readings.leaps = Some(table.clone());
@@ -488,15 +643,25 @@ pub fn run(
         let gate_line = ntp_gate(settings, &report, Instant::now(), &mut memory, &mut set);
         let now = unix_now() as i64;
         let leaps = table.unwrap_or_default();
-        let utc_offset = utc_offset(&leaps, now);
-        let mut lines = pass(
-            &pmc,
-            &report,
-            options.apply_quality,
-            utc_offset,
-            &mut memory,
-        );
+        let date_trusted = report
+            .readings
+            .chrony
+            .as_ref()
+            .is_ok_and(|t| t.synchronised());
+        let utc = utc(&leaps, now, date_trusted);
+        let mut lines = pass(&pmc, &report, options.apply_quality, &utc, &mut memory);
         lines.extend(gate_line);
+        // The heartbeat the fail-safe guard reads: only after a pass that
+        // left ptp4l announcing no more than can be shown.
+        if memory.claim_in_hand {
+            let written = write_heartbeat(&heartbeat_path, options.interval).err();
+            if written != heartbeat_said {
+                if let Some(e) = &written {
+                    eprintln!("anyway-clock: heartbeat not written ({e}): the fail-safe guard will return ptp4l to class 248");
+                }
+                heartbeat_said = written;
+            }
+        }
         if let Some(line) = send_sm(settings, &report, &leaps, now, &mut sm_socket, &mut memory) {
             if line != sm_said {
                 eprintln!("anyway-clock: {line}");
@@ -506,13 +671,8 @@ pub fn run(
         // The held alarms, for a restart (only written when they change).
         let held =
             sanity::encode_held(unix_now(), memory.tracker.held_remaining(started.elapsed()));
-        if held != held_written {
-            if let Some(dir) = held_path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            if std::fs::write(&held_path, &held).is_ok() {
-                held_written = held;
-            }
+        if held != held_written && write_atomic(&held_path, &held, false).is_ok() {
+            held_written = held;
         }
         lines.retain(|l| !l.is_empty());
         if lines != memory.said {
@@ -528,13 +688,9 @@ pub fn run(
             && memory
                 .last_lock_written
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+            && write_atomic(last_lock_path, &format!("{}\n", unix_now()), false).is_ok()
         {
-            if let Some(dir) = last_lock_path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            if std::fs::write(last_lock_path, format!("{}\n", unix_now())).is_ok() {
-                memory.last_lock_written = Some(Instant::now());
-            }
+            memory.last_lock_written = Some(Instant::now());
         }
         let cx = Context {
             version,
@@ -549,6 +705,9 @@ pub fn run(
         if let Ok(mut t) = text.lock() {
             *t = rendered;
         }
+        // The pass ran to its end: tell the watchdog. (A pass that hangs
+        // sends nothing, and the unit's WatchdogSec has it killed.)
+        notifier.send("WATCHDOG=1");
         // Sleep in steps, so a long --interval stays inside WatchdogSec.
         while let Some(rest) = options.interval.checked_sub(pass_start.elapsed()) {
             if rest.is_zero() {
@@ -590,9 +749,16 @@ mod tests {
             Ok(())
         }
         fn set_grandmaster_settings(&self, s: &GrandmasterSettings) -> Result<(), Error> {
+            if self.refuse {
+                return Err(Error::Refused("GRANDMASTER_SETTINGS_NP".into()));
+            }
             self.sets.borrow_mut().push(s.command());
-            if let Ok(d) = self.snapshot.borrow_mut().default.as_mut() {
+            let mut snap = self.snapshot.borrow_mut();
+            if let Ok(d) = snap.default.as_mut() {
                 d.quality = s.quality;
+            }
+            if snap.grandmaster.is_ok() {
+                snap.grandmaster = Ok(*s);
             }
             Ok(())
         }
@@ -614,6 +780,14 @@ mod tests {
         }
     }
 
+    /// The UTC offset known and valid, no leap second near.
+    const UTC37: Utc = Utc {
+        offset: 37,
+        valid: true,
+        leap61: false,
+        leap59: false,
+    };
+
     fn settings() -> Settings {
         Settings::parse("profile = \"timehat\"\ninterface = \"eth1\"\ndomain = 110\n").unwrap()
     }
@@ -630,9 +804,10 @@ mod tests {
             leaps_refused: None,
             unix_now: 1_798_761_600,
             ntp: None,
+            uptime: None,
         };
         let report = status::assess(&s, readings, role, memory.last_lock.map(|t| t.elapsed()));
-        pass(f, &report, apply, Some(37), memory)
+        pass(f, &report, apply, &UTC37, memory)
     }
 
     fn report_for(s: &Settings, ts: &str) -> Report {
@@ -647,6 +822,7 @@ mod tests {
             leaps_refused: None,
             unix_now: 1_798_761_600,
             ntp: None,
+            uptime: None,
         };
         status::assess(s, readings, Role::Auto, None)
     }
@@ -831,6 +1007,76 @@ mod tests {
         assert!(g.sets.borrow().is_empty());
     }
 
+    /// A pass on given ts2phc and settings, with a short time since the
+    /// last lock when one is remembered.
+    fn pass_with(
+        f: &Fake,
+        s: &Settings,
+        ts: Option<Result<Option<ts2phc::Sample>, String>>,
+        memory: &mut Memory,
+    ) -> (Report, Vec<String>) {
+        let readings = Readings {
+            pmc: f.snapshot(),
+            ts2phc: ts,
+            gpsd: Ok(gpsd::parse(&fixture("gpsd-no-device.jsonl"))),
+            chrony: Ok(chrony::parse_tracking(&fixture("chronyc-tracking-phc.csv")).unwrap()),
+            chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
+            leaps: None,
+            leaps_refused: None,
+            unix_now: 1_798_761_600,
+            ntp: None,
+            uptime: None,
+        };
+        let since = memory.last_lock.map(|t| t.elapsed());
+        let report = status::assess(s, readings, Role::Auto, since);
+        let lines = pass(f, &report, true, &UTC37, memory);
+        (report, lines)
+    }
+
+    fn locked_sample() -> Option<Result<Option<ts2phc::Sample>, String>> {
+        Some(Ok(ts2phc::last_sample(&fixture("ts2phc-journal.txt"))))
+    }
+
+    #[test]
+    fn an_unreadable_journal_takes_class_6_down() {
+        // I1: locked and announcing class 6, then ts2phc's journal cannot
+        // be read (journalctl timed out, or said nothing). Nothing shows a
+        // pulse, so the class is the one for "not locked now": holdover
+        // with a stated drift budget, else degraded. It is not kept.
+        for (extra, class) in [
+            ("", 187u8),
+            ("[oscillator]\nholdover_drift_ppb = 10.0\n", 7u8),
+        ] {
+            let s = Settings::parse(&format!(
+                "profile = \"timehat\"\ninterface = \"eth1\"\ndomain = 110\n{extra}"
+            ))
+            .unwrap();
+            let f = fake("pmc-leading.txt", false);
+            let mut m = Memory::default();
+            let (r, _) = pass_with(&f, &s, locked_sample(), &mut m);
+            assert_eq!(r.state, State::Locked);
+            assert_eq!(f.snapshot().default.unwrap().quality.class, 6);
+            let unreadable = Some(Err("journalctl did not finish in 3s".to_string()));
+            let (r, lines) = pass_with(&f, &s, unreadable, &mut m);
+            assert_eq!(r.gnss, anyway_clock_core::quality::Gnss::Unknown);
+            assert_eq!(
+                f.snapshot().default.unwrap().quality.class,
+                class,
+                "{lines:?}"
+            );
+            let set = f.sets.borrow().last().unwrap().clone();
+            assert!(set.contains(&format!("clockClass {class} ")), "{set}");
+            if class == 187 {
+                assert!(set.contains("timeTraceable 0"), "{set}");
+            }
+        }
+        // Never locked and unreadable: 248 stays, nothing is sent.
+        let f = fake("pmc-leading.txt", false);
+        let unreadable = Some(Err("no permission".to_string()));
+        pass_with(&f, &settings(), unreadable, &mut Memory::default());
+        assert!(f.sets.borrow().is_empty(), "{:?}", f.sets.borrow());
+    }
+
     #[test]
     fn a_refused_set_is_counted_and_said() {
         let f = fake("pmc-leading.txt", true);
@@ -858,6 +1104,7 @@ mod tests {
             leaps_refused: None,
             unix_now: 1_798_761_600,
             ntp: None,
+            uptime: None,
         };
         let mut m = Memory::default();
         let report = status::assess_with(
@@ -868,7 +1115,7 @@ mod tests {
             &mut m.tracker,
             Duration::ZERO,
         );
-        let lines = pass(&f, &report, true, Some(37), &mut m);
+        let lines = pass(&f, &report, true, &UTC37, &mut m);
         assert_eq!(
             lines[0],
             "gnss sanity alarm (ntp): GNSS lock doubted, class 6 withheld"
@@ -885,32 +1132,315 @@ mod tests {
         let now = 1_798_761_600; // 2027-01-01
         let fresh = LeapTable::parse("#@\t4102444800\n3692217600\t37\n");
         let expired = LeapTable::parse("#@\t3960057600\n3692217600\t37\n");
-        assert_eq!(utc_offset(&fresh, now), Some(37));
-        assert_eq!(utc_offset(&expired, now), None);
-        assert_eq!(utc_offset(&LeapTable::default(), now), None);
+        assert_eq!(utc(&fresh, now, true), UTC37);
+        let not_valid = Utc {
+            valid: false,
+            ..UTC37
+        };
+        assert_eq!(utc(&expired, now, true), not_valid);
+        assert_eq!(utc(&LeapTable::default(), now, true), not_valid);
+        // The date that picks the table's entry is the system clock's: not
+        // synchronised, the offset is a guess and is sent as not valid.
+        assert_eq!(utc(&fresh, now, false), not_valid);
         // Sent to ptp4l as not valid.
         let f = fake("pmc-leading.txt", false);
+        let mut m = Memory::default();
+        pass_utc(&f, &utc(&expired, now, true), &mut m);
+        let set = f.sets.borrow()[0].clone();
+        assert!(set.contains("clockClass 6 "), "{set}");
+        assert!(set.contains("currentUtcOffsetValid 0"), "{set}");
+    }
+
+    /// A locked pass with the given UTC properties.
+    fn pass_utc(f: &Fake, utc: &Utc, memory: &mut Memory) -> Vec<String> {
         let readings = Readings {
             pmc: f.snapshot(),
-            ts2phc: Some(Ok(ts2phc::last_sample(&fixture("ts2phc-journal.txt")))),
+            ts2phc: locked_sample(),
             gpsd: Ok(gpsd::parse(&fixture("gpsd-no-device.jsonl"))),
             chrony: Ok(chrony::parse_tracking(&fixture("chronyc-tracking-phc.csv")).unwrap()),
             chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
             leaps: None,
             leaps_refused: None,
-            unix_now: now,
+            unix_now: 1_798_761_600,
             ntp: None,
+            uptime: None,
         };
         let report = status::assess(&settings(), readings, Role::Auto, None);
-        pass(
-            &f,
-            &report,
-            true,
-            utc_offset(&expired, now),
-            &mut Memory::default(),
+        assert_eq!(report.state, State::Locked);
+        pass(f, &report, true, utc, memory)
+    }
+
+    #[test]
+    fn the_utc_offset_and_leap_flags_follow_the_table_while_the_class_stands() {
+        // I4: the class does not change, the rest of what is announced
+        // does. Every field is compared every pass.
+        let f = fake("pmc-leading.txt", false);
+        let mut m = Memory::default();
+        pass_utc(&f, &UTC37, &mut m);
+        assert_eq!(f.sets.borrow().len(), 1);
+        assert!(f.sets.borrow()[0].contains(
+            "currentUtcOffset 37 leap61 0 leap59 0 currentUtcOffsetValid 1 ptpTimescale 1 "
+        ));
+        // Nothing changed: nothing sent.
+        assert!(pass_utc(&f, &UTC37, &mut m).is_empty());
+        assert_eq!(f.sets.borrow().len(), 1);
+        // The leap file expires while locked: the offset is no longer
+        // known to be right, and that is announced.
+        let expired = Utc {
+            valid: false,
+            ..UTC37
+        };
+        let lines = pass_utc(&f, &expired, &mut m);
+        assert_eq!(f.sets.borrow().len(), 2);
+        assert!(f.sets.borrow()[1].contains("clockClass 6 "));
+        assert!(f.sets.borrow()[1].contains("currentUtcOffsetValid 0"));
+        assert!(lines[0].starts_with("time properties:"), "{lines:?}");
+        // A new file: valid again.
+        pass_utc(&f, &UTC37, &mut m);
+        assert!(f.sets.borrow()[2].contains("currentUtcOffsetValid 1"));
+        // The last 12 hours before a leap second: leap61 is announced.
+        let leap = Utc {
+            leap61: true,
+            ..UTC37
+        };
+        pass_utc(&f, &leap, &mut m);
+        assert!(f.sets.borrow()[3].contains("currentUtcOffset 37 leap61 1 leap59 0 "));
+        // After it: the new offset, the flag down.
+        let after = Utc {
+            offset: 38,
+            ..UTC37
+        };
+        pass_utc(&f, &after, &mut m);
+        assert!(f.sets.borrow()[4].contains("currentUtcOffset 38 leap61 0 leap59 0 "));
+        // An offset looked up from a wrong date at first lock does not
+        // stay: the date corrected, the next pass sends the right one.
+        let g = fake("pmc-leading.txt", false);
+        let mut m = Memory::default();
+        pass_utc(
+            &g,
+            &Utc {
+                offset: 36,
+                ..UTC37
+            },
+            &mut m,
         );
-        let set = f.sets.borrow()[0].clone();
-        assert!(set.contains("currentUtcOffsetValid 0"), "{set}");
+        pass_utc(&g, &UTC37, &mut m);
+        assert!(g.sets.borrow()[0].contains("currentUtcOffset 36 "));
+        assert!(g.sets.borrow()[1].contains("currentUtcOffset 37 "));
+        assert_eq!(m.set_failures, 0);
+    }
+
+    #[test]
+    fn the_leap_flags_come_from_the_table() {
+        let leap = 1_814_400_000i64; // 2027-07-01 00:00:00 UTC
+        let t = LeapTable::parse(&format!(
+            "#@\t4102444800\n3692217600\t37\n{}\t38\n",
+            leap + 2_208_988_800
+        ));
+        assert_eq!(utc(&t, leap - 86_400, true), UTC37);
+        assert_eq!(
+            utc(&t, leap - 3600, true),
+            Utc {
+                leap61: true,
+                ..UTC37
+            }
+        );
+        assert_eq!(
+            utc(&t, leap, true),
+            Utc {
+                offset: 38,
+                ..UTC37
+            }
+        );
+        // With a date that is not trusted no leap second is announced.
+        assert!(!utc(&t, leap - 3600, false).leap61);
+    }
+
+    #[test]
+    fn a_clock_that_never_locked_announces_what_ptp4l_started_with() {
+        // Nothing to say at 248: no SET, and nothing claimed about the
+        // timescale or the UTC offset of a card clock nobody has set.
+        let f = fake("pmc-leading.txt", false);
+        let mut m = Memory::default();
+        let (r, lines) = pass_with(
+            &f,
+            &settings(),
+            Some(Ok(ts2phc::last_sample(&fixture(
+                "ts2phc-journal-unlocked.txt",
+            )))),
+            &mut m,
+        );
+        assert_eq!(r.state, State::FreeRunning);
+        assert!(f.sets.borrow().is_empty(), "{:?}", f.sets.borrow());
+        assert!(lines.is_empty(), "{lines:?}");
+        assert!(m.claim_in_hand);
+        let w = wanted(&r, &UTC37);
+        assert!(!w.ptp_timescale && !w.utc_offset_valid && !w.time_traceable);
+        // Degraded after a lock: still the PTP timescale, not traceable.
+        let (r, _) = pass_with(&f, &settings(), locked_sample(), &mut m);
+        assert!(wanted(&r, &UTC37).ptp_timescale);
+        let (r, _) = pass_with(&f, &settings(), Some(Ok(None)), &mut m);
+        let w = wanted(&r, &UTC37);
+        assert_eq!(w.quality.class, 187);
+        assert!(w.ptp_timescale && w.utc_offset_valid && !w.time_traceable);
+    }
+
+    #[test]
+    fn the_claim_is_in_hand_only_when_ptp4l_does_not_overstate() {
+        // C1, M2: the heartbeat that keeps the fail-safe guard quiet is
+        // written only after a pass that left ptp4l announcing no more
+        // than can be shown.
+        let s = settings();
+        // Announced as shown: in hand.
+        let f = fake("pmc-leading.txt", false);
+        let mut m = Memory::default();
+        pass_with(&f, &s, locked_sample(), &mut m);
+        assert!(m.claim_in_hand);
+        // Class 6 stands, the pulse stops, and the SET is refused: ptp4l
+        // overstates, and serve cannot change it. Not in hand.
+        let stuck = Fake {
+            snapshot: RefCell::new(f.snapshot()),
+            sets: RefCell::new(Vec::new()),
+            refuse: true,
+        };
+        let (r, lines) = pass_with(&stuck, &s, Some(Ok(None)), &mut m);
+        assert_ne!(r.state, State::Locked);
+        assert!(!m.claim_in_hand, "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("could not announce")),
+            "{lines:?}"
+        );
+        // A refused SET that would only have raised the claim leaves it
+        // in hand: 248 announced while locked overstates nothing.
+        let low = fake("pmc-leading.txt", true);
+        let mut m = Memory::default();
+        pass_with(&low, &s, locked_sample(), &mut m);
+        assert!(m.claim_in_hand);
+        assert_eq!(m.set_failures, 1);
+        // ptp4l does not answer: nothing is known of what it announces.
+        let none = fake("pmc-no-answer.txt", false);
+        let mut m = Memory::default();
+        pass_with(&none, &s, locked_sample(), &mut m);
+        assert!(!m.claim_in_hand);
+        // Not asked to announce (no --apply-quality) and ptp4l overstates
+        // by a person's hand: not in hand either.
+        let by_hand = fake("pmc-leading-gnss.txt", false);
+        let mut m = Memory::default();
+        let readings = Readings {
+            ts2phc: Some(Ok(None)),
+            ..report_for(&s, "ts2phc-journal.txt").readings
+        };
+        let readings = Readings {
+            pmc: by_hand.snapshot(),
+            ..readings
+        };
+        let report = status::assess(&s, readings, Role::Auto, None);
+        pass(&by_hand, &report, false, &UTC37, &mut m);
+        assert!(!m.claim_in_hand);
+        assert!(by_hand.sets.borrow().is_empty());
+    }
+
+    /// A just-started ptp4l on a GNSS clock: priority1 255 from its config.
+    fn just_started() -> Fake {
+        let f = fake("pmc-leading.txt", false);
+        {
+            let mut snap = f.snapshot.borrow_mut();
+            snap.default.as_mut().unwrap().priority1 = 255;
+            snap.parent.as_mut().unwrap().gm_priority1 = 255;
+        }
+        f
+    }
+
+    fn pass_at(f: &Fake, role: Role, ts: &str, uptime_s: u64, memory: &mut Memory) -> Vec<String> {
+        let readings = Readings {
+            pmc: f.snapshot(),
+            ts2phc: Some(Ok(ts2phc::last_sample(&fixture(ts)))),
+            uptime: Some(Duration::from_secs(uptime_s)),
+            ..report_for(&settings(), ts).readings
+        };
+        let since = memory.last_lock.map(|t| t.elapsed());
+        let report = status::assess(&settings(), readings, role, since);
+        pass(f, &report, true, &UTC37, memory)
+    }
+
+    #[test]
+    fn after_a_reboot_it_stays_last_in_rank_until_gnss_has_locked() {
+        // I3: 20 s after boot, ts2phc still stepping. priority1 stays 255.
+        let f = just_started();
+        let mut m = Memory::default();
+        let lines = pass_at(&f, Role::Auto, "ts2phc-journal-unlocked.txt", 20, &mut m);
+        assert!(f.sets.borrow().is_empty(), "{:?}", f.sets.borrow());
+        assert_eq!(
+            lines,
+            ["role auto: waiting to take priority1 128 until locked (no GNSS lock yet in this boot; priority1 stays 255 until one, or 300 s after boot)"]
+        );
+        // The same a minute on: nothing new to say or do.
+        assert_eq!(
+            pass_at(&f, Role::Auto, "ts2phc-journal-unlocked.txt", 80, &mut m),
+            lines
+        );
+        assert!(f.sets.borrow().is_empty());
+        // GNSS locks: the rank and the class, in one pass.
+        pass_at(&f, Role::Auto, "ts2phc-journal.txt", 95, &mut m);
+        assert_eq!(f.sets.borrow()[0], "priority1 128");
+        assert!(f.sets.borrow()[1].contains("clockClass 6 "));
+        // A pinned primary takes 1 the same way, not before.
+        let f = just_started();
+        let mut m = Memory::default();
+        pass_at(&f, Role::Primary, "ts2phc-journal-unlocked.txt", 20, &mut m);
+        assert!(f.sets.borrow().is_empty());
+        pass_at(&f, Role::Primary, "ts2phc-journal.txt", 30, &mut m);
+        assert_eq!(f.sets.borrow()[0], "priority1 1");
+        // No antenna: after the stated wait it takes its rank at 248.
+        let f = just_started();
+        let mut m = Memory::default();
+        pass_at(&f, Role::Auto, "ts2phc-journal-unlocked.txt", 299, &mut m);
+        assert!(f.sets.borrow().is_empty());
+        pass_at(&f, Role::Auto, "ts2phc-journal-unlocked.txt", 300, &mut m);
+        assert_eq!(*f.sets.borrow(), ["priority1 128"]);
+    }
+
+    #[test]
+    fn a_role_file_that_cannot_be_read_does_not_unpin() {
+        // M1: the last role read is kept; auto only when none ever was.
+        let (mut last, mut said) = (None, None);
+        assert_eq!(
+            kept_role(Err("role: gone".into()), &mut last, &mut said),
+            Role::Auto
+        );
+        assert_eq!(
+            kept_role(Ok(Role::Primary), &mut last, &mut said),
+            Role::Primary
+        );
+        assert!(said.is_none());
+        assert_eq!(
+            kept_role(
+                Err("role: not auto, primary or backup".into()),
+                &mut last,
+                &mut said
+            ),
+            Role::Primary
+        );
+        assert!(said.is_some());
+        assert_eq!(kept_role(Ok(Role::Auto), &mut last, &mut said), Role::Auto);
+        assert_eq!(kept_role(Err("x".into()), &mut last, &mut said), Role::Auto);
+    }
+
+    #[test]
+    fn the_heartbeat_file_says_when_and_for_how_long() {
+        assert_eq!(heartbeat_text(1234.9, Duration::from_secs(1)), "1234 31\n");
+        assert_eq!(heartbeat_text(10.0, Duration::from_secs(60)), "10 90\n");
+        let dir = std::env::temp_dir().join(format!("anyway-clock-hb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = dir.join("heartbeat");
+        write_heartbeat(&p, Duration::from_secs(1)).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        let mut w = text.split_whitespace();
+        let at: u64 = w.next().unwrap().parse().unwrap();
+        let up = ts2phc::uptime().unwrap() as u64;
+        assert!(at <= up && up - at <= 2, "{text} against {up}");
+        assert_eq!(w.next(), Some("31"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

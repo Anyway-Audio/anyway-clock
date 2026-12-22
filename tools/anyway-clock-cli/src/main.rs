@@ -144,7 +144,10 @@ fn config(common: &Common, out: Option<PathBuf>) -> Result<ExitCode, String> {
             std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             for f in &files {
                 let path = dir.join(f.name);
-                std::fs::write(&path, &f.text).map_err(|e| format!("{}: {e}", path.display()))?;
+                // Whole or not at all: a service restarted mid-write
+                // must not read half a config.
+                anyway_clock_core::files::write_atomic(&path, &f.text, true)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
                 println!("wrote {}", path.display());
             }
         }
@@ -333,6 +336,8 @@ mod tests {
         for f in ["ptp4l.conf", "ts2phc.conf", "chrony.conf", "ntp-allow.txt"] {
             assert!(dir.join(f).is_file(), "{f}");
         }
+        // Nothing but the four files: no temporary file is left.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
