@@ -243,6 +243,12 @@ pub fn in_words(
     words
 }
 
+/// More than any crystal changes by between one steady run and the next,
+/// ppb.
+const MOST_CHANGE_PPB: f64 = 100_000.0;
+/// An offset under this takes a few ppm to steer out, s.
+const STEADY_OFFSET_S: f64 = 1e-3;
+
 /// Readings after which the frequency learnt is better than none.
 pub const LEARNT_READINGS: u32 = 8;
 
@@ -251,6 +257,17 @@ pub struct Discipline {
     sync: SysSync,
     /// Readings the servo has taken since it started or was restarted.
     readings: u32,
+    /// Which servo, to start another.
+    servo: ServoKind,
+    /// The frequency it began with, ppb.
+    found_ppb: f64,
+    /// The last frequency set, ppb, after [`LEARNT_READINGS`] small offsets
+    /// in a row: the crystal's, with no offset being steered out.
+    steady_ppb: f64,
+    /// Whether the servo has made its first decision, to step or not.
+    decided: bool,
+    /// Readings in a row with a small offset.
+    calm: u32,
     leap: Leap,
 }
 
@@ -269,13 +286,18 @@ impl Discipline {
             ),
             leap: Leap::None,
             readings: 0,
+            servo,
+            found_ppb: freq_ppb,
+            steady_ppb: freq_ppb,
+            decided: false,
+            calm: 0,
         }
     }
 
     /// Whether the servo has made its first decision, to step or not: on
     /// its second reading.
     pub fn decided(&self) -> bool {
-        self.readings >= 2
+        self.decided
     }
 
     /// Steers `clock` from `update`, the system peer polled every
@@ -288,6 +310,14 @@ impl Discipline {
         leap: Leap,
         clock: &mut dyn SteeredClock,
     ) -> io::Result<Applied> {
+        // The servo takes a holdover to have begun at the last reading. It
+        // begins some polls later, and until then the clock was steered: by
+        // tens of milliseconds, if a large offset was being steered out. It
+        // would hold a right reading for an outlier, and go the wrong way.
+        if self.sync.status().state == SysState::Holdover {
+            let ppb = self.crystal(clock.frequency_ppb()?);
+            self.begin(ppb);
+        }
         if (self.sync.interval_s() - poll_s).abs() > 1e-9 {
             self.sync.set_interval(poll_s);
         }
@@ -309,6 +339,7 @@ impl Discipline {
             freq_ppb: 0.0,
         };
         self.readings = self.readings.saturating_add(1);
+        self.decided |= self.readings >= 2;
         // How noisy the readings are: the filters' jitter, which for the
         // first reading is the burst's, 14 s of samples that no movement of
         // the clock has touched.
@@ -328,6 +359,16 @@ impl Discipline {
                 }
             }
         }
+        // (Not at the first small offset: a large one is still being
+        // steered out then.)
+        self.calm = if offset_s.abs() < STEADY_OFFSET_S && applied.step_ns.is_none() {
+            self.calm.saturating_add(1)
+        } else {
+            0
+        };
+        if self.calm >= LEARNT_READINGS {
+            self.steady_ppb = applied.freq_ppb;
+        }
         if leap != self.leap {
             clock.set_leap(leap)?;
             self.leap = leap;
@@ -335,11 +376,34 @@ impl Discipline {
         Ok(applied)
     }
 
+    /// `ppb` as the crystal's frequency; or the last steady one, when it was
+    /// learnt while a large offset was being steered out and is too far
+    /// from that to be a crystal's.
+    fn crystal(&self, ppb: f64) -> f64 {
+        if self.calm < LEARNT_READINGS && (ppb - self.steady_ppb).abs() > MOST_CHANGE_PPB {
+            self.steady_ppb
+        } else {
+            ppb
+        }
+    }
+
+    /// Starts the servo afresh, the clock running at `ppb`. If it has
+    /// decided whether to step, that stands.
+    fn begin(&mut self, ppb: f64) {
+        let mut c = SysConfig::ntp(self.sync.interval_s());
+        c.servo = self.servo;
+        if self.decided {
+            c.steps.first_step_threshold_ns = 0.0;
+        }
+        self.sync = SysSync::new(c, ppb);
+        (self.readings, self.calm, self.steady_ppb) = (0, 0, ppb);
+    }
+
     /// The clock was set by someone else, or the machine slept: the next
     /// decision is a first one again; the frequency learnt is kept.
     pub fn restart(&mut self) {
         self.sync.restart();
-        self.readings = 0;
+        (self.readings, self.calm, self.decided) = (0, 0, false);
     }
 
     /// The frequency to leave the clock on when the client stops, set on
@@ -348,9 +412,12 @@ impl Discipline {
     /// have been taken to have learnt one.
     pub fn leave(&mut self, before: f64, clock: &mut dyn SteeredClock) -> io::Result<f64> {
         let ppb = if self.readings >= LEARNT_READINGS {
-            self.sync.leave()
-        } else {
+            let ppb = self.sync.leave();
+            self.crystal(ppb)
+        } else if self.steady_ppb == self.found_ppb {
             before
+        } else {
+            self.steady_ppb
         };
         clock.set_frequency_ppb(ppb)?;
         Ok(ppb)
@@ -361,7 +428,7 @@ impl Discipline {
     pub fn failed(&mut self, now_s: f64, clock: &mut dyn SteeredClock) -> io::Result<()> {
         for a in self.sync.failed(now_s) {
             if let Action::SetFrequency(f) = a {
-                clock.set_frequency_ppb(f)?;
+                clock.set_frequency_ppb(self.crystal(f))?;
             }
         }
         Ok(())

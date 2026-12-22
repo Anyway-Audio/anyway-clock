@@ -1257,11 +1257,43 @@ mod tests {
         assert_eq!(handle.offset_ns(), 0.0);
     }
 
+    /// A clock on made-up time: (ns since 1970, ppb set).
+    #[derive(Clone)]
+    struct Made(std::sync::Arc<std::sync::Mutex<(i128, f64)>>);
+
+    impl SteeredClock for Made {
+        fn unix_ns(&self) -> i128 {
+            self.0.lock().unwrap().0
+        }
+        fn at_system(&self, ns: i128) -> i128 {
+            ns
+        }
+        fn step_ns(&mut self, by_ns: i64) -> io::Result<()> {
+            self.0.lock().unwrap().0 += i128::from(by_ns);
+            Ok(())
+        }
+        fn set_frequency_ppb(&mut self, ppb: f64) -> io::Result<()> {
+            self.0.lock().unwrap().1 = ppb;
+            Ok(())
+        }
+        fn frequency_ppb(&self) -> io::Result<f64> {
+            Ok(self.0.lock().unwrap().1)
+        }
+        fn set_leap(&mut self, _leap: Leap) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The true time at second 0, ns since 1970.
+    const TRUE_NS: i128 = 1_797_900_000_000_000_000;
+
     /// A client of GNSS and `n` servers, its clock `off_s` off at first,
     /// its time made up.
     struct World {
         c: ClientCore,
-        clock: VirtualClock,
+        clock: Made,
+        /// The last second.
+        t: u32,
         nonce: u64,
         /// Each server's error, s; `None`: it does not answer.
         servers: Vec<Option<f64>>,
@@ -1273,6 +1305,12 @@ mod tests {
 
     impl World {
         fn new(off_s: f64, servers: &[Option<f64>], gnss: Option<f64>) -> World {
+            Self::shifted(off_s, servers, gnss, 300.0)
+        }
+
+        /// With the polls on a grid moved by `shift_s`: a run is the same
+        /// every time.
+        fn shifted(off_s: f64, servers: &[Option<f64>], gnss: Option<f64>, shift_s: f64) -> World {
             let names: Vec<String> = (1..=servers.len())
                 .map(|i| format!("\"192.0.2.{i}\""))
                 .collect();
@@ -1281,7 +1319,8 @@ mod tests {
                 names.join(", ")
             ))
             .unwrap();
-            let clock = VirtualClock::new(off_s);
+            let start = TRUE_NS + (off_s * 1e9) as i128;
+            let clock = Made(std::sync::Arc::new(std::sync::Mutex::new((start, 0.0))));
             let mut c = ClientCore::new(
                 cfg.client.unwrap(),
                 Box::new(clock.clone()),
@@ -1292,6 +1331,7 @@ mod tests {
             .unwrap();
             // No name lookups: those run in real time.
             c.pending_names.clear();
+            c.peers.shift_grid(shift_s);
             for i in 1..=servers.len() {
                 c.peers
                     .add_server(format!("192.0.2.{i}:123").parse().unwrap(), 1000.0);
@@ -1299,6 +1339,7 @@ mod tests {
             World {
                 c,
                 clock,
+                t: 0,
                 nonce: 0,
                 servers: servers.to_vec(),
                 gnss,
@@ -1307,12 +1348,18 @@ mod tests {
         }
 
         fn off_s(&self) -> f64 {
-            self.clock.offset_ns() * 1e-9
+            let true_ns = TRUE_NS + i128::from(self.t) * 1_000_000_000;
+            (self.clock.unix_ns() - true_ns) as f64 * 1e-9
         }
 
         /// One second, ending at `t`.
         fn second(&mut self, t: u32) {
             let now = at(f64::from(t));
+            self.t = t;
+            {
+                let mut c = self.clock.0.lock().unwrap();
+                c.0 += 1_000_000_000 + c.1 as i128;
+            }
             for (id, to) in self.c.peers.due(now.boot_s) {
                 self.nonce += 1;
                 let nonce = Timestamp::from_bits(self.nonce.wrapping_mul(0x9E37_79B9_7F4A_7C15));
@@ -1352,6 +1399,37 @@ mod tests {
             }
             if self.c.stats.updates > 0 && self.c.serving.is_none() {
                 self.lost += 1;
+            }
+        }
+    }
+
+    /// The answers stop while a large offset is being steered out, and come
+    /// back: the servo must not hold the right readings for outliers and
+    /// steer the wrong way.
+    #[test]
+    fn answers_that_come_back_after_a_gap_are_steered_by() {
+        for off_s in [0.1, -0.06] {
+            for (from, to) in [(30, 300), (60, 200), (90, 400), (200, 700)] {
+                for shift_s in [0.0, 13.0, 30.0, 47.0] {
+                    let what = format!("{off_s} s off, silent from {from} to {to} s, {shift_s}");
+                    let mut w = World::shifted(off_s, &[Some(0.0); 3], None, shift_s);
+                    let mut then = 0.0;
+                    for t in 1..=3000 {
+                        let silent = (from..to).contains(&t);
+                        w.servers = vec![(!silent).then_some(0.0); 3];
+                        w.second(t);
+                        let off = w.off_s().abs();
+                        // A poll after they came back.
+                        if t <= to + 70 {
+                            then = off;
+                        }
+                        assert!(
+                            off < then + 0.001 || t < from,
+                            "{what}: at {t} s {off} s off, {then} s with the first of them"
+                        );
+                    }
+                    assert!(w.off_s().abs() < 0.002, "{what}: {} s", w.off_s());
+                }
             }
         }
     }
