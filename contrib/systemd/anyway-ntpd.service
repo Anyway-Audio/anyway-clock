@@ -11,7 +11,7 @@
 # this unit fails and says so.
 #
 # To have it steer the system clock too (`steer = "system"` in the
-# settings; refused for now), install anyway-ntpd-steer.conf beside this file as
+# settings; for the bench only for now), install anyway-ntpd-steer.conf beside this file as
 # /etc/systemd/system/anyway-ntpd.service.d/steer.conf. That adds the
 # capability and stops the other programs that steer. Without it, those
 # settings make the daemon fail at the start.

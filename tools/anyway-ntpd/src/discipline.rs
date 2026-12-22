@@ -185,6 +185,9 @@ pub struct Applied {
     pub freq_ppb: f64,
 }
 
+/// Readings after which the frequency learnt is better than none.
+pub const LEARNT_READINGS: u32 = 8;
+
 /// The discipline. See the module documentation.
 pub struct Discipline {
     sync: SysSync,
@@ -279,6 +282,20 @@ impl Discipline {
     pub fn restart(&mut self) {
         self.sync.restart();
         self.readings = 0;
+    }
+
+    /// The frequency to leave the clock on when the client stops, set on
+    /// it: the one learnt, without the part that was steering an offset
+    /// out; or `before`, what it had at the start, when too few readings
+    /// have been taken to have learnt one.
+    pub fn leave(&mut self, before: f64, clock: &mut dyn SteeredClock) -> io::Result<f64> {
+        let ppb = if self.readings >= LEARNT_READINGS {
+            self.sync.leave()
+        } else {
+            before
+        };
+        clock.set_frequency_ppb(ppb)?;
+        Ok(ppb)
     }
 
     /// No update could be made at `now_s` (seconds counter): holdover

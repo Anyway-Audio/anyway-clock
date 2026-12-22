@@ -16,14 +16,17 @@
   go silent or keep being falsetickers, leap seconds only on the last
   day of a month, and the clock steered through Anyway Base's
   `anyway-clock-discipline` (pinned to a commit until it is released). It steers a
-  virtual clock only, for now. All sources are asked on one grid of time,
-  and only samples of the round itself steer.
+  virtual clock unless `steer = "system"` (bench only for now), where it
+  takes the clock over only if no other program steers it. A reference
+  clock is followed alone and the servers check it; a first step of more
+  than 1000 s needs it or three servers.
+  All sources are asked on one grid of time, and only samples of the
+  round itself steer.
   `sources` and `tracking` queries; reference clock samples and grants
   over the control socket. Two departures from RFC 5905 are on by
   default, each with a setting for the RFC's rule (`steer_on`,
   `refresh_dispersion`). Its systemd drop-in
-  (`anyway-ntpd-steer.conf`) is for `steer = "system"`, which the
-  daemon refuses for now. A step of the system clock by someone else, or
+  (`anyway-ntpd-steer.conf`) is for `steer = "system"`. A step of the system clock by someone else, or
   a suspend, voids what was measured and served.
 - `anyway-ntpd`, its server (phase 2; not installed, chrony still serves):
   answers the allowed networks within a per-address rate limit

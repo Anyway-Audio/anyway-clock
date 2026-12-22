@@ -27,8 +27,13 @@
 //! maxpoll = 10
 //! min_sources = 1
 //! servo = "kalman"        # or "pi"
-//! steer = "virtual"       # "system" is refused for now
-//! first_step_any = true   # the first step may pass 1000 s (no RTC)
+//! steer = "virtual"       # or "system" (bench only for now; needs
+//!                         # CAP_SYS_TIME and no other steerer)
+//! # A first step of more than 1000 s needs three servers that agree, or
+//! # a reference clock. True: any source may ask for it (no RTC, and
+//! # fewer than three servers).
+//! first_step_any = false
+//! leap_file = "/usr/share/zoneinfo/leap-seconds.list"
 //! # Two departures from RFC 5905, on by default; the other value is the
 //! # RFC's own rule (docs/design/ntp-daemon.md, "Departures").
 //! steer_on = "newest"     # or "filter" (section 11.2.3; to compare: the
@@ -94,6 +99,7 @@ struct ClientFile {
     servo: Option<String>,
     steer: Option<String>,
     first_step_any: Option<bool>,
+    leap_file: Option<PathBuf>,
     steer_on: Option<String>,
     refresh_dispersion: Option<bool>,
 }
@@ -138,6 +144,8 @@ pub struct ClientConfig {
     pub steer: Steer,
     /// Whether the first step may pass the panic threshold.
     pub first_step_any: bool,
+    /// The leap-second table (the IETF's `leap-seconds.list` format).
+    pub leap_file: PathBuf,
     /// What the clock is steered on.
     pub steer_on: SteerOn,
     /// Reference clocks.
@@ -325,7 +333,10 @@ fn client_config(c: ClientFile, refclocks: &[RefclockFile]) -> Result<ClientConf
         servo,
         steer,
         steer_on,
-        first_step_any: c.first_step_any.unwrap_or(true),
+        first_step_any: c.first_step_any.unwrap_or(false),
+        leap_file: c
+            .leap_file
+            .unwrap_or_else(|| anyway_clock_discipline::utc_offset::DEFAULT_LEAP_FILE.into()),
         refclocks,
     })
 }
@@ -383,6 +394,7 @@ mod tests {
             Steer::Virtual,
             "never the system clock unless asked"
         );
+        assert!(!k.first_step_any, "no single server may set any date");
         assert_eq!(k.steer_on, SteerOn::Newest);
         assert!(k.source.refresh_dispersion);
         assert_eq!(k.refclocks.len(), 2);

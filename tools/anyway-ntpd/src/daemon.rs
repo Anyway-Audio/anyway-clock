@@ -96,6 +96,46 @@ pub struct Running {
     _control_file: ControlFile,
 }
 
+/// The system clock, if no other program steers it.
+#[cfg(target_os = "linux")]
+fn take_system_clock() -> io::Result<Box<dyn SteeredClock>> {
+    use anyway_clock_discipline::steerers::{SYSTEM_CLOCK_STEERERS, look_for_steerers};
+    // Another of these too: whether it steers is in its settings, not on
+    // its command line, so any that runs counts.
+    let mut names = SYSTEM_CLOCK_STEERERS.to_vec();
+    names.push("anyway-ntpd run");
+    let (found, unknown) = look_for_steerers(&names);
+    let others: Vec<(u32, String)> = found.into_iter().map(|s| (s.pid, s.name)).collect();
+    if let Some(why) = steer_refusal(&others, unknown.as_deref()) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
+    }
+    Ok(Box::new(crate::discipline::SystemClock::take_over()?))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn take_system_clock() -> io::Result<Box<dyn SteeredClock>> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "steer = \"system\": Linux only",
+    ))
+}
+
+/// Why the system clock may not be taken over: `others` steer it, or it is
+/// not known whether any does.
+pub fn steer_refusal(others: &[(u32, String)], unknown: Option<&str>) -> Option<String> {
+    if !others.is_empty() {
+        let list: Vec<String> = others
+            .iter()
+            .map(|(pid, name)| format!("{name} (pid {pid})"))
+            .collect();
+        return Some(format!(
+            "steer = \"system\": {} may already steer the system clock; stop it first",
+            list.join(", ")
+        ));
+    }
+    unknown.map(|why| format!("steer = \"system\": {why}"))
+}
+
 fn bind_control(path: &Path, mode: u32) -> io::Result<(UnixListener, ControlFile)> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -138,24 +178,17 @@ fn bind_control(path: &Path, mode: u32) -> io::Result<(UnixListener, ControlFile
 }
 
 impl Daemon {
-    /// Binds every listen address and the control socket. A `[client]`
-    /// steers a virtual clock unless it says `steer = "system"`.
+    /// Binds every listen address and the control socket, and then, for a
+    /// `[client]`, makes the clock it steers: a virtual one, or, with
+    /// `steer = "system"`, the system clock, taken over last and only if
+    /// nothing else steers it.
     pub fn bind(cfg: &Config) -> io::Result<Daemon> {
-        let clock: Option<Box<dyn SteeredClock>> = match &cfg.client {
-            None => None,
-            // Not yet: `crate::discipline::SystemClock` is there, but an
-            // independent review found what has to be right first
-            // (docs/design/ntp-daemon.md, "Before the system clock is
-            // steered"). Nothing is touched before this.
-            Some(c) if c.steer == Steer::System => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "steer = \"system\" is not offered yet; use \"virtual\"",
-                ));
-            }
-            Some(_) => Some(Box::new(VirtualClock::new(0.0))),
-        };
-        Self::bind_with_clock(cfg, clock)
+        let steer = cfg.client.as_ref().map(|c| c.steer);
+        Self::bind_taking(cfg, || match steer {
+            None => Ok(None),
+            Some(Steer::Virtual) => Ok(Some(Box::new(VirtualClock::new(0.0)) as _)),
+            Some(Steer::System) => take_system_clock().map(Some),
+        })
     }
 
     /// [`Daemon::bind`], the client steering `clock` (tests pass a
@@ -163,6 +196,15 @@ impl Daemon {
     pub fn bind_with_clock(
         cfg: &Config,
         clock: Option<Box<dyn SteeredClock>>,
+    ) -> io::Result<Daemon> {
+        Self::bind_taking(cfg, || Ok(clock))
+    }
+
+    /// [`Daemon::bind`], `take` giving the clock to steer. It is called
+    /// when everything else that can fail has been done.
+    pub fn bind_taking(
+        cfg: &Config,
+        take: impl FnOnce() -> io::Result<Option<Box<dyn SteeredClock>>>,
     ) -> io::Result<Daemon> {
         let sockets = cfg
             .listen
@@ -174,16 +216,12 @@ impl Daemon {
             .collect::<io::Result<Vec<_>>>()?;
         let (control, control_file) = bind_control(&cfg.control, cfg.control_mode)?;
         let own: Vec<std::net::IpAddr> = cfg.listen.iter().map(|a| a.ip()).collect();
-        let client = match (&cfg.client, clock) {
+        let precision = anyway_ntp::net::measure_precision();
+        let now = clocks::read()?;
+        let client = match (&cfg.client, take()?) {
             (Some(c), Some(clock)) => Some(Mutex::new(
-                ClientCore::new(
-                    c.clone(),
-                    clock,
-                    &own,
-                    anyway_ntp::net::measure_precision(),
-                    clocks::read()?,
-                )
-                .map_err(io::Error::other)?,
+                ClientCore::new(c.clone(), clock, &own, precision, now)
+                    .map_err(io::Error::other)?,
             )),
             (Some(_), None) => return Err(io::Error::other("a [client] needs a clock")),
             _ => None,
@@ -246,9 +284,10 @@ impl Running {
         }
     }
 
-    /// Waits until a thread ends (only on a fatal socket error).
-    pub fn wait(mut self) {
-        while !self.threads.iter().any(|t| t.is_finished()) {
+    /// Waits until a thread ends (only on a fatal socket error) or `stop`
+    /// says so, then stops the rest.
+    pub fn wait(mut self, stop: &AtomicBool) {
+        while !self.threads.iter().any(|t| t.is_finished()) && !stop.load(Ordering::Relaxed) {
             thread::sleep(POLL);
         }
         self.shared.stop.store(true, Ordering::Relaxed);
@@ -305,15 +344,28 @@ fn serve_udp(shared: &Shared, socket: &StampedSocket) {
 }
 
 fn run_client(shared: &Shared) {
+    let mut said = false;
     while !shared.stop.load(Ordering::Relaxed) {
         match clocks::read() {
             Ok(now) => {
+                said = false;
                 let offer = shared.client().and_then(|mut c| c.pass(now));
                 apply_offer(shared, offer);
             }
-            Err(e) => eprintln!("anyway-ntpd: clocks: {e}"),
+            Err(e) => {
+                if !said {
+                    eprintln!("anyway-ntpd: clocks: {e}");
+                    said = true;
+                }
+                thread::sleep(Duration::from_secs(1));
+            }
         }
         thread::sleep(Duration::from_millis(10));
+    }
+    match shared.client().map(|mut c| c.leave()) {
+        Some(Ok(ppb)) => eprintln!("anyway-ntpd: the clock is left at {ppb:.0} ppb"),
+        Some(Err(e)) => eprintln!("anyway-ntpd: the clock's frequency at the end: {e}"),
+        None => {}
     }
 }
 
@@ -564,7 +616,11 @@ fn handle(shared: &Shared, request: Request) -> Value {
             match shared.client() {
                 None => control::error("no [client]"),
                 Some(mut c) => match c.grant(id, g.for_s, g.made.into(), now) {
-                    Ok(()) => json!({"ok": true}),
+                    Ok(said) => {
+                        drop(c);
+                        apply_offer(shared, said);
+                        json!({"ok": true})
+                    }
                     Err(e) => control::error(e),
                 },
             }

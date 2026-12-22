@@ -415,9 +415,11 @@ noise. So the departure earns its place on quiet paths, which is where
 Clock's are, and costs little on noisy ones with the servo the daemon
 uses. The rows told one poll show the mistuning, not the clause.
 
-The second departure shows with a falseticker at 16 s polls: the worst
-seed is 0.07 ms with it and 0.54 without. Elsewhere it makes no
-difference.
+The second departure hardly matters any more. With a falseticker at 16 s
+polls the worst seed is 0.07 ms with it and 0.12 without (0.54 before
+the newest samples went through selection themselves); elsewhere it makes
+no difference. What it still does is let a source count at the start
+when its first sample had the least delay.
 
 These are simulations; the bench has measured neither. They say nothing
 against RFC 5905's rule with RFC 5905's own discipline, which was not
@@ -484,27 +486,52 @@ With the poll adapting from 64 s up to maxpoll, as the daemon runs:
 A maxpoll of 8 gives a fifth of the error of 10 on the LAN and six
 tenths of it or less on the others (question 4; the bench decides).
 
-### Before the system clock is steered
+### Steering the system clock
 
-The daemon refuses `steer = "system"` for now. A review of the whole
-client found what has to be right first:
+`steer = "system"` is for the bench only until the A-B-A runs. A review
+of the whole client listed what had to be right first; this is how each
+is done.
 
-1. A granted reference clock is trusted for the time (the project
-   manager's ruling). NTP sources only check it: past a stated limit
-   (100 ms, as Clock's sanity check) it is doubted and withdrawn. It is
-   never averaged with them, nor outvoted by servers that share one
-   asymmetry.
-2. A first step of more than PANICT needs three agreeing sources, or an
-   explicit setting.
-3. A survivor's newest sample counts only inside the interval selection
-   agreed on.
-4. A grant that ends or is revoked withdraws the state served at once.
-5. The clock is taken over only when every socket is bound and no other
-   program steers it, and is left at a sane frequency.
-6. A loop is noticed on a wildcard address too, and a server listed twice
-   counts once.
-7. A RATE kiss holds, a clock that cannot be read does not spin, an
-   answer has a size limit, and leap seconds come from the leap table.
+- **A reference clock is trusted for the time** (the project manager's
+  ruling). While one is usable (granted, fresh, not doubted) the clock
+  follows it alone. Servers only check it: when at least two, a
+  majority, agree on a time more than 100 ms from it, and further than
+  both distances allow, it is doubted, as Clock's own sanity check does
+  (`ntp_limit_ms`, `ntp_min_sources`). It is trusted again within 50 ms.
+  One server alone can never cast doubt, nor can a delay the servers
+  share outvote the reference.
+- **A first step of more than 1000 s** needs a reference clock or three
+  servers that agree; `first_step_any = true` lifts that. It was the
+  default before, so that one lying server could set any date.
+- **Newest samples go through selection too**, each with the distance of
+  the sample alone. A server that was good and starts to lie is left out
+  at its first sample; in the test it would have moved the clock by
+  milliseconds each round. If no majority agrees so, the samples are held
+  to the interval the filters agreed on and their median is taken.
+- **The state served ends with what it rests on**: a grant revoked, at
+  once; one run out, a doubt, or a silent reference clock, at the next
+  pass (10 ms).
+- **The clock is taken over last**, when every socket is bound, and only
+  if no other program steers it: chronyd, ntpd, timesyncd, phc2sys,
+  `ptp4l -S`, `anyway phc sys`, `anyway ptp sys` or another
+  `anyway-ntpd` (Anyway Base's `steerers`). If `/proc` hides processes it
+  cannot know, and refuses. On SIGTERM or SIGINT the clock is left at the
+  frequency learnt, without the part that was steering an offset out,
+  or, with fewer than eight readings, at the one it had. A crash or
+  SIGKILL leaves the last one set.
+- **Loops and doubles**: on a wildcard address, every address of the
+  machine counts as its own. The same address and port is one source,
+  however often it is listed or in however many pools.
+- **RATE holds**: the poll is not shortened below it, no burst is sent,
+  and a reset does not bring the next request forward.
+- **Nothing spins**: a request that cannot be sent waits for the next
+  poll, clocks that cannot be read are tried once a second, and one
+  request's socket is read 16 datagrams a pass, 64 in all.
+- **Leap seconds** come from the leap table while it has not expired.
+  Without one, a reference clock or three servers must announce it.
+
+Never run yet by anyone: `SystemClock::take_over` from this daemon. The
+tests stand a virtual clock in for it.
 
 ### Time and trust in the client
 
@@ -531,8 +558,8 @@ client found what has to be right first:
 `anyway-ntpd`:
 
 - `[client]` and `[[refclock]]` in the settings file. The client steers
-  a virtual clock. With `steer = "system"`, refused for now, each update
-  is offered to the server. Names are looked up on threads of their own.
+  a virtual clock. With `steer = "system"` (bench only for now) each
+  update is offered to the server. Names are looked up on threads of their own.
 - `discipline`: the update goes to Stream's `SysSync` with
   `SysConfig::ntp` as a reading of `Method::Ntp`; a step resets every
   source and the system (s11.2.3). A step to before 2026-12-01 is

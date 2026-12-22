@@ -127,6 +127,8 @@ pub struct Update {
     pub reference_id: ReferenceId,
     /// The reference time to serve.
     pub reference_time: Timestamp,
+    /// The interval the selection agreed on (section 11.2.1), offsets, s.
+    pub interval_s: (f64, f64),
     /// The system peer sample's time (s.t).
     pub at_s: f64,
     /// The offset to steer by, s: the survivors' newest samples combined
@@ -190,12 +192,14 @@ impl System {
         now_s: f64,
         allow_panic: bool,
     ) -> Result<Update, NoUpdate> {
-        self.update_with(candidates, vars, now_s, allow_panic, true)
+        let min = self.cfg.min_candidates;
+        self.update_with(candidates, vars, now_s, allow_panic, true, min)
     }
 
     /// [`System::update`], with the rule that the system peer's sample be
     /// newer than the last one used (section 11.2.3) only if
     /// `require_new`; a caller that keeps its own rule passes false.
+    /// `min_candidates` stands in for the setting.
     pub fn update_with(
         &mut self,
         candidates: &[Candidate],
@@ -203,12 +207,13 @@ impl System {
         now_s: f64,
         allow_panic: bool,
         require_new: bool,
+        min_candidates: usize,
     ) -> Result<Update, NoUpdate> {
         if candidates.is_empty() {
             return Err(NoUpdate::NoCandidates);
         }
-        let (truechimers, _) = select(candidates).ok_or(NoUpdate::NoMajority)?;
-        if truechimers.len() < self.cfg.min_candidates.max(1) {
+        let (truechimers, interval_s) = select(candidates).ok_or(NoUpdate::NoMajority)?;
+        if truechimers.len() < min_candidates.max(1) {
             return Err(NoUpdate::TooFew(truechimers.len()));
         }
         let falsetickers: Vec<usize> = candidates
@@ -262,6 +267,7 @@ impl System {
             root_dispersion_s: p.root_dispersion_s + increment,
             reference_id: p.reference_id,
             reference_time: p.reference_time,
+            interval_s,
             at_s: p.at_s,
             steer_offset_s: None,
         })
