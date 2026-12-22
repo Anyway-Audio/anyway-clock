@@ -39,7 +39,7 @@ use anyway_ntp::time::{Timestamp, log2_seconds};
 use anyway_ntp::{PHI, PORT};
 
 use crate::config::{ClientConfig, Steer};
-use crate::devices::Taken;
+use crate::devices::{Device, Taken};
 use crate::discipline::{Applied, ClockErrors, Discipline, SteeredClock};
 use crate::socket::StampedSocket;
 
@@ -246,6 +246,8 @@ pub struct ClientCore {
     /// The addresses served on, as configured.
     listen: Vec<IpAddr>,
     leaps: Option<LeapTable>,
+    /// What was last said of it in the log.
+    leap_said: Option<String>,
     refresh_s: f64,
     /// The clock's frequency before this client steered it, ppb.
     freq_before: f64,
@@ -285,6 +287,38 @@ fn own_reference_ids(listen: &[IpAddr]) -> Vec<ReferenceId> {
         .collect();
     ids.dedup();
     ids
+}
+
+/// How long before the leap-second table expires it is said, days.
+pub const LEAP_WARN_DAYS: i64 = 60;
+
+/// What is to be said of the leap-second table at `unix_s`, if anything:
+/// it is missing, has expired, or will within [`LEAP_WARN_DAYS`]. `on_tai`:
+/// a card's clock on TAI is read here, which gives no time without it.
+fn leap_note(table: Option<&LeapTable>, path: &Path, on_tai: bool, unix_s: i64) -> Option<String> {
+    let path = path.display();
+    let cost = if on_tai {
+        "a card's clock on TAI gives no time without it"
+    } else {
+        "a leap second is then known only from the sources"
+    };
+    let Some(expires) = table.map(|t| t.expires_unix) else {
+        return Some(format!("no leap-second table at {path}: {cost}"));
+    };
+    let left = expires - unix_s;
+    if left <= 0 {
+        return Some(format!(
+            "the leap-second table {path} expired on {}: {cost}. Update it (package tzdata)",
+            date(expires)
+        ));
+    }
+    (left <= LEAP_WARN_DAYS * 86_400).then(|| {
+        format!(
+            "the leap-second table {path} expires on {}, in {} days: {cost}. Update it (package tzdata)",
+            date(expires),
+            left / 86_400
+        )
+    })
 }
 
 fn read_leaps(path: &Path) -> Option<LeapTable> {
@@ -375,7 +409,9 @@ impl ClientCore {
         Ok(ClientCore {
             listen: own.to_vec(),
             leaps: read_leaps(&cfg.leap_file),
-            refresh_s: now_s + REFRESH_S,
+            leap_said: None,
+            // At the first pass, for what there is to say of the table.
+            refresh_s: now_s,
             freq_before: freq,
             lookups: Lookups::new(),
             seen: now,
@@ -417,6 +453,30 @@ impl ClientCore {
     /// The window the last readings have to be within for "locked", s.
     pub fn lock_window_s(&self) -> f64 {
         self.discipline.lock_window_s()
+    }
+
+    /// What is to be said of the leap-second table now, if anything.
+    pub fn leap_note(&self) -> Option<String> {
+        let on_tai = self
+            .cfg
+            .devices
+            .iter()
+            .any(|d| matches!(d.device, Device::Phc { tai: true, .. }));
+        let unix_s = (self.clock.unix_ns() / 1_000_000_000) as i64;
+        leap_note(self.leaps.as_ref(), &self.cfg.leap_file, on_tai, unix_s)
+    }
+
+    /// Says it in the log when it is new: once a day while the days run
+    /// down, and once when the table is good again.
+    fn log_leap_note(&mut self) {
+        let note = self.leap_note();
+        if note != self.leap_said {
+            match &note {
+                Some(n) => eprintln!("anyway-ntpd: {n}"),
+                None => eprintln!("anyway-ntpd: the leap-second table is up to date"),
+            }
+            self.leap_said = note;
+        }
     }
 
     /// The root distance now, s: what the steered clock is off by at most.
@@ -583,6 +643,7 @@ impl ClientCore {
             self.peers
                 .set_own_reference_ids(own_reference_ids(&self.listen));
             self.leaps = read_leaps(&self.cfg.leap_file);
+            self.log_leap_note();
         }
         if self.unfounded(now_s) {
             self.serving = None;
@@ -1654,6 +1715,33 @@ mod tests {
         // Within seconds of the leap itself.
         let edge = (1_798_761_600 + 37) * s;
         assert!(device(0.0, table, card(edge + 2 * s, true)).is_err());
+    }
+
+    #[test]
+    fn the_leap_second_table_s_end_is_said_sixty_days_before() {
+        let table = LeapTable::parse("#@ 4023129600\n3692217600 37\n").unwrap();
+        let end = 1_814_140_800; // 2027-06-28
+        let path = Path::new("/x/leap-seconds.list");
+        let at = |days: i64| leap_note(Some(&table), path, true, end - days * 86_400);
+        assert_eq!(at(61), None);
+        let soon = at(60).unwrap();
+        for part in [
+            "expires on 2027-06-28",
+            "in 60 days",
+            "gives no time",
+            "tzdata",
+        ] {
+            assert!(soon.contains(part), "{part}: {soon}");
+        }
+        assert!(at(0).unwrap().contains("expired on 2027-06-28"));
+        assert!(
+            leap_note(None, path, true, end)
+                .unwrap()
+                .contains("no leap-second table")
+        );
+        // Without a card on TAI it costs less, and says so.
+        let servers = leap_note(Some(&table), path, false, end).unwrap();
+        assert!(servers.contains("known only from the sources"), "{servers}");
     }
 
     #[test]

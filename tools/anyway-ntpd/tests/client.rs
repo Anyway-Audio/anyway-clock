@@ -224,7 +224,7 @@ fn a_gated_reference_clock_counts_only_while_granted() {
 /// unless the settings say so.
 #[test]
 fn one_server_may_ask_for_a_large_first_step_only_if_told_so() {
-    let run = |extra: &str| {
+    let run = |extra: &str, wait_s: u64| {
         let a = server();
         let clock = VirtualClock::new(-5000.0);
         let c = start(
@@ -234,13 +234,16 @@ fn one_server_may_ask_for_a_large_first_step_only_if_told_so() {
             ),
             Some(clock.clone()),
         );
-        let stepped = wait_for(Duration::from_secs(45), || {
+        let stepped = wait_for(Duration::from_secs(wait_s), || {
             !clock.0.lock().unwrap().steps.is_empty()
         });
         (stepped, c.ask(&Request::Tracking)["last_miss"].clone())
     };
-    let told = std::thread::spawn(move || run("first_step_any = true\n"));
-    let (stepped, miss) = run("");
+    // The step takes a second reading. That is a poll after the burst, and
+    // where the poll falls is random, and a slow answer is not used: 23 to
+    // 90 s on a busy machine.
+    let told = std::thread::spawn(move || run("first_step_any = true\n", 180));
+    let (stepped, miss) = run("", 45);
     assert!(!stepped);
     assert!(miss.as_str().unwrap().starts_with("Panic"), "{miss}");
     assert!(told.join().unwrap().0);

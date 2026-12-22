@@ -629,7 +629,16 @@ there.
 - **A card on TAI** (the default) is taken to UTC with the leap-second
   table alone. With no table, or an expired one, the card gives no time:
   an expired table does not know of a leap second announced since, and
-  the answer would be wrong by a whole second.
+  the answer would be wrong by a whole second. From 60 days before it
+  expires the daemon says so, in the log once a day and as
+  `leap_table_warning` in `tracking`. **The table comes with the package
+  `tzdata`** (Debian, Raspberry Pi OS and Fedora:
+  `/usr/share/zoneinfo/leap-seconds.list`), so an ordinary system update
+  brings a new one, twice a year; it is read again every five minutes,
+  without a restart. The one of `tzdata` 2026f is good until 2027-06-28.
+  A later idea, not built: servers that agree could confirm the whole
+  second of TAI - UTC while the table is out of date, since they need only
+  be right to half a second for that.
 - **A pulse says neither which second it marks nor whether its edge is the
   right one.** While a reference clock with a full time is usable, a pulse
   that is further from it than both their stated errors is doubted. One

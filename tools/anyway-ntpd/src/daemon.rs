@@ -787,6 +787,8 @@ fn handle(shared: &Shared, request: Request) -> Value {
                     "sent": c.stats.sent,
                     "timeouts": c.stats.timeouts,
                     "last": last,
+                    // Missing, expired, or soon to be; null while it is good.
+                    "leap_table_warning": c.leap_note(),
                     "last_miss": c.last_miss.map(|m| format!("{m:?}")),
                 })
             }
