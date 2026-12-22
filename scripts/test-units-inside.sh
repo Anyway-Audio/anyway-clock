@@ -308,7 +308,9 @@ ntpd_expect() {
         journalctl -b -q --no-pager -o cat -n 10 -u anyway-ntpd | sed 's/^/     | /'
     fi
 }
-systemctl stop chrony
+# The others go first: ptp4l runs with -S here and so counts as one that
+# steers the system clock.
+systemctl stop anyway-clock-failsafe.timer anyway-clock anyway-clock-failsafe anyway-ts2phc anyway-ptp4l chrony
 printf 'listen = ["127.0.0.1:123"]\nallow = ["127.0.0.0/8"]\n' > /etc/anyway-ntpd/ntpd.toml
 systemctl daemon-reload
 systemctl start anyway-ntpd
@@ -328,7 +330,8 @@ ntpd_expect "O another user's ntpd is seen under the drop-in" "ntpd (pid "
 systemctl stop anyway-ntpd
 # The same with the processes hidden, as anyway-ntpd.service alone has it:
 # shows that the step before tests the drop-in.
-dropin anyway-ntpd.service '[Service]\nProtectProc=invisible\n'
+# (Named to come after steer.conf.)
+printf '[Service]\nProtectProc=invisible\n' > /etc/systemd/system/anyway-ntpd.service.d/zz-test.conf
 systemctl daemon-reload
 systemctl start anyway-ntpd
 ntpd_expect "O and is not with ProtectProc=invisible" "may be there unseen"

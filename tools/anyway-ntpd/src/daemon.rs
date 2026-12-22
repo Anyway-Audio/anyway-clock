@@ -81,8 +81,11 @@ pub struct Daemon {
     watch: Option<(Duration, LookForOthers)>,
 }
 
-/// Finds the other programs that steer the clock: their ids and names.
-type LookForOthers = Box<dyn FnMut() -> io::Result<Vec<(u32, String)>> + Send>;
+/// Programs that steer the clock: their ids and names.
+type Others = Vec<(u32, String)>;
+
+/// Finds the other programs that steer the clock.
+type LookForOthers = Box<dyn FnMut() -> io::Result<Others> + Send>;
 
 /// The control socket's file: removed at the end only if it is still ours.
 struct ControlFile {
@@ -108,7 +111,7 @@ pub struct Running {
 /// The other programs that steer the system clock now, and why one may be
 /// there unseen.
 #[cfg(target_os = "linux")]
-fn other_steerers() -> io::Result<(Vec<(u32, String)>, Option<String>)> {
+fn other_steerers() -> io::Result<(Others, Option<String>)> {
     use anyway_clock_discipline::steerers::{SYSTEM_CLOCK_STEERERS, look_for_steerers};
     let look = look_for_steerers(SYSTEM_CLOCK_STEERERS)?;
     let found = look.found.into_iter().map(|s| (s.pid, s.name)).collect();
@@ -116,7 +119,7 @@ fn other_steerers() -> io::Result<(Vec<(u32, String)>, Option<String>)> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn other_steerers() -> io::Result<(Vec<(u32, String)>, Option<String>)> {
+fn other_steerers() -> io::Result<(Others, Option<String>)> {
     Ok((Vec::new(), None))
 }
 
