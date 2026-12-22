@@ -494,10 +494,17 @@ fn one_of_four_false_at_short_polls() {
 }
 
 /// Ten seeds of one loop: a line of a table.
+/// One line of a table: ten seeds with TABLE set, as the design document
+/// has them, or else one, so that CI runs these too.
 fn line(sc: &Scenario, how: Loop, label: &str) {
+    let seeds = if std::env::var_os("TABLE").is_some() {
+        10
+    } else {
+        1
+    };
     let mut rms = Vec::new();
     let (mut peak, mut steps, mut untruthful, mut updates) = (0.0f64, 0, 0, 0);
-    for seed in 1..=10 {
+    for seed in 1..=seeds {
         let f = run(sc, seed, how);
         rms.push(f.rms_s * 1e3);
         peak = peak.max(f.peak_s * 1e3);
@@ -509,19 +516,23 @@ fn line(sc: &Scenario, how: Loop, label: &str) {
     eprintln!(
         "{:<36} {label:<34} RMS ms median {:8.3} best {:8.3} worst {:8.3}, peak {peak:8.2}, steps {steps}, updates {}, understated s {untruthful}",
         sc.name,
-        (rms[4] + rms[5]) / 2.0,
+        (rms[(rms.len() - 1) / 2] + rms[rms.len() / 2]) / 2.0,
         rms[0],
-        rms[9],
-        updates / 10
+        rms[rms.len() - 1],
+        updates / rms.len()
     );
+    // What the daemon does: Kalman on the newest samples.
+    if how.servo == ServoKind::Kalman && how.peers.steer_on == SteerOn::Newest {
+        assert_eq!(untruthful, 0, "{} {label}: understated", sc.name);
+        assert!(rms[rms.len() - 1] < 2.0, "{} {label}: {rms:?}", sc.name);
+    }
 }
 
 /// The daemon's two departures from RFC 5905 against its own rules
 /// (docs/design/ntp-daemon.md, "Departures"): what the clock is steered
 /// on (section 11.2.3) and when the filter's dispersion moves (section
-/// 10). Run with `-- --ignored --nocapture` for the table.
+/// 10). Run with `TABLE=1` and `-- --nocapture` for the table.
 #[test]
-#[ignore = "a table for the design document"]
 fn the_departures_from_rfc_5905_compared() {
     for sc in [lan(), internet(), pool(), one_false()] {
         for servo in [ServoKind::Kalman, ServoKind::Pi] {
@@ -556,7 +567,6 @@ fn the_departures_from_rfc_5905_compared() {
 /// The two servos at each poll interval, held fixed, and with the poll
 /// adapting from 64 s up to each maxpoll.
 #[test]
-#[ignore = "a table for the design document"]
 fn the_servos_by_poll_interval() {
     for base in [lan(), internet(), pool()] {
         for polls in (4..=10).map(|p| (p, p)).chain((8..=10).map(|p| (6, p))) {

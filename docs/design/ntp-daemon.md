@@ -387,7 +387,7 @@ least delay keeps the dispersion of a filter with seven dummies, nearly
 polls on. (Appendix A, which is not normative, computes them each time.)
 
 The evidence, from `anyway-ntpd/tests/closed_loop.rs`
-(`the_departures_from_rfc_5905_compared`, `-- --ignored --nocapture`):
+(`the_departures_from_rfc_5905_compared`, `TABLE=1`, `-- --nocapture`):
 the whole loop with a simulated Pi crystal, 10 seeds, two days at 64 to
 1024 s polls (the public pool: to 256 s), the first six hours left out.
 RMS error, median and worst seed, ms; "understated" where the true error
