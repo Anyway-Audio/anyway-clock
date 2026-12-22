@@ -73,7 +73,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build
-        run: cargo build --release --locked -p anyway-clock-cli
+        run: cargo build --release --locked -p anyway-clock-cli -p anyway-ntpd
       - name: The units, the guard and serve under systemd
         run: ANYWAY_TEST_ENGINE="sudo podman" ANYWAY_TEST_RUN_OPTS="--privileged" scripts/test-units.sh
 

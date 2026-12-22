@@ -44,9 +44,9 @@ use std::net::{IpAddr, SocketAddr};
 use crate::packet::{Packet, ReferenceId};
 use crate::pool::Pool;
 use crate::refclock::{PPS_LOCK_S, Refclock, RefclockConfig};
-use crate::select::Candidate;
+use crate::select::{Candidate, NMIN, cluster, combine, select};
 use crate::source::{ANSWER_WAIT_S, Received, Source, SourceConfig, SourceState, Unfit};
-use crate::system::{NoUpdate, PeerVars, System, SystemConfig, Update, reference_id_of};
+use crate::system::{NoUpdate, PANICT, PeerVars, System, SystemConfig, Update, reference_id_of};
 use crate::time::Timestamp;
 
 /// An offset within this many system jitters is steady.
@@ -76,6 +76,14 @@ pub const ROUND_S: f64 = ANSWER_WAIT_S + 1.0;
 /// recent, s.
 pub const PPS_UPDATE_AGE_S: f64 = 3600.0;
 
+/// A reference clock further than this from the time the servers agree on
+/// is doubted, s: Anyway Clock's own limit for GNSS against NTP
+/// (`ntp_limit_ms`, 100).
+pub const REFCLOCK_LIMIT_S: f64 = 0.1;
+/// The fewest agreeing servers that can cast doubt on a reference clock
+/// (Anyway Clock's `ntp_min_sources`).
+pub const REFCLOCK_CHECKERS: usize = 2;
+
 /// Where a source came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Origin {
@@ -98,6 +106,8 @@ struct Entry {
     origin: Origin,
     kind: Kind,
     false_in_a_row: u32,
+    /// A reference clock the servers contradict.
+    doubted: bool,
 }
 
 /// Settings.
@@ -143,6 +153,24 @@ pub enum SteerOn {
         /// Whether updates wait for the round and the burst.
         paced: bool,
     },
+}
+
+/// Whether an offset past PANICT (1000 s) may be acted on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LargeStep {
+    /// Never ([`NoUpdate::Panic`]).
+    Refuse,
+    /// When this many servers agree on it, or, with `refclock`, when it
+    /// comes from a trusted reference clock. Without, a reference clock's
+    /// is held back ([`NoUpdate::Held`]).
+    Agreed {
+        /// How many servers.
+        servers: usize,
+        /// Whether a reference clock may do it alone.
+        refclock: bool,
+    },
+    /// Always: whoever runs it vouches for the sources.
+    Allow,
 }
 
 /// One source as a status line shows it.
@@ -203,8 +231,21 @@ pub struct Peers {
     fresh_ref: bool,
     /// When the last update was given.
     last_update_s: Option<f64>,
-    /// The grid every source's polls are on: when the first was added.
+    /// The grid every source's polls are on: when the first was added,
+    /// and [`Peers::shift_grid`].
     grid_s: Option<f64>,
+    grid_shift_s: f64,
+}
+
+/// See [`Peers::first_bursts`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirstBursts {
+    /// A server has answered.
+    pub answered: bool,
+    /// Those that have are done with their burst.
+    pub in_full: bool,
+    /// And so are the others.
+    pub all: bool,
 }
 
 impl Peers {
@@ -226,6 +267,7 @@ impl Peers {
             fresh_ref: false,
             last_update_s: None,
             grid_s: None,
+            grid_shift_s: 0.0,
         })
     }
 
@@ -244,17 +286,32 @@ impl Peers {
     /// others' rounds.
     fn source(&mut self, now_s: f64) -> Source {
         let mut s = Source::new(self.cfg.source, self.precision, now_s).expect("checked");
-        s.set_grid(*self.grid_s.get_or_insert(now_s));
+        s.set_grid(*self.grid_s.get_or_insert(now_s + self.grid_shift_s));
         s
     }
 
-    /// Adds a server, first polled at `now_s`.
+    /// The id of the server or pool member at `addr`, if there is one.
+    fn at(&self, addr: SocketAddr) -> Option<usize> {
+        let same = |a: &SocketAddr| {
+            a.ip().to_canonical() == addr.ip().to_canonical() && a.port() == addr.port()
+        };
+        self.entries.iter().position(|e| {
+            matches!(e, Some(Entry { origin: Origin::Server(a) | Origin::Pool(_, a), .. }) if same(a))
+        })
+    }
+
+    /// Adds a server, first polled at `now_s`; returns its id. The same
+    /// address and port again is the same server: it has one voice.
     pub fn add_server(&mut self, addr: SocketAddr, now_s: f64) -> usize {
+        if let Some(id) = self.at(addr) {
+            return id;
+        }
         let s = self.source(now_s);
         self.push(Entry {
             origin: Origin::Server(addr),
             kind: Kind::Net(Box::new(s)),
             false_in_a_row: 0,
+            doubted: false,
         })
     }
 
@@ -270,6 +327,7 @@ impl Peers {
             origin: Origin::Refclock(cfg.reference_id),
             kind: Kind::Ref(Box::new(Refclock::new(cfg))),
             false_in_a_row: 0,
+            doubted: false,
         })
     }
 
@@ -299,6 +357,19 @@ impl Peers {
     /// Pool `pool` resolved to `addresses`: returns the ids of the
     /// sources added.
     pub fn resolved(&mut self, pool: usize, addresses: &[IpAddr], now_s: f64) -> Vec<usize> {
+        // A server that is a source already (configured, or in another
+        // pool) is not one again.
+        let port = self.cfg.pool_port;
+        let addresses: Vec<IpAddr> = addresses
+            .iter()
+            .copied()
+            .filter(|a| {
+                !self
+                    .at(SocketAddr::new(*a, port))
+                    .is_some_and(|id| !matches!(&self.entries[id], Some(e) if matches!(e.origin, Origin::Pool(q, _) if q == pool)))
+            })
+            .collect();
+        let addresses = &addresses[..];
         let silent = self.silent_members(pool);
         let Some(p) = self.pools.get_mut(pool) else {
             return Vec::new();
@@ -326,6 +397,7 @@ impl Peers {
                     origin: Origin::Pool(pool, SocketAddr::new(a, self.cfg.pool_port)),
                     kind: Kind::Net(Box::new(s)),
                     false_in_a_row: 0,
+                    doubted: false,
                 })
             })
             .collect()
@@ -364,6 +436,14 @@ impl Peers {
         match self.entries.get_mut(id)?.as_mut()?.kind {
             Kind::Net(ref mut s) => Some(s),
             Kind::Ref(_) => None,
+        }
+    }
+
+    /// Puts server `id`'s request due at `now_s` off by a poll: it could
+    /// not be made.
+    pub fn postpone(&mut self, id: usize, now_s: f64) {
+        if let Some(s) = self.net(id) {
+            s.postpone(now_s);
         }
     }
 
@@ -480,6 +560,52 @@ impl Peers {
     }
 
     fn candidate(&self, id: usize, e: &Entry, now_s: f64) -> Result<Candidate, Unfit> {
+        let c = self.undoubted(id, e, now_s)?;
+        if e.doubted {
+            return Err(Unfit::Doubted);
+        }
+        Ok(c)
+    }
+
+    /// Whether reference clock `id` may be used at `now_s`: granted, fresh
+    /// and not doubted.
+    pub fn refclock_usable(&self, id: usize, now_s: f64) -> bool {
+        matches!(self.entries.get(id), Some(Some(e))
+            if matches!(e.kind, Kind::Ref(_)) && self.candidate(id, e, now_s).is_ok())
+    }
+
+    /// The servers check the reference clocks, `refs`: one is doubted when
+    /// at least [`REFCLOCK_CHECKERS`] of them, a majority, agree on a time
+    /// more than [`REFCLOCK_LIMIT_S`] from its own, further than the two
+    /// can be apart by their own distances. It is trusted again within
+    /// half of that. With fewer servers, or none agreeing, nothing changes.
+    fn check_refclocks(&mut self, refs: &[Candidate], servers: &[Candidate]) {
+        let Some((agreed, (low, high))) = select(servers) else {
+            return;
+        };
+        if agreed.len() < REFCLOCK_CHECKERS {
+            return;
+        }
+        let (survivors, psi_s) = cluster(&agreed, NMIN);
+        let Some(ntp) = combine(&survivors, psi_s) else {
+            return;
+        };
+        for c in refs {
+            let Some(Some(e)) = self.entries.get_mut(c.id) else {
+                continue;
+            };
+            let apart = (c.offset_s - ntp.offset_s).abs();
+            let outside =
+                c.offset_s < low - c.root_distance_s || c.offset_s > high + c.root_distance_s;
+            if apart > REFCLOCK_LIMIT_S && outside {
+                e.doubted = true;
+            } else if apart < REFCLOCK_LIMIT_S / 2.0 {
+                e.doubted = false;
+            }
+        }
+    }
+
+    fn undoubted(&self, id: usize, e: &Entry, now_s: f64) -> Result<Candidate, Unfit> {
         match &e.kind {
             Kind::Net(s) => s.candidate(id, now_s, &self.own),
             Kind::Ref(r) => r.candidate(id, now_s, self.numbered(now_s)),
@@ -516,13 +642,27 @@ impl Peers {
     /// Runs the system process at `now_s` (see
     /// [`System::update`]). A reference clock's reference time is left
     /// zero here; the caller sets it from the update's time.
-    pub fn update(&mut self, now_s: f64, allow_panic: bool) -> Result<Update, NoUpdate> {
-        let cands: Vec<Candidate> = self
+    ///
+    /// A usable reference clock is trusted for the time by itself: the
+    /// servers only check it ([`REFCLOCK_LIMIT_S`]). They are never
+    /// averaged with it, and cannot outvote it by a delay they share.
+    pub fn update(&mut self, now_s: f64, large: LargeStep) -> Result<Update, NoUpdate> {
+        let (refs, servers): (Vec<Candidate>, Vec<Candidate>) = self
             .entries
             .iter()
             .enumerate()
-            .filter_map(|(id, e)| self.candidate(id, e.as_ref()?, now_s).ok())
-            .collect();
+            .filter_map(|(id, e)| self.undoubted(id, e.as_ref()?, now_s).ok())
+            .partition(|c| self.is_refclock(c.id));
+        self.check_refclocks(&refs, &servers);
+        let trusted = refs
+            .into_iter()
+            .filter(|c| !matches!(&self.entries[c.id], Some(e) if e.doubted))
+            .min_by(|a, b| a.root_distance_s.total_cmp(&b.root_distance_s));
+        let min = match trusted {
+            Some(_) => 1,
+            None => self.cfg.system.min_candidates,
+        };
+        let cands = trusted.map_or(servers, |c| vec![c]);
         self.candidates = cands.iter().map(|c| c.id).collect();
         (self.fresh, self.fresh_ref) = (false, false);
         let newest_only = self.cfg.steer_on == SteerOn::Newest;
@@ -533,10 +673,29 @@ impl Peers {
             &cands,
             |id| self.vars(id, now_s),
             now_s,
-            allow_panic,
+            true,
             !newest_only,
+            min,
         );
         self.system = system;
+        let r = r.and_then(|u| {
+            let may = match large {
+                LargeStep::Refuse => false,
+                LargeStep::Agreed { refclock, .. } if trusted.is_some() => refclock,
+                LargeStep::Agreed { servers, .. } => u.survivors.len() >= servers,
+                LargeStep::Allow => true,
+            };
+            if u.offset_s.abs() > PANICT && !may {
+                self.system = before.clone();
+                let held = trusted.is_some() && matches!(large, LargeStep::Agreed { .. });
+                return Err(if held {
+                    NoUpdate::Held(u.offset_s)
+                } else {
+                    NoUpdate::Panic(u.offset_s)
+                });
+            }
+            Ok(u)
+        });
         // One update per new sample of the system peer (not per new
         // filter estimate, which may not come for several polls).
         let r = r.and_then(|mut u| {
@@ -556,16 +715,12 @@ impl Peers {
             // milliseconds apart: when the system peer changes between two
             // of them, the servo would take their difference for a huge
             // frequency error.
-            let interval_s = match self.entries.get(u.system_peer).and_then(Option::as_ref) {
-                Some(Entry {
-                    kind: Kind::Net(s), ..
-                }) => s.interval_s(),
-                Some(Entry {
-                    kind: Kind::Ref(r), ..
-                }) => r.config().interval_s,
-                None => 0.0,
-            };
+            // (Not after a reference clock: its last one was a second ago.)
+            let interval_s = self.interval_s(&u);
+            let taken_over = !self.is_refclock(u.system_peer)
+                && matches!(&self.last, Some((l, _)) if self.is_refclock(l.system_peer));
             if paced
+                && !taken_over
                 && self
                     .last_update_s
                     .is_some_and(|t| now_s - t < interval_s / 2.0)
@@ -578,7 +733,13 @@ impl Peers {
                 u.steer_offset_s = Some(u.offset_s);
                 return Ok(u);
             }
-            let newest = self.newest_at(u.system_peer);
+            // A new sample of any survivor will do: the system peer may be
+            // one that a RATE kiss has put on a poll of hours.
+            let newest = u
+                .survivors
+                .iter()
+                .filter_map(|id| self.newest_at(*id))
+                .reduce(f64::max);
             if newest.is_none_or(|t| self.last_peer_sample.is_some_and(|l| t <= l)) {
                 return Err(NoUpdate::Stale);
             }
@@ -608,8 +769,8 @@ impl Peers {
     }
 
     /// Whether it is time for [`Peers::update`]: a sample came in, and no
-    /// answer of its round is still to come from a reachable server (or a reference clock's did,
-    /// which waits for nobody).
+    /// answer of its round is still to come from a reachable server (or a
+    /// reference clock's did, which waits for nobody).
     /// Under the RFC's rule alone, as soon as a sample came in.
     pub fn ready(&self, now_s: f64) -> bool {
         self.fresh_ref
@@ -620,6 +781,69 @@ impl Peers {
                     .iter()
                     .flatten()
                     .any(|e| matches!(&e.kind, Kind::Net(s) if s.reach() != 0 && s.waiting(now_s))))
+    }
+
+    /// How far apart the updates like `u` are, s: the shortest poll of its
+    /// survivors.
+    pub fn interval_s(&self, u: &Update) -> f64 {
+        let of = |id: &usize| match &self.entries.get(*id)?.as_ref()?.kind {
+            Kind::Net(s) => Some(s.interval_s()),
+            Kind::Ref(r) => Some(r.config().interval_s),
+        };
+        let all = self.cfg.steer_on == SteerOn::Newest;
+        let ids = if all {
+            &u.survivors[..]
+        } else {
+            std::slice::from_ref(&u.system_peer)
+        };
+        ids.iter().filter_map(of).reduce(f64::min).unwrap_or(0.0)
+    }
+
+    /// Whether the servers contradict reference clock `id`.
+    pub fn doubted(&self, id: usize) -> bool {
+        matches!(self.entries.get(id), Some(Some(e)) if e.doubted)
+    }
+
+    /// Whether any server has answered at `now_s`; whether every one that
+    /// has is done with its first burst; and whether the others have been
+    /// asked in full and waited for too.
+    pub fn first_bursts(&self, now_s: f64) -> FirstBursts {
+        let mut b = FirstBursts {
+            answered: false,
+            in_full: true,
+            all: true,
+        };
+        for e in self.entries.iter().flatten() {
+            let Kind::Net(s) = &e.kind else { continue };
+            if s.state() != SourceState::Active {
+                continue;
+            }
+            let done = s.stats().sent > 0 && !s.in_burst() && !s.waiting(now_s);
+            b.all &= done;
+            if s.reach() != 0 {
+                b.answered = true;
+                b.in_full &= done;
+            }
+        }
+        b
+    }
+
+    /// Asks every server now rather than at its next poll: what the clock
+    /// was led by has ended. See [`Source::ask_now`].
+    pub fn ask_now(&mut self, now_s: f64) {
+        for e in self.entries.iter_mut().flatten() {
+            if let Kind::Net(s) = &mut e.kind {
+                s.ask_now(now_s);
+            }
+        }
+    }
+
+    /// Moves the grid the polls are on by `by_s`, before any source is
+    /// added: the caller's random number. Machines that start together
+    /// (after a power cut) would otherwise ask in step for ever. The first
+    /// request of each goes out at once all the same.
+    pub fn shift_grid(&mut self, by_s: f64) {
+        self.grid_shift_s = by_s;
     }
 
     fn paced(&self) -> bool {
@@ -633,27 +857,41 @@ impl Peers {
         }
     }
 
+    fn is_refclock(&self, id: usize) -> bool {
+        matches!(self.entries.get(id), Some(Some(e)) if matches!(e.kind, Kind::Ref(_)))
+    }
+
+    /// The survivors' newest samples combined. They have not been through
+    /// the selection, which works on the filters: so they go through it
+    /// here, each with the distance of the sample alone, which the true
+    /// offset is within for every server that is right about itself. A
+    /// server that was good and now lies is cast off at its first sample.
+    /// When no majority of the survivors agree so, each sample is held to
+    /// the interval the filters agreed on, and their median is taken.
     fn steer_offset(&self, u: &Update, now_s: f64) -> Option<f64> {
-        let (mut sum, mut weights) = (0.0, 0.0);
+        let mut samples: Vec<(Candidate, f64)> = Vec::new();
         for &id in &u.survivors {
             let Some(e) = self.entries.get(id).and_then(Option::as_ref) else {
                 continue;
             };
-            let (newest, est, interval_s, lambda) = match &e.kind {
+            let (newest, est, interval_s, lambda, alone) = match &e.kind {
                 Kind::Net(s) => (
                     s.newest(),
                     s.estimate(),
                     s.interval_s(),
                     s.root_distance_s(now_s),
+                    s.newest_distance_s(now_s),
                 ),
                 Kind::Ref(r) => (
                     r.newest(),
                     r.estimate(),
                     r.config().interval_s,
                     r.root_distance_s(now_s),
+                    r.root_distance_s(now_s),
                 ),
             };
-            let (Some(n), Some(est), Some(lambda)) = (newest, est, lambda) else {
+            let (Some(n), Some(est), Some(lambda), Some(alone)) = (newest, est, lambda, alone)
+            else {
                 continue;
             };
             // Of this round: the clock has been moved since any older one,
@@ -668,11 +906,37 @@ impl Peers {
             {
                 continue;
             }
-            let w = 1.0 / lambda.max(1e-9);
-            sum += n.offset_s * w;
-            weights += w;
+            let c = Candidate {
+                id,
+                offset_s: n.offset_s,
+                root_distance_s: alone,
+                jitter_s: est.jitter_s,
+                stratum: 0,
+            };
+            samples.push((c, 1.0 / lambda.max(1e-9)));
         }
-        (weights > 0.0).then(|| sum / weights)
+        if samples.is_empty() {
+            return None;
+        }
+        let all: Vec<Candidate> = samples.iter().map(|(c, _)| *c).collect();
+        if let Some((agreed, _)) = select(&all)
+            && 2 * agreed.len() > u.survivors.len()
+        {
+            let (mut sum, mut weights) = (0.0, 0.0);
+            for (c, w) in samples
+                .iter()
+                .filter(|(c, _)| agreed.iter().any(|a| a.id == c.id))
+            {
+                sum += c.offset_s * w;
+                weights += w;
+            }
+            return Some(sum / weights);
+        }
+        let (low, high) = u.interval_s;
+        let mut held: Vec<f64> = all.iter().map(|c| c.offset_s.clamp(low, high)).collect();
+        held.sort_by(f64::total_cmp);
+        let n = held.len();
+        Some((held[(n - 1) / 2] + held[n / 2]) / 2.0)
     }
 
     fn each_net(&mut self, f: fn(&mut Source)) {

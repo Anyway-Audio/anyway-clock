@@ -13,7 +13,8 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use anyway_ntp::packet::{Leap, ReferenceId};
-use anyway_ntp::peers::{Origin, Peers, PeersConfig, Role};
+use anyway_ntp::peers::{LargeStep, Origin, Peers, PeersConfig, Role};
+use anyway_ntp::refclock::{RefclockConfig, RefclockKind};
 use anyway_ntp::server::{ServerState, kiss, reply};
 use anyway_ntp::source::ANSWER_WAIT_S;
 use anyway_ntp::time::{Interval, Timestamp};
@@ -150,7 +151,7 @@ fn run(
             last += ANSWER_WAIT_S;
         }
         if peers.ready(last)
-            && let Ok(u) = peers.update(last, false)
+            && let Ok(u) = peers.update(last, LargeStep::Refuse)
         {
             each(last, &u, peers);
         }
@@ -376,7 +377,7 @@ fn dead_servers_do_not_hold_up_the_others() {
                 peers.receive(id, &answer, ts(t + 0.002), t + 0.002);
             }
         }
-        if peers.ready(t) && peers.update(t, false).is_ok() {
+        if peers.ready(t) && peers.update(t, LargeStep::Refuse).is_ok() {
             gap = gap.max(t - last);
             last = t;
         }
@@ -422,7 +423,7 @@ fn a_pool_wholly_dead_is_resolved_again() {
             }
         }
         if peers.ready(t + ANSWER_WAIT_S) {
-            let _ = peers.update(t + ANSWER_WAIT_S, false);
+            let _ = peers.update(t + ANSWER_WAIT_S, LargeStep::Refuse);
         }
         t = (t + 10.0).min(peers.next_due_s().unwrap_or(t + 10.0).max(t + 0.001));
     }
@@ -430,6 +431,210 @@ fn a_pool_wholly_dead_is_resolved_again() {
     assert!(after < 2.0 * 3600.0, "{after} s");
     let tries = lookups.iter().filter(|l| **l > died).count();
     assert!(tries < 30, "{tries} lookups");
+}
+
+/// One reference clock and four servers, one round after another every
+/// 64 s for `rounds`: the reference `reference_s(t)` ahead of the local
+/// clock, server i `server_s(i, t)`, each way of the path given.
+fn with_reference(
+    rounds: u32,
+    reference_s: impl Fn(f64) -> Option<f64>,
+    server: impl Fn(usize, f64) -> (f64, f64, f64),
+    mut each: impl FnMut(
+        f64,
+        &Result<anyway_ntp::system::Update, anyway_ntp::system::NoUpdate>,
+        &Peers,
+        usize,
+    ),
+) {
+    let mut cfg = PeersConfig::default();
+    cfg.source.maxpoll = 6;
+    let mut peers = Peers::new(cfg, -20).unwrap();
+    let gnss = peers.add_refclock(RefclockConfig {
+        reference_id: ReferenceId::from_ascii("GNSS").unwrap(),
+        kind: RefclockKind::Time,
+        precision: -20,
+        interval_s: 16.0,
+        gated: false,
+    });
+    for i in 0..4 {
+        peers.add_server(addr(i + 1), 0.0);
+    }
+    let mut nonce = 1u64;
+    let mut t = 0.0;
+    while t < f64::from(rounds) * 64.0 {
+        for (id, _) in peers.due(t) {
+            nonce += 1;
+            let req = peers
+                .poll(id, t, Timestamp::from_bits(nonce * 0x9E37_79B9), ts(t))
+                .unwrap();
+            let (ahead, down, up) = server(id - 1, t);
+            let at = t + down;
+            let answer = reply(&req, ts(at + ahead), &state(1, at), ts(at + ahead)).unwrap();
+            peers.receive(id, &answer, ts(at + up), at + up);
+        }
+        if let Some(o) = reference_s(t) {
+            peers.refclock_sample(gnss, o, 1e-6, Leap::None, t);
+        }
+        let now = t + 0.2;
+        if peers.ready(now) {
+            let u = peers.update(now, LargeStep::Refuse);
+            each(now, &u, &peers, gnss);
+        }
+        t = (t + 2.0).min(peers.next_due_s().unwrap().max(t + 0.001));
+    }
+}
+
+#[test]
+fn servers_with_a_shared_asymmetry_do_not_outvote_a_reference_clock() {
+    let mut n = 0;
+    with_reference(
+        40,
+        |_| Some(0.0),
+        // 5 ms there, 65 ms back: every server seems 30 ms behind.
+        |_, _| (0.0, 0.005, 0.065),
+        |t, u, _, gnss| {
+            let Ok(u) = u else { return };
+            assert_eq!(u.system_peer, gnss, "at {t}");
+            assert_eq!(u.survivors, [gnss]);
+            assert!(u.steer_offset_s.unwrap().abs() < 1e-6, "{u:?}");
+            n += 1;
+        },
+    );
+    assert!(n > 100, "{n}");
+}
+
+#[test]
+fn servers_that_agree_cast_doubt_on_a_reference_clock_until_it_is_right() {
+    let (mut doubted, mut back) = (false, false);
+    with_reference(
+        80,
+        |t| {
+            Some(if (1000.0..3000.0).contains(&t) {
+                0.5
+            } else {
+                0.0
+            })
+        },
+        |_, _| (0.0, 0.005, 0.005),
+        |t, u, p, gnss| {
+            let usable = p.refclock_usable(gnss, t);
+            if (1200.0..3000.0).contains(&t) {
+                assert!(!usable, "at {t}");
+                doubted = true;
+                if let Ok(u) = u {
+                    assert_ne!(u.system_peer, gnss);
+                    assert!(u.offset_s.abs() < 0.01, "{u:?}");
+                }
+            } else if t > 3300.0 {
+                assert!(usable, "at {t}");
+                back = true;
+            }
+        },
+    );
+    assert!(doubted && back);
+}
+
+#[test]
+fn one_lying_server_casts_no_doubt() {
+    with_reference(
+        40,
+        |_| Some(0.0),
+        |i, _| (if i == 0 { 0.5 } else { 0.0 }, 0.005, 0.005),
+        |t, _, p, gnss| assert!(p.refclock_usable(gnss, t), "at {t}"),
+    );
+    // Nor one that is the only one to answer usefully.
+    with_reference(
+        40,
+        |_| Some(0.0),
+        // The others are too far to be candidates (over MAXDIST).
+        |i, _| {
+            if i == 0 {
+                (0.5, 0.005, 0.005)
+            } else {
+                (0.0, 2.0, 2.0)
+            }
+        },
+        |t, _, p, gnss| assert!(p.refclock_usable(gnss, t), "at {t}"),
+    );
+}
+
+/// A server that was good for hours starts to lie, inside what its filter
+/// allows: its lying samples are a little slower, so the filter goes on
+/// giving its old good one.
+#[test]
+fn a_server_that_turns_does_not_move_the_clock_by_its_newest_sample() {
+    let mut worst = 0.0f64;
+    with_reference(
+        60,
+        |_| None,
+        |i, t| {
+            if i == 3 && t > 1800.0 {
+                (0.080, 0.0055, 0.0055)
+            } else {
+                (0.0, 0.005, 0.005)
+            }
+        },
+        |t, u, _, _| {
+            if let (true, Ok(u)) = (t > 1800.0, u) {
+                worst = worst.max(u.steer_offset_s.map_or(0.0, f64::abs));
+            }
+        },
+    );
+    assert!(worst < 0.002, "the clock would be moved by {worst} s");
+}
+
+#[test]
+fn a_large_step_needs_three_servers_that_agree() {
+    let run = |liars: usize, large: LargeStep| {
+        let mut peers = Peers::new(PeersConfig::default(), -20).unwrap();
+        for i in 0..liars {
+            peers.add_server(addr(i as u8 + 1), 0.0);
+        }
+        let mut nonce = 1u64;
+        for k in 0..8 {
+            let t = f64::from(k) * 2.0;
+            for (id, _) in peers.due(t) {
+                nonce += 1;
+                let req = peers
+                    .poll(id, t, Timestamp::from_bits(nonce * 0x9E37_79B9), ts(t))
+                    .unwrap();
+                let far = ts(t + 0.001 + 5000.0);
+                let answer = reply(&req, far, &state(1, t + 5000.0), far).unwrap();
+                peers.receive(id, &answer, ts(t + 0.002), t + 0.002);
+            }
+        }
+        peers.update(14.1, large)
+    };
+    let agreed = LargeStep::Agreed {
+        servers: 3,
+        refclock: false,
+    };
+    for n in [1, 2] {
+        let r = run(n, agreed);
+        assert!(
+            matches!(r, Err(anyway_ntp::system::NoUpdate::Panic(_))),
+            "{r:?}"
+        );
+    }
+    assert!(run(3, agreed).is_ok());
+    assert!(run(1, LargeStep::Allow).is_ok());
+    assert!(run(4, LargeStep::Refuse).is_err());
+}
+
+#[test]
+fn the_same_server_twice_has_one_voice() {
+    let mut peers = Peers::new(PeersConfig::default(), -20).unwrap();
+    let a = peers.add_server(addr(1), 0.0);
+    assert_eq!(peers.add_server(addr(1), 0.0), a);
+    let mapped: SocketAddr = "[::ffff:192.0.2.1]:123".parse().unwrap();
+    assert_eq!(peers.add_server(mapped, 0.0), a);
+    let pool = peers.add_pool("pool.example.com", 4);
+    let added = peers.resolved(pool, &[addr(1).ip(), addr(2).ip()], 0.0);
+    assert_eq!(added.len(), 1);
+    let other = peers.add_pool("other.example.com", 4);
+    assert!(peers.resolved(other, &[addr(2).ip()], 0.0).is_empty());
+    assert_eq!(peers.report(0.0).len(), 2);
 }
 
 /// One server a switch away: 30 µs there and back at best, and now and
@@ -452,10 +657,93 @@ fn a_late_wakeup_on_a_quiet_lan_still_steers() {
             let answer = reply(&req, ts(at), &state(1, at), ts(at)).unwrap();
             peers.receive(id, &answer, ts(at + way), at + way);
         }
-        if let Ok(u) = peers.update(t + 0.001, false) {
+        if let Ok(u) = peers.update(t + 0.001, LargeStep::Refuse) {
             updates += 1;
             assert!(u.steer_offset_s.is_some(), "{u:?}");
         }
     }
     assert!(updates > 40, "{updates}");
+}
+
+/// Asks every server due at `t`, each at stratum `stratum(id)`, `rate(id,
+/// t)` saying whether it answers with a RATE kiss for a poll of 13.
+fn round(
+    peers: &mut Peers,
+    t: f64,
+    nonce: &mut u64,
+    stratum: impl Fn(usize) -> u8,
+    rate: impl Fn(usize, f64) -> bool,
+) {
+    for (id, _) in peers.due(t) {
+        *nonce += 1;
+        let bits = nonce.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let req = peers.poll(id, t, Timestamp::from_bits(bits), ts(t));
+        let Some(req) = req else { continue };
+        let mut answer = reply(&req, ts(t + 0.001), &state(stratum(id), t), ts(t + 0.001)).unwrap();
+        if rate(id, t) {
+            answer.header.stratum = 0;
+            answer.header.leap = Leap::Unknown;
+            answer.header.reference_id = ReferenceId::from_ascii("RATE").unwrap();
+            answer.header.poll = 13;
+        }
+        peers.receive(id, &answer, ts(t + 0.002), t + 0.002);
+    }
+}
+
+/// The only stratum 1 server asks for a poll of over two hours: the other
+/// three go on giving updates at theirs.
+#[test]
+fn a_rate_kiss_from_the_system_peer_does_not_slow_the_updates() {
+    let mut peers = Peers::new(PeersConfig::default(), -20).unwrap();
+    for i in 0..4 {
+        peers.add_server(addr(i + 1), 0.0);
+    }
+    let (mut nonce, mut last, mut widest) = (1u64, None::<f64>, 0.0f64);
+    let kissed = std::cell::Cell::new(false);
+    for k in 0..60_000u32 {
+        let t = f64::from(k);
+        round(
+            &mut peers,
+            t,
+            &mut nonce,
+            |id| if id == 0 { 1 } else { 2 },
+            |id, t| id == 0 && t > 3000.0 && !kissed.replace(true),
+        );
+        let now = t + ANSWER_WAIT_S;
+        if peers.ready(now) && peers.update(now, LargeStep::Refuse).is_ok() {
+            if t > 3000.0 {
+                widest = widest.max(t - last.unwrap());
+            }
+            last = Some(t);
+        }
+    }
+    assert!(kissed.get());
+    // A poll and a half where a longer one begins.
+    assert!(widest <= 1536.0, "{widest} s without an update");
+}
+
+/// Two machines that start in the same second.
+#[test]
+fn machines_that_start_together_do_not_ask_in_step() {
+    let asked = |shift_s: f64| {
+        let mut peers = Peers::new(PeersConfig::default(), -20).unwrap();
+        peers.shift_grid(shift_s);
+        peers.add_server(addr(1), 0.0);
+        let (mut nonce, mut at) = (1u64, Vec::new());
+        for k in 0..20_000u32 {
+            let t = f64::from(k);
+            if !peers.due(t).is_empty() {
+                at.push(t);
+            }
+            round(&mut peers, t, &mut nonce, |_| 1, |_, _| false);
+            let _ = peers.update(t + ANSWER_WAIT_S, LargeStep::Refuse);
+        }
+        at
+    };
+    let (a, b) = (asked(0.0), asked(733.0));
+    assert_eq!((a[0], b[0]), (0.0, 0.0), "the first at once");
+    let near = |t: &f64| b.iter().any(|u| (t - u).abs() < 5.0);
+    let late: Vec<_> = a.iter().filter(|t| **t > 200.0).collect();
+    assert!(late.len() > 15);
+    assert!(!late.iter().any(|t| near(t)), "in step: {a:?} {b:?}");
 }

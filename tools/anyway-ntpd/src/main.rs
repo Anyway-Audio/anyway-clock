@@ -5,10 +5,13 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyway_ntpd::config::{Config, DEFAULT_CONTROL};
 use anyway_ntpd::control::{self, Made, OfferRequest, Request};
 use anyway_ntpd::daemon::Daemon;
+use nix::sys::signal::{SigSet, Signal};
 
 const USAGE: &str = "\
 anyway-ntpd: Anyway's NTP server and client
@@ -35,6 +38,22 @@ fn value(args: &[String], flag: &str) -> Option<String> {
     args.iter()
         .position(|a| a == flag)
         .and_then(|i| args.get(i + 1).cloned())
+}
+
+/// A flag that SIGTERM or SIGINT sets.
+fn on_signal() -> nix::Result<Arc<AtomicBool>> {
+    let mut set = SigSet::empty();
+    set.add(Signal::SIGTERM);
+    set.add(Signal::SIGINT);
+    set.thread_block()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    std::thread::spawn(move || {
+        if set.wait().is_ok() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    });
+    Ok(stop)
 }
 
 fn offer(args: &[String]) -> Result<OfferRequest, String> {
@@ -73,11 +92,25 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            // systemd stops it with SIGTERM: the clock is then left at a
+            // frequency it can run on. Blocked before any thread starts, so
+            // that every one has it blocked, and only the waiter takes it.
+            let stop = match on_signal() {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("anyway-ntpd: signals: {e}");
+                    return ExitCode::from(1);
+                }
+            };
             match Daemon::bind(&cfg) {
                 Ok(d) => {
                     eprintln!("anyway-ntpd: answering on {:?}", d.local_addrs());
-                    d.spawn().wait();
-                    ExitCode::from(1)
+                    d.spawn().wait(&stop);
+                    if stop.load(Ordering::Relaxed) {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
                 }
                 Err(e) => {
                     eprintln!("anyway-ntpd: {e}");

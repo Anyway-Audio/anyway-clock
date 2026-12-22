@@ -178,6 +178,8 @@ pub struct Source {
     burst_s: f64,
     /// Polls (a burst is one) since the last good answer.
     silent: u32,
+    /// The shortest poll since a RATE kiss: it is not gone below again.
+    rate_floor: i8,
     vars: Option<ServerVars>,
     precision: i8,
     stats: SourceStats,
@@ -206,6 +208,7 @@ impl Source {
             grid_s: now_s,
             burst_s: f64::NEG_INFINITY,
             silent: 0,
+            rate_floor: i8::MIN,
             vars: None,
             precision,
             stats: SourceStats::default(),
@@ -274,7 +277,7 @@ impl Source {
                 if self.filter.estimate().is_some() || self.filter.valid() > 0 {
                     self.filter.clear();
                 }
-                if self.cfg.iburst && first {
+                if self.cfg.iburst && first && self.rate_floor == i8::MIN {
                     self.burst_left = BCOUNT - 1;
                     self.burst_s = now_s;
                 }
@@ -326,6 +329,7 @@ impl Source {
                         self.stats.rate_kisses += 1;
                         let asked = packet.header.poll.clamp(MINPOLL, RATE_MAX_POLL);
                         self.poll = (self.poll + 1).max(asked).min(RATE_MAX_POLL);
+                        self.rate_floor = self.poll;
                         self.burst_left = 0;
                         // Never sooner than it asked for.
                         self.next_s = now_s + self.next_poll_in(now_s);
@@ -357,6 +361,7 @@ impl Source {
             // It answers again after all: a burst fills its empty filter,
             // which would take hours at long polls.
             if self.cfg.iburst
+                && self.rate_floor == i8::MIN
                 && self.burst_left == 0
                 && self.filter.valid() == 0
                 && now_s - self.burst_s >= BURST_REST_S
@@ -366,7 +371,10 @@ impl Source {
                 self.next_s = now_s + BURST_SPACING_S;
             }
             // Back to the configured range after a back-off.
-            self.poll = self.poll.clamp(self.cfg.minpoll, self.cfg.maxpoll);
+            self.poll = self
+                .poll
+                .clamp(self.cfg.minpoll, self.cfg.maxpoll)
+                .max(self.rate_floor);
         }
         self.vars = Some(ServerVars {
             leap: r.leap,
@@ -394,16 +402,19 @@ impl Source {
     }
 
     /// One step longer, up to `maxpoll` (the system process asks when the
-    /// clock is steady). Not while a RATE kiss holds it higher.
+    /// clock is steady). Not while a RATE kiss holds it higher, nor while it
+    /// does not answer: a reference clock may keep the clock steady, and
+    /// the server is to be heard soon after it is back. (Its own back-off
+    /// is [`UNREACH`].)
     pub fn poll_up(&mut self) {
-        if self.poll < self.cfg.maxpoll {
+        if self.poll < self.cfg.maxpoll && self.reach != 0 {
             self.poll += 1;
         }
     }
 
     /// One step shorter, down to `minpoll`.
     pub fn poll_down(&mut self) {
-        if self.poll > self.cfg.minpoll && self.poll <= self.cfg.maxpoll {
+        if self.poll > self.cfg.minpoll.max(self.rate_floor) && self.poll <= self.cfg.maxpoll {
             self.poll -= 1;
         }
     }
@@ -414,8 +425,11 @@ impl Source {
     /// `now_s`, or, not to be rate-limited, [`BURST_REST_S`] after the last
     /// burst started, but in one shortest poll at the latest.
     pub fn reset(&mut self, now_s: f64) {
-        let rested = self.burst_s + BURST_REST_S;
-        self.next_s = now_s.max(rested.min(now_s + log2_seconds(self.cfg.minpoll)));
+        // A server that asked for slower polls is not asked sooner.
+        if self.rate_floor == i8::MIN {
+            let rested = self.burst_s + BURST_REST_S;
+            self.next_s = now_s.max(rested.min(now_s + log2_seconds(self.cfg.minpoll)));
+        }
         self.silent = 0;
         self.filter.clear();
         self.outstanding = None;
@@ -423,13 +437,43 @@ impl Source {
         self.unreach = 0;
         self.burst_left = 0;
         self.vars = None;
-        self.poll = self.cfg.minpoll;
+        self.poll = self.cfg.minpoll.max(self.rate_floor);
+    }
+
+    /// Makes its next request due at `now_s`, if that is not sooner than a
+    /// server may be asked: a shortest poll ([`MINPOLL`]) after the last,
+    /// and never against a RATE kiss.
+    pub fn ask_now(&mut self, now_s: f64) {
+        if self.rate_floor == i8::MIN && self.burst_left == 0 {
+            let soonest = now_s.max(self.asked_s + log2_seconds(MINPOLL));
+            self.next_s = self.next_s.min(soonest);
+        }
     }
 
     /// Polls in a row without an answer since the register emptied (up
     /// to [`UNREACH`]).
     pub fn unreachable_polls(&self) -> u32 {
         self.unreach
+    }
+
+    /// Puts the request due at `now_s` off by a poll: it could not be made.
+    pub fn postpone(&mut self, now_s: f64) {
+        self.next_s = now_s + self.next_poll_in(now_s);
+    }
+
+    /// The root distance at `now_s` of the newest sample by itself: what
+    /// the server says of its clock, half the sample's own delay, and its
+    /// own dispersion, without the filter's older stages. The true offset
+    /// is within it, if the server is right about itself.
+    pub fn newest_distance_s(&self, now_s: f64) -> Option<f64> {
+        let (n, v) = (self.filter.newest()?, self.vars?);
+        Some(
+            v.root_delay_s / 2.0
+                + v.root_dispersion_s
+                + n.delay_s / 2.0
+                + n.dispersion_s
+                + PHI * (now_s - n.at_s).max(0.0),
+        )
     }
 
     /// Whether it is silent: [`SILENT_POLLS`] polls and the wait for the
@@ -548,6 +592,9 @@ pub enum Unfit {
     Distance(f64),
     /// The server is synchronised to this machine.
     Loop,
+    /// A reference clock that NTP contradicts
+    /// ([`crate::peers::REFCLOCK_LIMIT_S`]).
+    Doubted,
 }
 
 #[cfg(test)]
@@ -766,6 +813,30 @@ mod tests {
             s.next_s() - back
         );
         assert!(s.root_distance_s(s.next_s()).unwrap() < 1.0);
+    }
+
+    #[test]
+    fn a_rate_kiss_is_kept_to() {
+        let mut s = Source::new(SourceConfig::default(), -20, 0.0).unwrap();
+        let mut t = 0.0;
+        for _ in 0..10 {
+            exchange(&mut s, t, 0.0, 0.001, &state());
+            t = s.next_s();
+        }
+        let mut req = ask(&mut s, t).unwrap();
+        req.header.poll = 8;
+        let kiss = crate::server::kiss(&req, ReferenceId(*b"RATE")).unwrap();
+        assert!(matches!(s.receive(&kiss, ts(t), t), Received::Slowed(8)));
+        let next = s.next_s();
+        assert!((256.0..512.0).contains(&(next - t)), "{}", next - t);
+        for _ in 0..5 {
+            s.poll_down();
+        }
+        s.reset(t + 1.0);
+        assert_eq!((s.poll_exponent(), s.next_s()), (8, next));
+        // No burst either, though the reset left it unreachable.
+        exchange(&mut s, next, 0.0, 0.001, &state());
+        assert!((256.0..512.0).contains(&(s.next_s() - next)));
     }
 
     #[test]

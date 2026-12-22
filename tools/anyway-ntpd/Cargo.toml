@@ -20,7 +20,7 @@ anyway-ntp = { path = "../../crates/anyway-ntp" }
 # it is released.
 anyway-clock-discipline = { git = "https://github.com/Anyway-Audio/anyway-base", rev = "c341524bace6d85eda0bcdf81d6da52bc8f5d3b5" }
 getrandom = "0.4.4"
-nix = { version = "0.32.0", features = ["fs", "socket", "uio", "net", "time"] }
+nix = { version = "0.32.0", features = ["fs", "net", "signal", "socket", "time", "uio"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 toml = "1.2.3"

@@ -393,8 +393,8 @@ was ever past the root distance served:
 
 | Steered on | Servo, and the interval it is told | LAN | Internet | Public pool |
 |---|---|---|---|---|
-| newest | Kalman, the poll (the daemon) | 0.079 (0.093) | 0.34 (0.38) | 0.54 (0.62) |
-| newest | PI, the poll | 0.14 (0.17) | 0.36 (0.39) | 1.4 (1.5) |
+| newest | Kalman, the poll (the daemon) | 0.079 (0.093) | 0.34 (0.38) | 0.54 (0.63) |
+| newest | PI, the poll | 0.14 (0.17) | 0.35 (0.39) | 1.4 (1.5) |
 | filter, paced as the daemon does | Kalman, 1 poll | 5.3 (11) | 2.9 (18) | 0.76 (0.94) |
 | filter, paced as the daemon does | Kalman, 4 polls | 2.5 (5.7) | 2.9 (8.4) | 0.73 (1.4) |
 | filter, paced as the daemon does | Kalman, 8 polls | 2.8 (9.8) | 1.9 (2.9) | 0.61 (0.69) |
@@ -415,9 +415,11 @@ noise. So the departure earns its place on quiet paths, which is where
 Clock's are, and costs little on noisy ones with the servo the daemon
 uses. The rows told one poll show the mistuning, not the clause.
 
-The second departure shows with a falseticker at 16 s polls: the worst
-seed is 0.07 ms with it and 0.17 without. Elsewhere it makes no
-difference.
+The second departure makes no difference to the error any more: with a
+falseticker at 16 s polls the worst seed is 0.07 ms with it and without
+(0.17 without before the newest samples went through selection
+themselves). What it still does is let a source count at the start when
+its first sample had the least delay.
 
 These are simulations; the bench has measured neither. They say nothing
 against RFC 5905's rule with RFC 5905's own discipline, which was not
@@ -447,11 +449,12 @@ that changes later, and for a first burst that misled it (a noise told a
 hundred times too large is unlearnt; at first it was not).
 
 On the other client's trace the new servo is worse: 0.53 ms RMS against
-0.31. That client looked steady because it threw out 10 of 25 readings,
-and what it kept happened to give the right frequency. With the same
-readings in random orders the old servo's median is 3.8 ms and the new
-one's 0.45, and the new one is better in 97 % of them; the order it was
-given is among the old one's luckiest 2 %.
+0.31. The old one had a lucky start: its first five readings gave it
+nearly the right frequency, and then it threw out 10 of the 25. With the
+same readings in random orders the new one is better in 97 % (median
+0.45 ms against 3.8); with the first five kept and the rest shuffled, in
+42 % only, though its bad cases are milder. So it buys safety from a bad
+start, not better steering after a good one.
 
 "Locked" allows for the noise, but never further than 5 ms from the
 servers: fed the first client's offsets and jitters, it says "locked" at
@@ -469,7 +472,9 @@ its servers were too quiet. Both are tested now
 showed a second fault. Sources drift out of step (a burst, a RATE kiss, a
 pool member added later), and then one new sample is combined with
 others from before the clock was last moved. All sources are now asked on
-one grid of time, and only samples of the round itself steer.
+one grid of time, and only samples of the round itself steer. The
+grid starts at a random moment within the longest poll, so that machines
+that start together after a power cut do not go on asking in step.
 
 Every figure given here before for polls of 256 s and more had one or
 both faults in it. So had the comparison of the servos: PI looked better
@@ -485,8 +490,8 @@ seeds, median RMS in ms.
 | 16 s | 0.003 | 0.004 | 0.12 | 0.26 | 0.20 | 1.1 |
 | 64 s | 0.006 | 0.006 | 0.15 | 0.34 | 0.33 | 1.5 |
 | 128 s | 0.009 | 0.009 | 0.18 | 0.33 | 0.43 | 1.4 |
-| 256 s | 0.015 | 0.019 | 0.22 | 0.33 | 0.57 | 1.4 |
-| 512 s | 0.030 | 0.052 | 0.29 | 0.35 | 0.71 | 1.5 |
+| 256 s | 0.014 | 0.019 | 0.22 | 0.33 | 0.57 | 1.4 |
+| 512 s | 0.030 | 0.052 | 0.29 | 0.35 | 0.72 | 1.5 |
 | 1024 s | 0.077 | 0.14 | 0.35 | 0.36 | 1.0 | 1.5 |
 
 Kalman is as good as PI or better on every path and at every poll (they
@@ -497,34 +502,171 @@ With the poll adapting from 64 s up to maxpoll, as the daemon runs:
 
 | maxpoll | LAN, Kalman | LAN, PI | Internet, Kalman | Internet, PI | Pool, Kalman | Pool, PI |
 |---|---|---|---|---|---|---|
-| 10 (1024 s, the default) | 0.079 | 0.14 | 0.34 | 0.36 | 1.0 | 1.5 |
+| 10 (1024 s, the default) | 0.079 | 0.14 | 0.34 | 0.35 | 1.0 | 1.5 |
 | 9 (512 s) | 0.031 | 0.051 | 0.28 | 0.33 | 0.70 | 1.4 |
 | 8 (256 s) | 0.014 | 0.020 | 0.21 | 0.33 | 0.54 | 1.4 |
 
 A maxpoll of 8 gives a fifth of the error of 10 on the LAN and six
 tenths of it or less on the others (question 4; the bench decides).
 
-### Before the system clock is steered
+### Steering the system clock
 
-The daemon refuses `steer = "system"` for now. A review of the whole
-client found what has to be right first:
+`steer = "system"` is for the bench only until bench run B2 has passed,
+and is refused unless `bench_steer_system = true` stands beside it. (B2:
+24 hours on a Raspberry Pi that nothing else relies on, against a card's
+clock kept by PTP: one step, at the start; the root distance stated never
+under the error measured.) A review
+of the whole client listed what had to be right first; this is how each
+is done.
 
-1. A granted reference clock is trusted for the time (the project
-   manager's ruling). NTP sources only check it: past a stated limit
-   (100 ms, as Clock's sanity check) it is doubted and withdrawn. It is
-   never averaged with them, nor outvoted by servers that share one
-   asymmetry.
-2. A first step of more than PANICT needs three agreeing sources, or an
-   explicit setting.
-3. A survivor's newest sample counts only inside the interval selection
-   agreed on.
-4. A grant that ends or is revoked withdraws the state served at once.
-5. The clock is taken over only when every socket is bound and no other
-   program steers it, and is left at a sane frequency.
-6. A loop is noticed on a wildcard address too, and a server listed twice
-   counts once.
-7. A RATE kiss holds, a clock that cannot be read does not spin, an
-   answer has a size limit, and leap seconds come from the leap table.
+- **A reference clock is trusted for the time** (the project manager's
+  ruling). While one is usable (granted, fresh, not doubted) the clock
+  follows it alone. Servers only check it: when at least two, a
+  majority, agree on a time more than 100 ms from it, and further than
+  both distances allow, it is doubted, as Clock's own sanity check does
+  (`ntp_limit_ms`, `ntp_min_sources`). It is trusted again within 50 ms.
+  One server alone can never cast doubt, nor can a delay the servers
+  share outvote the reference.
+- **A first step of more than 1000 s** needs three servers that agree, or
+  a reference clock once the servers have had their say; `first_step_any
+  = true` lifts that. With no server configured a granted GNSS clock does
+  it alone and at once. With servers, its step waits until the first
+  bursts of all of them are in, or, for those that do not answer, 120 s
+  from the start (`SERVERS_FIRST_S`: a burst takes 14 s, a name is looked
+  up again after 60): a Pi with no battery clock and no network must
+  still start. If two servers contradict the receiver, it is doubted and
+  does not set the clock. The log says so in capitals, with the size of
+  the step and both dates. A time before the program's own build (less a
+  day) is refused from anyone, which also catches a receiver whose week
+  number has rolled over.
+- **A reference clock's step can be undone.** If the servers come later
+  and contradict it, two of them can set the clock back to within 1000 s
+  of where it was; any other date still takes three. One server alone
+  that contradicts it changes nothing, before or after.
+- **Newest samples go through selection too**, each with the distance of
+  the sample alone. A server that was good and starts to lie is left out
+  at its first sample; in the test it would have moved the clock by
+  milliseconds each round. If no majority agrees so, the samples are held
+  to the interval the filters agreed on and their median is taken.
+- **The state served ends with what it rests on**: a grant revoked, at
+  once; one run out, a doubt, or a silent reference clock, at the next
+  pass (10 ms). The servers are then asked at once, not at their next
+  poll, which could be 1024 s away.
+- **The clock is taken over last**, when every socket is bound, and only
+  if no other program steers it: chronyd, ntpd, timesyncd, phc2sys,
+  `ptp4l -S`, `anyway phc sys`, `anyway ptp sys` or another
+  `anyway-ntpd` that may set the clock (Anyway Base's `steerers`). If
+  `/proc` hides processes, or in a container, it cannot know, and
+  refuses. It looks again right after and once a minute: when another
+  has started, the daemon stops and leaves the clock as the other has set
+  it. The look is by name, so a renamed program is missed; the drop-in's
+  `Conflicts=` keeps the usual ones away as well. On SIGTERM or SIGINT the clock is left at the
+  frequency learnt, without the part that was steering an offset out,
+  or, with fewer than eight readings, at the one it had. A crash or
+  SIGKILL leaves the last one set.
+- **Loops and doubles**: on a wildcard address, every address of the
+  machine counts as its own. The same address and port is one source,
+  however often it is listed or in however many pools.
+- **RATE holds**: the poll is not shortened below it, no burst is sent,
+  and a reset does not bring the next request forward.
+- **Nothing spins**: a request that cannot be sent waits for the next
+  poll, clocks that cannot be read are tried once a second, and one
+  request's socket is read 16 datagrams a pass, 64 in all.
+- **Leap seconds** come from the leap table while it has not expired.
+  Without one, a reference clock or three servers must announce it.
+
+Never run yet by anyone: `SystemClock::take_over` from this daemon. The
+tests stand a virtual clock in for it.
+
+Two things in the kernel it leaves alone, for now:
+
+- **The tick.** chronyd moves the clock with the kernel's tick as well as
+  its frequency; this daemon only ever writes the frequency (held to
+  500 ppm). So the tick stays as it was found, and there is nothing to
+  put back; the frequency left at the end goes with it.
+- **`STA_UNSYNC`.** The kernel copies the time to the RTC only while this
+  bit is clear, and `timedatectl` reads "synchronized" from it. The
+  daemon neither sets nor clears it, so after chronyd it may say
+  "synchronized" on chronyd's word until the kernel's own error estimate
+  runs out, and it does not count as evidence in B2. To be right, the
+  daemon has to state its errors to the kernel with it, and set it when
+  it has no time: that comes before provisioning installs the daemon.
+
+### Bench run B2: the system clock, from servers only
+
+For a Raspberry Pi that nothing else relies on, attended for the first
+hour. No reference clock. Never run yet: every step here is a plan. The
+unit is started, never enabled, so **a reboot backs the run out**.
+
+What it is measured against: the card's clock, kept on a grandmaster's
+time by a ptp4l with hardware timestamps, follower only (it may run
+beside the daemon; phc2sys may not, and must be stopped). The daemon
+does not see it.
+
+1. **Record what is there** (`adjtimex` is a Debian package):
+   ```
+   mkdir -p ~/b2 && cd ~/b2
+   systemctl is-active chrony systemd-timesyncd phc2sys | tee units.txt
+   sudo adjtimex --print | tee adjtimex.before    # tick, frequency, status
+   chronyc tracking | tee chrony.before
+   ```
+   Go on only with chrony within a few milliseconds of the card
+   (`sudo phc_ctl eth0 cmp`; the card is on TAI, 37 s ahead).
+2. **Install**: the program in `/usr/local/bin`, the sysusers file, the
+   unit, and `anyway-ntpd-steer.conf` as
+   `/etc/systemd/system/anyway-ntpd.service.d/steer.conf`; then
+   `/etc/anyway-ntpd/ntpd.toml`:
+   ```
+   [client]
+   servers = ["SERVER 1", "SERVER 2", "SERVER 3", "SERVER 4"]
+   steer = "system"
+   bench_steer_system = true
+   ```
+   Nothing under `listen`: it serves nobody.
+3. **A way back that needs nobody**, before the start:
+   ```
+   sudo systemd-run --on-active=26h --unit=b2-end /bin/sh -c \
+     'systemctl stop anyway-ntpd; systemctl start chrony'
+   ```
+4. **Start** (this stops chrony, by `Conflicts=`), and log, in a root
+   shell:
+   ```
+   systemctl daemon-reload && systemctl start anyway-ntpd
+   nohup sh -c 'while sleep 10; do date -u "+== %s"; phc_ctl eth0 cmp
+     anyway-ntpd tracking; done' > b2.log 2>&1 &
+   ```
+5. **Stop the run at once** (step 8) if any of these is seen:
+   - a step after the first, or a first step of more than a second;
+   - from minute 15 on, more than 20 ms between the system and the card;
+   - an error, at any time, larger than `root_delay_s / 2 +
+     root_dispersion_s + 15e-6 x ago_s` of the last update;
+   - a frequency beyond 100 ppm from the one recorded, from minute 15 on;
+   - the daemon ending by itself.
+6. **While attended**, from minute 30, each followed by five quiet
+   minutes:
+   - `sudo systemctl restart anyway-ntpd`: no step, and the log gives the
+     frequency left;
+   - `sudo systemctl kill -s KILL anyway-ntpd`: back after 30 s, no step;
+   - `sudo systemctl start chrony`: systemd stops the daemon. Then start
+     the daemon again: chrony stops;
+   - `sudo chronyd -f /etc/chrony/chrony.conf` by hand, outside its unit:
+     within 60 s the daemon says so and stops, and is refused every 30 s
+     until that chronyd is killed.
+7. **After 24 hours it passes** with one step at most, at the start; the
+   root distance never under the error measured; the error against the
+   card no worse than 5 ms in 99 % of the looks after the first hour
+   (public servers; a LAN server: 1 ms); and none of step 5's.
+8. **Back out**, at any time:
+   ```
+   sudo systemctl stop anyway-ntpd b2-end.timer
+   sudo rm -r /etc/systemd/system/anyway-ntpd.service.d
+   sudo systemctl daemon-reload
+   sudo adjtimex --tick TICK --frequency FREQUENCY   # from adjtimex.before
+   sudo systemctl start chrony && chronyc waitsync 30 0.01
+   ```
+   If the date itself is wrong: `sudo chronyc makestep` after that. If
+   the machine cannot be reached, a power cycle does all of it but the
+   removed files.
 
 ### Time and trust in the client
 
@@ -551,11 +693,11 @@ client found what has to be right first:
 `anyway-ntpd`:
 
 - `[client]` and `[[refclock]]` in the settings file. The client steers
-  a virtual clock. With `steer = "system"`, refused for now, each update
-  is offered to the server. Names are looked up on threads of their own.
+  a virtual clock. With `steer = "system"` (bench only for now) each
+  update is offered to the server. Names are looked up on threads of their own.
 - `discipline`: the update goes to Stream's `SysSync` with
   `SysConfig::ntp` as a reading of `Method::Ntp`; a step resets every
-  source and the system (s11.2.3). A step to before 2026-12-01 is
+  source and the system (s11.2.3). A step to before the program was built is
   refused (RFC 8633 s5.2). The leap second is armed through
   `SystemClock::set_leap` when the system clock is steered.
 - `anyway-clock-discipline` comes from Anyway Base at a pinned

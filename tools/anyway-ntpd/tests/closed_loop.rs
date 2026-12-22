@@ -23,7 +23,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use anyway_clock_discipline::ServoKind;
 use anyway_ntp::packet::{Leap, ReferenceId};
-use anyway_ntp::peers::{Peers, PeersConfig, SteerOn};
+use anyway_ntp::peers::{LargeStep, Peers, PeersConfig, SteerOn};
 use anyway_ntp::server::{ServerState, reply};
 use anyway_ntp::source::ANSWER_WAIT_S;
 use anyway_ntp::system::effective_leap;
@@ -209,7 +209,7 @@ fn run(sc: &Scenario, seed: u64, how: Loop) -> Figures {
     macro_rules! take_update {
         () => {{
             let back = clock.t;
-            if let Ok(u) = peers.update(back, false) {
+            if let Ok(u) = peers.update(back, LargeStep::Refuse) {
                 updates += 1;
                 let poll_s = peers
                     .report(back)

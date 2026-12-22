@@ -213,3 +213,29 @@ fn a_gated_reference_clock_counts_only_while_granted() {
     }));
     assert_eq!(bad["ok"], false);
 }
+
+/// One server, 5000 s from the clock: it may not set any date by itself,
+/// unless the settings say so.
+#[test]
+fn one_server_may_ask_for_a_large_first_step_only_if_told_so() {
+    let run = |extra: &str| {
+        let a = server();
+        let clock = VirtualClock::new(-5000.0);
+        let c = start(
+            &format!(
+                "[client]\nservers = [\"{}\"]\nminpoll = 4\n{extra}",
+                a.addrs[0]
+            ),
+            Some(clock.clone()),
+        );
+        let stepped = wait_for(Duration::from_secs(45), || {
+            !clock.0.lock().unwrap().steps.is_empty()
+        });
+        (stepped, c.ask(&Request::Tracking)["last_miss"].clone())
+    };
+    let told = std::thread::spawn(move || run("first_step_any = true\n"));
+    let (stepped, miss) = run("");
+    assert!(!stepped);
+    assert!(miss.as_str().unwrap().starts_with("Panic"), "{miss}");
+    assert!(told.join().unwrap().0);
+}

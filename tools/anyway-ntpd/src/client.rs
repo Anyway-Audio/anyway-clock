@@ -23,16 +23,18 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use anyway_ntp::leap::{effective_leap, near_month_end};
-use anyway_ntp::packet::{Leap, Packet};
-use anyway_ntp::peers::{Peers, PeersConfig};
+use anyway_clock_discipline::utc_offset::{self, LeapTable};
+use anyway_ntp::leap::{civil_date, effective_leap, near_month_end};
+use anyway_ntp::packet::{Leap, Packet, ReferenceId};
+use anyway_ntp::peers::{LargeStep, Origin, Peers, PeersConfig, REFCLOCK_CHECKERS};
 use anyway_ntp::server::ServerState;
 use anyway_ntp::service::{ClockReading, MAX_OFFER_S, Offer};
 use anyway_ntp::source::Received;
-use anyway_ntp::system::{NoUpdate, SystemConfig, Update, reference_id_of};
+use anyway_ntp::system::{NoUpdate, PANICT, SystemConfig, Update, reference_id_of};
 use anyway_ntp::time::{Timestamp, log2_seconds};
 use anyway_ntp::{PHI, PORT};
 
@@ -44,9 +46,68 @@ use crate::socket::StampedSocket;
 pub const ANSWER_TIMEOUT_S: f64 = anyway_ntp::source::ANSWER_WAIT_S;
 /// How often a name that did not resolve is tried again, s.
 pub const RETRY_RESOLVE_S: f64 = 60.0;
-/// Steps to before this time are refused (RFC 8633 section 5.2: not
-/// before the daemon was built): 2026-12-01 00:00:00 UTC.
-pub const NOT_BEFORE_UNIX_S: i64 = 1_796_083_200;
+/// When this program was built, Unix seconds (`build.rs`). A reference
+/// that says it is earlier than that is wrong, whoever it is.
+pub const BUILT_UNIX_S: i64 = built_unix_s(env!("ANYWAY_NTPD_BUILT_UNIX_S"));
+/// Allowed for a build machine whose clock was a little ahead, s.
+const BUILT_SLACK_S: i64 = 86_400;
+
+const fn built_unix_s(digits: &str) -> i64 {
+    let (b, mut i, mut n) = (digits.as_bytes(), 0, 0i64);
+    while i < b.len() {
+        assert!(b[i].is_ascii_digit());
+        n = n * 10 + (b[i] - b'0') as i64;
+        i += 1;
+    }
+    n
+}
+
+/// A Unix time as a date and time of day, UTC.
+fn date(unix_s: i64) -> String {
+    let (y, m, d) = civil_date(unix_s.div_euclid(86_400));
+    let t = unix_s.rem_euclid(86_400);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC",
+        t / 3600,
+        t / 60 % 60,
+        t % 60
+    )
+}
+
+/// What the log says of a step of `by_ns` that left the clock at
+/// `after_unix_s`, by `who`. One past PANICT cannot be overlooked.
+fn step_line(by_ns: i64, after_unix_s: i64, who: &str) -> String {
+    let by_s = by_ns as f64 * 1e-9;
+    if by_s.abs() > PANICT {
+        format!(
+            "*** THE CLOCK WAS SET, NOT ADJUSTED: {by_s:+.3} s ({:.1} days), from {} to {}, by {who} ***",
+            by_s / 86_400.0,
+            date(after_unix_s - by_s.round() as i64),
+            date(after_unix_s),
+        )
+    } else {
+        format!(
+            "the clock was stepped by {by_s:+.6} s, to {}, by {who}",
+            date(after_unix_s)
+        )
+    }
+}
+
+/// Servers that must agree on a first step past PANICT (1000 s).
+pub const LARGE_STEP_SERVERS: usize = 3;
+/// How long a reference clock's step past PANICT waits for the servers
+/// configured to answer, s, from the start. Their first burst takes 14 s; a
+/// network that comes up after this program, and a name looked up again
+/// after [`RETRY_RESOLVE_S`], fit in the rest.
+pub const SERVERS_FIRST_S: f64 = 120.0;
+/// Servers that must agree on a leap second when there is no table.
+pub const LEAP_SERVERS: usize = 3;
+/// How often this machine's addresses and the leap table are read again, s.
+const REFRESH_S: f64 = 300.0;
+/// Datagrams read from one request's socket in one pass, and in all: past
+/// that somebody is flooding it, and the request is given up.
+const MAX_READ_A_PASS: u32 = 16;
+const MAX_READ: u32 = 64;
 
 /// How often the state served is offered again, s: well inside its lease.
 pub const RENEW_S: f64 = 30.0;
@@ -72,6 +133,8 @@ struct Serving {
     made: ClockReading,
     until_s: f64,
     offered_s: f64,
+    /// The reference clock it rests on, if on one: it ends with its grant.
+    reference: Option<usize>,
 }
 
 /// Names being looked up: each on a thread of its own, since a lookup may
@@ -81,6 +144,8 @@ struct Lookups {
     rx: mpsc::Receiver<(Lookup, Vec<SocketAddr>)>,
     /// Pools being looked up.
     pools: Vec<usize>,
+    /// How many servers are.
+    servers: usize,
 }
 
 enum Lookup {
@@ -95,6 +160,7 @@ impl Lookups {
             tx,
             rx,
             pools: Vec::new(),
+            servers: 0,
         }
     }
 
@@ -115,6 +181,7 @@ struct Outstanding {
     socket: StampedSocket,
     to: SocketAddr,
     deadline_s: f64,
+    read: u32,
 }
 
 /// Counters.
@@ -159,12 +226,82 @@ pub struct ClientCore {
     next_miss_s: Option<f64>,
     poll_s: f64,
     serving: Option<Serving>,
+    /// When this client started.
+    started_s: f64,
+    /// The reference clock it is led by.
+    led_by: Option<usize>,
+    /// The reference clock that stepped the clock, and by how much, s.
+    set_by: Option<(usize, f64)>,
+    /// That step is being undone: how many servers must agree on it.
+    undo: Option<usize>,
     /// When this client last stepped its clock.
     stepped_s: f64,
     /// When each reference clock's last sample was read, by its id.
     last_sample_s: HashMap<usize, f64>,
     /// When the last grant taken was made, by the reference clock's id.
     last_grant_s: HashMap<usize, f64>,
+    /// The addresses served on, as configured.
+    listen: Vec<IpAddr>,
+    leaps: Option<LeapTable>,
+    refresh_s: f64,
+    /// The clock's frequency before this client steered it, ppb.
+    freq_before: f64,
+}
+
+/// The reference IDs a server synchronised to this machine would show: of
+/// its addresses, all of them where it listens on a wildcard.
+fn own_reference_ids(listen: &[IpAddr]) -> Vec<ReferenceId> {
+    let mut own: Vec<IpAddr> = listen
+        .iter()
+        .copied()
+        .filter(|a| !a.is_unspecified())
+        .collect();
+    let wild = |v4: bool| {
+        listen
+            .iter()
+            .any(|a| a.is_unspecified() && a.is_ipv4() == v4)
+    };
+    // (Not the loopback addresses, below: every machine has those, so a
+    // server that shows one follows a daemon of its own.)
+    if (wild(true) || wild(false))
+        && let Ok(all) = nix::ifaddrs::getifaddrs()
+    {
+        for a in all.filter_map(|i| i.address) {
+            if let Some(a) = a.as_sockaddr_in().filter(|_| wild(true)) {
+                own.push(IpAddr::V4(a.ip()));
+            }
+            if let Some(a) = a.as_sockaddr_in6().filter(|_| wild(false)) {
+                own.push(IpAddr::V6(a.ip()));
+            }
+        }
+    }
+    let mut ids: Vec<ReferenceId> = own
+        .into_iter()
+        .filter(|a| !a.to_canonical().is_loopback())
+        .map(reference_id_of)
+        .collect();
+    ids.dedup();
+    ids
+}
+
+fn read_leaps(path: &Path) -> Option<LeapTable> {
+    LeapTable::parse(&std::fs::read_to_string(path).ok()?)
+}
+
+/// The leap second to act on and to serve: the table's while it has not
+/// expired, whatever the sources say; without one, what a reference clock
+/// or [`LEAP_SERVERS`] servers announce. On the last day of a month only.
+fn leap_of(table: Option<&LeapTable>, u: &Update, reference: bool, unix_s: i64) -> Leap {
+    let said = match table.filter(|t| unix_s < t.expires_unix) {
+        Some(t) => match t.due(unix_s) {
+            utc_offset::Leap::Insert => Leap::Insert,
+            utc_offset::Leap::Delete => Leap::Delete,
+            utc_offset::Leap::None => Leap::None,
+        },
+        None if reference || u.survivors.len() >= LEAP_SERVERS => u.leap,
+        None => Leap::None,
+    };
+    effective_leap(said, unix_s)
 }
 
 impl Serving {
@@ -219,12 +356,10 @@ impl ClientCore {
             },
             precision,
         )?;
-        peers.set_own_reference_ids(
-            own.iter()
-                .filter(|a| !a.is_unspecified())
-                .map(|a| reference_id_of(*a))
-                .collect(),
-        );
+        peers.set_own_reference_ids(own_reference_ids(own));
+        // Anywhere in the longest poll.
+        let part = getrandom::u32().unwrap_or(0) as f64 / (1u64 << 32) as f64;
+        peers.shift_grid(part * log2_seconds(cfg.source.maxpoll));
         for p in &cfg.pools {
             peers.add_pool(p, cfg.pool_sources);
         }
@@ -235,11 +370,19 @@ impl ClientCore {
         let discipline = Discipline::new(cfg.servo, log2_seconds(cfg.source.minpoll), freq);
         let poll_s = log2_seconds(cfg.source.minpoll);
         Ok(ClientCore {
+            listen: own.to_vec(),
+            leaps: read_leaps(&cfg.leap_file),
+            refresh_s: now_s + REFRESH_S,
+            freq_before: freq,
             lookups: Lookups::new(),
             seen: now,
             next_miss_s: None,
             poll_s,
             serving: None,
+            started_s: now_s,
+            led_by: None,
+            set_by: None,
+            undo: None,
             stepped_s: f64::NEG_INFINITY,
             last_sample_s: HashMap::new(),
             last_grant_s: HashMap::new(),
@@ -279,6 +422,7 @@ impl ClientCore {
                 continue;
             }
             let (host, port) = split_host_port(&name);
+            self.lookups.servers += 1;
             self.lookups.start(Lookup::Server(name), host, port);
         }
         self.pending_names = still;
@@ -291,12 +435,15 @@ impl ClientCore {
         while let Ok((what, addrs)) = self.lookups.rx.try_recv() {
             match what {
                 // One source per configured server: its first address.
-                Lookup::Server(name) => match addrs.first() {
-                    Some(a) => {
-                        self.peers.add_server(*a, now_s);
+                Lookup::Server(name) => {
+                    self.lookups.servers -= 1;
+                    match addrs.first() {
+                        Some(a) => {
+                            self.peers.add_server(*a, now_s);
+                        }
+                        None => self.pending_names.push((name, now_s + RETRY_RESOLVE_S)),
                     }
-                    None => self.pending_names.push((name, now_s + RETRY_RESOLVE_S)),
-                },
+                }
                 Lookup::Pool(pool) => {
                     self.lookups.pools.retain(|p| *p != pool);
                     let ips: Vec<IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
@@ -312,8 +459,10 @@ impl ClientCore {
                 SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
                 SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
             };
+            // Whatever goes wrong with a request, the next is a poll away.
             let Ok(nonce) = getrandom::u64() else {
                 self.nonce_errors += 1;
+                self.peers.postpone(id, now_s);
                 continue;
             };
             let nonce = Timestamp::from_bits(nonce.max(1));
@@ -321,6 +470,7 @@ impl ClientCore {
                 Ok(s) => s,
                 Err(_) => {
                     self.stats.send_errors += 1;
+                    self.peers.postpone(id, now_s);
                     continue;
                 }
             };
@@ -339,6 +489,7 @@ impl ClientCore {
                         socket,
                         to,
                         deadline_s: now_s + ANSWER_TIMEOUT_S,
+                        read: 0,
                     });
                 }
                 Err(_) => self.stats.send_errors += 1,
@@ -349,9 +500,13 @@ impl ClientCore {
     fn receive(&mut self, now_s: f64) {
         let mut buf = [0u8; 1024];
         let mut keep = Vec::new();
-        for o in std::mem::take(&mut self.outstanding) {
+        for mut o in std::mem::take(&mut self.outstanding) {
             let mut done = false;
-            while let Ok(Some(r)) = o.socket.recv(&mut buf) {
+            let until = o.read + MAX_READ_A_PASS;
+            while o.read < until
+                && let Ok(Some(r)) = o.socket.recv(&mut buf)
+            {
+                o.read += 1;
                 if r.from != o.to {
                     continue;
                 }
@@ -371,7 +526,7 @@ impl ClientCore {
             if done {
                 continue;
             }
-            if now_s > o.deadline_s {
+            if now_s > o.deadline_s || o.read >= MAX_READ {
                 self.stats.timeouts += 1;
                 continue;
             }
@@ -390,9 +545,28 @@ impl ClientCore {
             return (self.cfg.steer == Steer::System).then_some(Serve::Withdraw);
         }
         self.seen = now;
+        if now_s >= self.refresh_s {
+            self.refresh_s = now_s + REFRESH_S;
+            self.peers
+                .set_own_reference_ids(own_reference_ids(&self.listen));
+            self.leaps = read_leaps(&self.cfg.leap_file);
+        }
+        if self.unfounded(now_s) {
+            self.serving = None;
+            return Some(Serve::Withdraw);
+        }
         self.resolve_names(now_s);
         self.send_due(now_s);
         self.receive(now_s);
+        // What led the clock has ended: the servers are asked at the next
+        // pass, not at a poll that may be a quarter of an hour away.
+        if self
+            .led_by
+            .is_some_and(|id| !self.peers.refclock_usable(id, now_s))
+        {
+            self.led_by = None;
+            self.peers.ask_now(now_s);
+        }
         if self.peers.ready(now_s)
             && let Some(said) = self.update(now)
         {
@@ -408,6 +582,21 @@ impl ClientCore {
         self.renew(&now)
     }
 
+    /// Whether the state served rests on a reference clock that may no
+    /// longer be used: its grant ended, the servers contradict it, or it
+    /// went silent.
+    fn unfounded(&self, now_s: f64) -> bool {
+        self.serving
+            .as_ref()
+            .and_then(|s| s.reference)
+            .is_some_and(|id| !self.peers.refclock_usable(id, now_s))
+    }
+
+    /// The client stops: the clock is left on a frequency it can run on.
+    pub fn leave(&mut self) -> io::Result<f64> {
+        self.discipline.leave(self.freq_before, self.clock.as_mut())
+    }
+
     /// Someone else stepped the system clock, or the machine slept.
     fn clock_broke(&mut self, now_s: f64) {
         self.stats.breaks += 1;
@@ -418,6 +607,7 @@ impl ClientCore {
         self.next_miss_s = None;
         self.serving = None;
         self.last = None;
+        (self.led_by, self.set_by, self.undo) = (None, None, None);
     }
 
     /// The state served, offered again while the updates behind it are
@@ -450,7 +640,7 @@ impl ClientCore {
     /// update now.
     pub fn refclock_sample(
         &mut self,
-        reference_id: anyway_ntp::packet::ReferenceId,
+        reference_id: ReferenceId,
         offset_s: f64,
         error_s: f64,
         leap: Leap,
@@ -486,11 +676,11 @@ impl ClientCore {
     /// Grants a gated reference clock for `for_s` from `made` (0 revokes).
     pub fn grant(
         &mut self,
-        reference_id: anyway_ntp::packet::ReferenceId,
+        reference_id: ReferenceId,
         for_s: f64,
         made: ClockReading,
         now: ClockReading,
-    ) -> Result<(), String> {
+    ) -> Result<Option<Serve>, String> {
         let id = self
             .peers
             .refclock_id(reference_id)
@@ -510,7 +700,89 @@ impl ClientCore {
         self.last_grant_s.insert(id, latest);
         self.peers
             .grant(id, (for_s > 0.0).then_some(made.boot_s + for_s));
-        Ok(())
+        // A state that rested on it goes with it, not at the next pass.
+        if self.unfounded(now.boot_s) {
+            self.serving = None;
+            return Ok(Some(Serve::Withdraw));
+        }
+        Ok(None)
+    }
+
+    /// Source `id`, for the log.
+    fn name_of(&self, id: usize) -> String {
+        self.peers
+            .report(self.seen.boot_s)
+            .iter()
+            .find(|r| r.id == id)
+            .map_or_else(
+                || "an unknown source".into(),
+                |r| match &r.origin {
+                    Origin::Server(a) | Origin::Pool(_, a) => a.to_string(),
+                    Origin::Refclock(id) => format!("reference clock {id}"),
+                },
+            )
+    }
+
+    /// Whether a reference clock may set the clock by more than PANICT
+    /// alone: when no server is configured, or once those that are have
+    /// had their say. That is when their first bursts are in, or, for those
+    /// that do not answer, [`SERVERS_FIRST_S`] after the start.
+    fn servers_heard(&self, now_s: f64) -> bool {
+        if self.cfg.servers.is_empty() && self.cfg.pools.is_empty() {
+            return true;
+        }
+        let b = self.peers.first_bursts(now_s);
+        if now_s - self.started_s >= SERVERS_FIRST_S {
+            return b.in_full;
+        }
+        let looking = !self.pending_names.is_empty()
+            || self.lookups.servers > 0
+            || !self.lookups.pools.is_empty();
+        b.answered && b.all && !looking
+    }
+
+    /// If a reference clock stepped the clock and the servers now
+    /// contradict it, their word may take the step back: the servo starts
+    /// again. `r` is the update they gave. Two servers can undo it, that
+    /// is, set the clock to within PANICT of where it was; another date
+    /// takes [`LARGE_STEP_SERVERS`], as any does.
+    fn undo_step(&mut self, r: Result<Update, NoUpdate>, now_s: f64) -> Result<Update, NoUpdate> {
+        let Some((id, by_s)) = self.set_by.filter(|(id, _)| self.peers.doubted(*id)) else {
+            return r;
+        };
+        let off_s = match &r {
+            Ok(u) => u.steer_offset_s.unwrap_or(u.offset_s),
+            Err(NoUpdate::Panic(o)) => *o,
+            Err(_) => return r,
+        };
+        let back = (off_s + by_s).abs() <= PANICT;
+        if off_s.abs() <= PANICT && (off_s + by_s).abs() >= off_s.abs() {
+            // They want something else than the step undone, and small.
+            return r;
+        }
+        let servers = if back {
+            REFCLOCK_CHECKERS
+        } else {
+            LARGE_STEP_SERVERS
+        };
+        let r = match r {
+            Ok(u) => u,
+            Err(_) => self.peers.update(
+                now_s,
+                LargeStep::Agreed {
+                    servers,
+                    refclock: false,
+                },
+            )?,
+        };
+        eprintln!(
+            "anyway-ntpd: the servers contradict {}, which stepped the clock by {by_s:+.3} s: taking it back",
+            self.name_of(id)
+        );
+        self.set_by = None;
+        self.undo = Some(servers);
+        self.discipline.restart();
+        Ok(r)
     }
 
     fn update(&mut self, now: ClockReading) -> Option<Serve> {
@@ -521,8 +793,20 @@ impl ClientCore {
         }
         // Until the first decision, not the first reading: the servo steps
         // on its second.
-        let allow_panic = !self.discipline.decided() && self.cfg.first_step_any;
-        let u = match self.peers.update(now_s, allow_panic) {
+        let decided = self.discipline.decided();
+        let large = match (decided, self.cfg.first_step_any) {
+            (true, _) => LargeStep::Refuse,
+            (false, true) => LargeStep::Allow,
+            (false, false) => LargeStep::Agreed {
+                servers: self.undo.unwrap_or(LARGE_STEP_SERVERS),
+                refclock: self.servers_heard(now_s),
+            },
+        };
+        if decided {
+            self.undo = None;
+        }
+        let r = self.peers.update(now_s, large);
+        let u = match self.undo_step(r, now_s) {
             Ok(u) => u,
             Err(e) => {
                 self.last_miss = Some(e);
@@ -530,27 +814,28 @@ impl ClientCore {
             }
         };
         self.stats.updates += 1;
-        // Never step to before the build date.
+        // Nobody's word counts for a time before this program was built.
         if let Some(o) = u.steer_offset_s
-            && (unix_s as f64 + o) < NOT_BEFORE_UNIX_S as f64
+            && (unix_s as f64 + o) < (BUILT_UNIX_S - BUILT_SLACK_S) as f64
         {
+            if self.stats.refused_steps == 0 {
+                eprintln!(
+                    "anyway-ntpd: refused: {} says it is {}, and this program was built on {}",
+                    self.name_of(u.system_peer),
+                    date((unix_s as f64 + o) as i64),
+                    date(BUILT_UNIX_S)
+                );
+            }
             self.stats.refused_steps += 1;
             return None;
         }
-        let leap = effective_leap(u.leap, unix_s);
-        self.poll_s = self
+        let reference = self
             .peers
-            .report(now_s)
-            .iter()
-            .find(|r| r.id == u.system_peer)
-            .map(|r| {
-                if r.poll == 0 {
-                    1.0
-                } else {
-                    log2_seconds(r.poll)
-                }
-            })
-            .unwrap_or_else(|| log2_seconds(self.cfg.source.minpoll));
+            .refclock_config(u.system_peer)
+            .map(|_| u.system_peer);
+        self.led_by = reference;
+        let leap = leap_of(self.leaps.as_ref(), &u, reference.is_some(), unix_s);
+        self.poll_s = self.peers.interval_s(&u).max(1.0);
         let applied = match self
             .discipline
             .apply(&u, self.poll_s, leap, self.clock.as_mut())
@@ -565,9 +850,18 @@ impl ClientCore {
             self.next_miss_s = Some(now_s + self.poll_s + ANSWER_TIMEOUT_S);
         }
         let mut made = now;
-        if applied.step_ns.is_some() {
+        if let Some(by) = applied.step_ns {
+            let after = (self.clock.unix_ns() / 1_000_000_000) as i64;
+            let who = self.name_of(u.system_peer);
+            let which = match self.cfg.steer {
+                Steer::System => "the system clock",
+                Steer::Virtual => "a virtual clock",
+            };
+            eprintln!("anyway-ntpd: {which}: {}", step_line(by, after, &who));
             self.stats.steps += 1;
             self.stepped_s = now_s;
+            self.set_by = reference.map(|id| (id, by as f64 * 1e-9));
+            self.undo = None;
             self.outstanding.clear();
             self.peers.after_step(now_s);
             // This client's own step is not one to notice.
@@ -596,6 +890,7 @@ impl ClientCore {
             made,
             until_s: made.boot_s + (3.0 * self.poll_s).max(16.0),
             offered_s: made.boot_s,
+            reference,
         };
         let offer = serving.offer(&made);
         self.serving = Some(serving);
@@ -609,6 +904,7 @@ mod tests {
     use crate::config::Config;
     use crate::discipline::VirtualClock;
     use anyway_ntp::packet::ReferenceId;
+    use anyway_ntp::system::NoUpdate;
 
     const GNSS: ReferenceId = ReferenceId(*b"GNSS");
 
@@ -626,7 +922,7 @@ mod tests {
     /// virtual one.
     fn core() -> ClientCore {
         let cfg = Config::parse(
-            "[client]\nsteer = \"system\"\n[[refclock]]\nreference_id = \"GNSS\"\ninterval_s = 1\n",
+            "[client]\nsteer = \"system\"\nbench_steer_system = true\n[[refclock]]\nreference_id = \"GNSS\"\ninterval_s = 1\n",
         )
         .unwrap();
         let clock = Box::new(VirtualClock::new(0.0));
@@ -712,7 +1008,7 @@ mod tests {
             }
         }
         assert_eq!(c.discipline().state.name(), "holdover");
-        assert_eq!(withdrawn_at, Some(24), "16 s after the last update");
+        assert_eq!(withdrawn_at, Some(17), "silent for eight intervals");
     }
 
     #[test]
@@ -721,6 +1017,8 @@ mod tests {
         assert!(served(&mut c));
         let s = c.serving.as_mut().unwrap();
         s.until_s = s.made.boot_s + 3072.0;
+        // As if it came from servers, at 1024 s polls.
+        s.reference = None;
         let first = s.state.root_dispersion_s;
         c.next_miss_s = None;
         let (mut last, mut n) = (8.0, 0);
@@ -755,5 +1053,388 @@ mod tests {
         c.grant(GNSS, 0.0, at(110.0), at(110.0)).unwrap();
         assert!(c.grant(GNSS, 60.0, at(109.0), at(110.5)).is_err());
         c.grant(GNSS, 60.0, at(111.0), at(111.0)).unwrap();
+    }
+
+    #[test]
+    fn a_grant_that_ends_withdraws_the_state_that_rested_on_it() {
+        // Revoked: at once.
+        let mut c = core();
+        assert!(served(&mut c));
+        let r = c.grant(GNSS, 0.0, at(8.1), at(8.1)).unwrap();
+        assert!(matches!(r, Some(Serve::Withdraw)), "{r:?}");
+        assert!(c.serving.is_none());
+        // Run out: at the next pass, while the samples go on.
+        let mut c = core();
+        assert!(served(&mut c));
+        c.grant(GNSS, 5.0, at(8.2), at(8.2)).unwrap();
+        let mut ended = None;
+        for k in 9..20 {
+            let t = f64::from(k);
+            if matches!(c.pass(at(t)), Some(Serve::Withdraw)) {
+                ended.get_or_insert(k);
+            }
+            let _ = sample(&mut c, t, t);
+        }
+        assert_eq!(ended, Some(14));
+    }
+
+    #[test]
+    fn a_leap_second_comes_from_the_table_before_anyone() {
+        // Inserted at the end of 2026 (made up), expires in mid 2027.
+        let table = LeapTable::parse("#@ 4023129600\n3692217600 37\n4007750400 38\n").unwrap();
+        let last_day = 1_798_761_600 - 3_600;
+        let mut c = core();
+        assert!(served(&mut c));
+        let (mut u, _, _) = c.last.clone().unwrap();
+        let on = |u: &Update, t: Option<&LeapTable>, r, at| leap_of(t, u, r, at);
+        assert_eq!(on(&u, Some(&table), false, last_day), Leap::Insert);
+        assert_eq!(on(&u, Some(&table), false, last_day - 86_400), Leap::None);
+        // The sources' word does not count beside it.
+        u.leap = Leap::Delete;
+        assert_eq!(on(&u, Some(&table), true, last_day), Leap::Insert);
+        assert_eq!(
+            on(&u, Some(&table), true, last_day - 31 * 86_400),
+            Leap::None
+        );
+        // With no table, or an old one: a reference clock, or three servers.
+        let old = LeapTable::parse("#@ 3900000000\n3692217600 37\n").unwrap();
+        for t in [None, Some(&old)] {
+            assert_eq!(on(&u, t, true, last_day), Leap::Delete);
+            u.survivors = vec![1, 2];
+            assert_eq!(on(&u, t, false, last_day), Leap::None);
+            u.survivors = vec![1, 2, 3];
+            assert_eq!(on(&u, t, false, last_day), Leap::Delete);
+        }
+    }
+
+    #[test]
+    fn a_wildcard_listener_knows_its_own_addresses() {
+        let any: IpAddr = "0.0.0.0".parse().unwrap();
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        // Every machine has a 127.0.0.1: a server that shows it follows a
+        // daemon of its own, not this one.
+        assert!(!own_reference_ids(&[any, lo]).contains(&reference_id_of(lo)));
+        let own: IpAddr = "192.0.2.7".parse().unwrap();
+        assert_eq!(own_reference_ids(&[lo, own]), [reference_id_of(own)]);
+        assert!(own_reference_ids(&[]).is_empty());
+    }
+
+    #[test]
+    fn it_leaves_the_clock_on_what_it_learnt_or_what_it_found() {
+        let left_after = |readings: u32| {
+            let clock = VirtualClock::new(0.0);
+            let mut handle = clock.clone();
+            handle.set_frequency_ppb(-1234.0).unwrap();
+            let cfg = core().cfg.clone();
+            let mut c = ClientCore::new(cfg, Box::new(clock), &[], -20, at(0.0)).unwrap();
+            c.grant(GNSS, 90.0, at(0.0), at(0.0)).unwrap();
+            // The made-up time does not move the virtual clock, so to the
+            // servo it stands still while the reference gains 20 ppm.
+            let mut set = 0.0;
+            for k in 1..=readings {
+                let t = f64::from(k);
+                c.pass(at(t));
+                let off = 0.001 + 20e-6 * t;
+                let _ = c.refclock_sample(GNSS, off, 1e-7, Leap::None, at(t), at(t));
+                set = handle.frequency_ppb().unwrap();
+            }
+            let left = c.leave().unwrap();
+            assert_eq!(handle.frequency_ppb().unwrap(), left);
+            (set, left)
+        };
+        let (set, left) = left_after(3);
+        assert_ne!(set, -1234.0, "steering");
+        assert_eq!(left, -1234.0, "three readings teach little");
+        let (set, left) = left_after(12);
+        assert_ne!(left, -1234.0, "twelve do");
+        assert_ne!(left, set, "without what was steering an offset out");
+    }
+
+    #[test]
+    fn a_flooded_request_is_given_up() {
+        let mut c = {
+            let cfg = Config::parse("[client]\nservers = [\"127.0.0.1:9\"]\n").unwrap();
+            let clock = Box::new(VirtualClock::new(0.0));
+            ClientCore::new(cfg.client.unwrap(), clock, &[], -20, at(0.0)).unwrap()
+        };
+        let socket =
+            StampedSocket::bind("127.0.0.1:0".parse().unwrap(), Duration::from_millis(1)).unwrap();
+        let to = socket.local_addr().unwrap();
+        let flood = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        for _ in 0..80 {
+            flood.send_to(&[0; 48], to).unwrap();
+        }
+        c.outstanding.push(Outstanding {
+            id: 0,
+            socket,
+            to: "127.0.0.1:9".parse().unwrap(),
+            deadline_s: 1e9,
+            read: 0,
+        });
+        c.receive(1000.0);
+        assert_eq!(
+            c.outstanding[0].read, MAX_READ_A_PASS,
+            "one pass is bounded"
+        );
+        for _ in 0..4 {
+            c.receive(1000.0);
+        }
+        assert!(c.outstanding.is_empty());
+    }
+
+    #[test]
+    fn a_request_that_cannot_be_sent_waits_for_the_next_poll() {
+        // Port 0 cannot be sent to.
+        let mut c = {
+            let cfg = Config::parse("[client]\nservers = [\"127.0.0.1:0\"]\n").unwrap();
+            let clock = Box::new(VirtualClock::new(0.0));
+            ClientCore::new(cfg.client.unwrap(), clock, &[], -20, at(0.0)).unwrap()
+        };
+        c.peers.add_server("127.0.0.1:0".parse().unwrap(), 1000.0);
+        for k in 0..1000 {
+            c.send_due(1000.0 + f64::from(k) * 0.01);
+        }
+        // Ten seconds: a burst's requests, 2 s apart, not a thousand.
+        assert!((1..=6).contains(&c.stats.send_errors), "{:?}", c.stats);
+        // Nor when no nonce or socket is to be had, and no request is made.
+        let next = c.peers.next_due_s().unwrap();
+        c.peers.postpone(0, next);
+        assert!(c.peers.next_due_s().unwrap() - next >= 32.0);
+    }
+
+    #[test]
+    fn a_time_before_the_build_is_refused_even_from_a_granted_reference_clock() {
+        let clock = VirtualClock::new(0.0);
+        let handle = clock.clone();
+        let cfg = core().cfg.clone();
+        let mut c = ClientCore::new(cfg, Box::new(clock), &[], -20, at(0.0)).unwrap();
+        c.grant(GNSS, 90.0, at(0.0), at(0.0)).unwrap();
+        // A receiver 1024 weeks behind, as after a week-number rollover.
+        let rollover = -1024.0 * 7.0 * 86_400.0;
+        for k in 1..=5 {
+            let t = f64::from(k);
+            c.pass(at(t));
+            let r = c.refclock_sample(GNSS, rollover, 1e-7, Leap::None, at(t), at(t));
+            assert!(matches!(r, Ok(None)), "{r:?}");
+        }
+        assert_eq!((c.stats.steps, c.stats.refused_steps), (0, 5));
+        assert_eq!(handle.offset_ns(), 0.0);
+    }
+
+    /// A client of GNSS and `n` servers, its clock `off_s` off at first,
+    /// its time made up.
+    struct World {
+        c: ClientCore,
+        clock: VirtualClock,
+        nonce: u64,
+        /// Each server's error, s; `None`: it does not answer.
+        servers: Vec<Option<f64>>,
+        /// The receiver's error, s, while it is granted.
+        gnss: Option<f64>,
+        /// Not synchronised, seconds, once it was.
+        lost: u32,
+    }
+
+    impl World {
+        fn new(off_s: f64, servers: &[Option<f64>], gnss: Option<f64>) -> World {
+            let names: Vec<String> = (1..=servers.len())
+                .map(|i| format!("\"192.0.2.{i}\""))
+                .collect();
+            let cfg = Config::parse(&format!(
+                "[client]\nservers = [{}]\nsteer = \"system\"\nbench_steer_system = true\n[[refclock]]\nreference_id = \"GNSS\"\ninterval_s = 1\n",
+                names.join(", ")
+            ))
+            .unwrap();
+            let clock = VirtualClock::new(off_s);
+            let mut c = ClientCore::new(
+                cfg.client.unwrap(),
+                Box::new(clock.clone()),
+                &[],
+                -20,
+                at(0.0),
+            )
+            .unwrap();
+            // No name lookups: those run in real time.
+            c.pending_names.clear();
+            for i in 1..=servers.len() {
+                c.peers
+                    .add_server(format!("192.0.2.{i}:123").parse().unwrap(), 1000.0);
+            }
+            World {
+                c,
+                clock,
+                nonce: 0,
+                servers: servers.to_vec(),
+                gnss,
+                lost: 0,
+            }
+        }
+
+        fn off_s(&self) -> f64 {
+            self.clock.offset_ns() * 1e-9
+        }
+
+        /// One second, ending at `t`.
+        fn second(&mut self, t: u32) {
+            let now = at(f64::from(t));
+            for (id, to) in self.c.peers.due(now.boot_s) {
+                self.nonce += 1;
+                let nonce = Timestamp::from_bits(self.nonce.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let t1 = self.c.clock.now();
+                let req = self.c.peers.poll(id, now.boot_s, nonce, t1).unwrap();
+                let IpAddr::V4(ip) = to.ip() else { continue };
+                let Some(wrong_s) = self.servers[usize::from(ip.octets()[3]) - 1] else {
+                    continue;
+                };
+                let s = anyway_ntp::time::Interval::from_seconds;
+                let there = t1.add(s(wrong_s - self.off_s() + 0.001));
+                let state = ServerState {
+                    leap: Leap::None,
+                    stratum: 1,
+                    precision: -20,
+                    root_delay_s: 0.0,
+                    root_dispersion_s: 1e-4,
+                    reference_id: ReferenceId(*b"PPS\0"),
+                    reference_time: there.add(s(-1.0)),
+                };
+                let answer = anyway_ntp::server::reply(&req, there, &state, there).unwrap();
+                self.c
+                    .peers
+                    .receive(id, &answer, t1.add(s(0.002)), now.boot_s);
+            }
+            self.c.pass(now);
+            // (A step reads the machine's own clocks, which know nothing
+            // of the made-up time.)
+            self.c.seen = now;
+            if let Some(wrong_s) = self.gnss {
+                let _ = self.c.grant(GNSS, 90.0, now, now);
+                let off = wrong_s - self.off_s();
+                let _ = self
+                    .c
+                    .refclock_sample(GNSS, off, 1e-7, Leap::None, now, now);
+                self.c.seen = now;
+            }
+            if self.c.stats.updates > 0 && self.c.serving.is_none() {
+                self.lost += 1;
+            }
+        }
+    }
+
+    const TEN_YEARS: f64 = 10.0 * 365.25 * 86_400.0;
+
+    /// The review's case: the clock right, three good servers, and a
+    /// receiver ten years ahead.
+    #[test]
+    fn a_receiver_ten_years_ahead_does_not_set_the_clock_past_the_servers() {
+        let good = [Some(0.0); 3];
+        let mut w = World::new(0.0, &good, Some(TEN_YEARS));
+        for t in 1..=300 {
+            w.second(t);
+            assert!(w.off_s().abs() < 1.0, "at {t} s: {} s", w.off_s());
+        }
+        assert!(w.c.serving.is_some(), "{:?}", w.c.last_miss);
+    }
+
+    #[test]
+    fn a_receiver_sets_the_clock_alone_when_no_server_answers() {
+        // None configured: at once.
+        let mut w = World::new(-TEN_YEARS, &[], Some(0.0));
+        for t in 1..=5 {
+            w.second(t);
+        }
+        assert!(w.off_s().abs() < 0.001, "{} s", w.off_s());
+        // Silent ones are waited for, for the time stated and no longer.
+        let mut w = World::new(-TEN_YEARS, &[None; 3], Some(0.0));
+        for t in 1..=(SERVERS_FIRST_S as u32 - 1) {
+            w.second(t);
+        }
+        assert_eq!(w.c.stats.steps, 0);
+        assert!(matches!(w.c.last_miss, Some(NoUpdate::Held(_))));
+        for t in SERVERS_FIRST_S as u32..=SERVERS_FIRST_S as u32 + 5 {
+            w.second(t);
+        }
+        assert!(w.off_s().abs() < 0.001, "{} s", w.off_s());
+        // Servers that agree with it: once their burst is in.
+        let mut w = World::new(-TEN_YEARS, &[Some(0.0); 3], Some(0.0));
+        for t in 1..=25 {
+            w.second(t);
+        }
+        assert!(w.off_s().abs() < 0.001, "{} s", w.off_s());
+    }
+
+    /// The network comes up after the receiver has set the clock wrong.
+    #[test]
+    fn a_step_by_a_receiver_the_servers_contradict_is_undone() {
+        for wrong_s in [TEN_YEARS, 500.0, -400.0] {
+            let mut w = World::new(0.0, &[None; 3], Some(wrong_s));
+            for t in 1..=200 {
+                w.second(t);
+            }
+            assert!((w.off_s() - wrong_s).abs() < 1.0, "{} s", w.off_s());
+            w.servers = vec![Some(0.0); 3];
+            for t in 201..=1200 {
+                w.second(t);
+            }
+            assert!(w.off_s().abs() < 0.001, "{wrong_s}: {} s", w.off_s());
+            assert_eq!(w.c.stats.steps, 2, "there and back");
+            assert!(w.c.serving.is_some());
+        }
+    }
+
+    /// Two servers may undo what the receiver did, not set another date.
+    #[test]
+    fn two_servers_undo_a_step_and_no_more() {
+        let mut w = World::new(0.0, &[None; 2], Some(TEN_YEARS));
+        for t in 1..=200 {
+            w.second(t);
+        }
+        w.servers = vec![Some(2.0 * TEN_YEARS); 2];
+        for t in 201..=1200 {
+            w.second(t);
+        }
+        assert!((w.off_s() - TEN_YEARS).abs() < 1.0, "{} s", w.off_s());
+        w.servers = vec![Some(0.0); 2];
+        for t in 1201..=4000 {
+            w.second(t);
+        }
+        assert!(w.off_s().abs() < 0.001, "{} s", w.off_s());
+    }
+
+    #[test]
+    fn when_a_grant_ends_the_servers_are_asked_at_once() {
+        let mut w = World::new(0.0, &[Some(0.0); 3], Some(0.0));
+        for t in 1..=20_000 {
+            w.second(t);
+        }
+        let long = w.c.peers.report(21_000.0).iter().map(|r| r.poll).max();
+        assert_eq!(long, Some(10));
+        assert_eq!(w.lost, 0);
+        w.gnss = None;
+        w.c.grant(GNSS, 0.0, at(20_000.5), at(20_000.5)).unwrap();
+        for t in 20_001..=21_100 {
+            w.second(t);
+        }
+        assert!(w.lost <= 20, "not synchronised for {} s", w.lost);
+    }
+
+    #[test]
+    fn a_large_step_is_loud_in_the_log() {
+        // From 1970-01-01 00:01:00 to 2026-12-22 12:00:00.
+        let after = 1_797_940_800;
+        let l = step_line((after - 60) * 1_000_000_000, after, "reference clock GNSS");
+        for part in [
+            "*** THE CLOCK WAS SET",
+            "+1797940740.000 s",
+            "(20809.5 days)",
+            "from 1970-01-01 00:01:00 UTC to 2026-12-22 12:00:00 UTC",
+            "by reference clock GNSS",
+        ] {
+            assert!(l.contains(part), "{part}: {l}");
+        }
+        let small = step_line(-300_000_000, after, "192.0.2.1:123");
+        assert!(
+            small.contains("-0.300000 s") && !small.contains("***"),
+            "{small}"
+        );
     }
 }

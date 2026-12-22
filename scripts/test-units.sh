@@ -8,7 +8,8 @@
 # chronyd runs without control of the clock (-x).
 #
 #   ANYWAY_CLOCK_BIN     the program, built for the container (glibc of
-#                        Debian 13 or older). Default: target/release.
+#                        Debian 13 or older), with anyway-ntpd beside it.
+#                        Default: target/release/anyway-clock.
 #   ANYWAY_TEST_ENGINE   the container command. Default: podman. CI uses
 #                        "sudo podman" (its runner refuses unprivileged
 #                        user namespaces).
@@ -21,6 +22,7 @@ bin="${ANYWAY_CLOCK_BIN:-$top/target/release/anyway-clock}"
 read -r -a engine <<< "${ANYWAY_TEST_ENGINE:-podman}"
 read -r -a more <<< "${ANYWAY_TEST_RUN_OPTS:-}"
 [ -x "$bin" ] || { echo "test-units: no program at $bin (cargo build --release, or set ANYWAY_CLOCK_BIN)" >&2; exit 2; }
+[ -x "$(dirname "$bin")/anyway-ntpd" ] || { echo "test-units: no anyway-ntpd beside $bin (cargo build --release -p anyway-ntpd)" >&2; exit 2; }
 name="anyway-clock-units-$$"
 # ANYWAY_TEST_KEEP=1 leaves the container (its name is printed) to look into.
 cleanup() {

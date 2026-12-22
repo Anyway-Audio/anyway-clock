@@ -27,8 +27,17 @@
 //! maxpoll = 10
 //! min_sources = 1
 //! servo = "kalman"        # or "pi"
-//! steer = "virtual"       # "system" is refused for now
-//! first_step_any = true   # the first step may pass 1000 s (no RTC)
+//! # Which clock is steered. "system" is for the bench only, until a bench
+//! # run has passed (B2 in docs/design/ntp-daemon.md): it is refused
+//! # unless bench_steer_system = true stands beside it. It needs
+//! # CAP_SYS_TIME, and that no other program steers the clock.
+//! steer = "virtual"
+//! bench_steer_system = false
+//! # A first step of more than 1000 s needs three servers that agree, or
+//! # a reference clock. True: any source may ask for it (no RTC, and
+//! # fewer than three servers).
+//! first_step_any = false
+//! leap_file = "/usr/share/zoneinfo/leap-seconds.list"
 //! # Two departures from RFC 5905, on by default; the other value is the
 //! # RFC's own rule (docs/design/ntp-daemon.md, "Departures").
 //! steer_on = "newest"     # or "filter" (section 11.2.3; to compare: the
@@ -93,7 +102,9 @@ struct ClientFile {
     min_sources: Option<usize>,
     servo: Option<String>,
     steer: Option<String>,
+    bench_steer_system: Option<bool>,
     first_step_any: Option<bool>,
+    leap_file: Option<PathBuf>,
     steer_on: Option<String>,
     refresh_dispersion: Option<bool>,
 }
@@ -138,6 +149,8 @@ pub struct ClientConfig {
     pub steer: Steer,
     /// Whether the first step may pass the panic threshold.
     pub first_step_any: bool,
+    /// The leap-second table (the IETF's `leap-seconds.list` format).
+    pub leap_file: PathBuf,
     /// What the clock is steered on.
     pub steer_on: SteerOn,
     /// Reference clocks.
@@ -256,6 +269,13 @@ fn client_config(c: ClientFile, refclocks: &[RefclockFile]) -> Result<ClientConf
         "system" => Steer::System,
         o => return Err(format!("client: steer {o:?}: virtual or system")),
     };
+    if steer == Steer::System && c.bench_steer_system != Some(true) {
+        return Err(
+            "client: steer = \"system\" is for the bench only: no bench run has passed yet. On a \
+             machine whose clock may go wrong, add bench_steer_system = true"
+                .into(),
+        );
+    }
     let steer_on = match c.steer_on.as_deref().unwrap_or("newest") {
         "newest" => SteerOn::Newest,
         "filter" => SteerOn::Filter { paced: false },
@@ -325,7 +345,10 @@ fn client_config(c: ClientFile, refclocks: &[RefclockFile]) -> Result<ClientConf
         servo,
         steer,
         steer_on,
-        first_step_any: c.first_step_any.unwrap_or(true),
+        first_step_any: c.first_step_any.unwrap_or(false),
+        leap_file: c
+            .leap_file
+            .unwrap_or_else(|| anyway_clock_discipline::utc_offset::DEFAULT_LEAP_FILE.into()),
         refclocks,
     })
 }
@@ -383,6 +406,7 @@ mod tests {
             Steer::Virtual,
             "never the system clock unless asked"
         );
+        assert!(!k.first_step_any, "no single server may set any date");
         assert_eq!(k.steer_on, SteerOn::Newest);
         assert!(k.source.refresh_dispersion);
         assert_eq!(k.refclocks.len(), 2);
@@ -398,6 +422,8 @@ mod tests {
             "[client]\nservers = [\"x\"]\nminpoll = 3\n",
             "[client]\nservers = [\"x\"]\nmaxpoll = 18\n",
             "[client]\nservers = [\"x\"]\nsteer = \"wall\"\n",
+            "[client]\nservers = [\"x\"]\nsteer = \"system\"\n",
+            "[client]\nservers = [\"x\"]\nsteer = \"system\"\nbench_steer_system = false\n",
             "[client]\nservers = [\"x\"]\nsteer_on = \"oldest\"\n",
             "[client]\nservers = [\"x\"]\nserver = [\"y\"]\n",
             "[client]\nservers = [\"x\"]\n[[refclock]]\nreference_id = \"gnss\"\n",
