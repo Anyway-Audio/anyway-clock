@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
+
+//! The running server: one thread per UDP socket, one that accepts on the
+//! control socket, one for each control connection, and the [`Service`]
+//! they share.
+//!
+//! Each answer's transmit timestamp (T3) is read from the system clock
+//! just before it is encoded and sent; its receive timestamp (T2) is the
+//! kernel's ([`crate::socket`]).
+
+use std::collections::VecDeque;
+use std::net::Shutdown;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use std::{fs, io};
+
+use anyway_ntp::packet::Packet;
+use anyway_ntp::service::{Outcome, Service};
+use anyway_ntp::time::Timestamp;
+use nix::sys::socket::{
+    AddressFamily, Backlog, SockFlag, SockType, UnixAddr, bind, listen, socket,
+};
+use nix::sys::stat::{Mode, fchmod};
+use serde_json::{Value, json};
+
+use crate::clocks;
+use crate::config::Config;
+use crate::control::{self, Request};
+use crate::socket::StampedSocket;
+
+/// Control connections served side by side; one more drops the oldest.
+const MAX_CONTROL: usize = 16;
+/// How long a thread waits before looking at the stop flag.
+const POLL: Duration = Duration::from_millis(200);
+
+struct Shared {
+    service: Mutex<Service>,
+    stop: AtomicBool,
+    kernel_stamps: AtomicU64,
+    user_stamps: AtomicU64,
+    send_errors: AtomicU64,
+}
+
+impl Shared {
+    fn service(&self) -> std::sync::MutexGuard<'_, Service> {
+        // A thread that panicked holding the lock leaves the counts as they
+        // were; the server goes on.
+        self.service.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// A daemon bound to its sockets, not yet running.
+pub struct Daemon {
+    shared: Arc<Shared>,
+    sockets: Vec<StampedSocket>,
+    control: UnixListener,
+    control_file: ControlFile,
+}
+
+/// The control socket's file: removed at the end only if it is still ours.
+struct ControlFile {
+    path: PathBuf,
+    id: (u64, u64),
+}
+
+impl Drop for ControlFile {
+    fn drop(&mut self) {
+        if fs::symlink_metadata(&self.path).is_ok_and(|m| (m.dev(), m.ino()) == self.id) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// A running daemon.
+pub struct Running {
+    shared: Arc<Shared>,
+    threads: Vec<JoinHandle<()>>,
+    _control_file: ControlFile,
+}
+
+fn bind_control(path: &Path, mode: u32) -> io::Result<(UnixListener, ControlFile)> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+        Ok(m) if !m.file_type().is_socket() => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{}: there, and not a socket", path.display()),
+            ));
+        }
+        Ok(_) => {
+            if UnixStream::connect(path).is_ok() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!("{}: another daemon answers there", path.display()),
+                ));
+            }
+            fs::remove_file(path)?;
+        }
+    }
+    let fd = socket(
+        AddressFamily::Unix,
+        SockType::Stream,
+        SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
+        None,
+    )?;
+    // Before bind: on Linux the file is made with the socket's own mode
+    // (less the umask), so it is never open to more than `mode` says. And
+    // it takes connections only from listen on, after the exact mode.
+    fchmod(&fd, Mode::from_bits_truncate(mode))?;
+    bind(fd.as_raw_fd(), &UnixAddr::new(path)?)?;
+    let m = fs::symlink_metadata(path)?;
+    let file = ControlFile {
+        path: path.to_owned(),
+        id: (m.dev(), m.ino()),
+    };
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    listen(&fd, Backlog::new(64)?)?;
+    Ok((UnixListener::from(fd), file))
+}
+
+impl Daemon {
+    /// Binds every listen address and the control socket.
+    pub fn bind(cfg: &Config) -> io::Result<Daemon> {
+        let sockets = cfg
+            .listen
+            .iter()
+            .map(|a| {
+                StampedSocket::bind(*a, POLL)
+                    .map_err(|e| io::Error::new(e.kind(), format!("listen {a}: {e}")))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let (control, control_file) = bind_control(&cfg.control, cfg.control_mode)?;
+        Ok(Daemon {
+            shared: Arc::new(Shared {
+                service: Mutex::new(Service::new(cfg.allow.clone(), cfg.ratelimit, cfg.clients)),
+                stop: AtomicBool::new(false),
+                kernel_stamps: AtomicU64::new(0),
+                user_stamps: AtomicU64::new(0),
+                send_errors: AtomicU64::new(0),
+            }),
+            sockets,
+            control,
+            control_file,
+        })
+    }
+
+    /// The UDP addresses bound (with the ports the kernel chose for 0).
+    pub fn local_addrs(&self) -> Vec<std::net::SocketAddr> {
+        self.sockets
+            .iter()
+            .filter_map(|s| s.local_addr().ok())
+            .collect()
+    }
+
+    /// Starts the threads.
+    pub fn spawn(self) -> Running {
+        let mut threads = Vec::new();
+        for socket in self.sockets {
+            let shared = Arc::clone(&self.shared);
+            threads.push(thread::spawn(move || serve_udp(&shared, &socket)));
+        }
+        let shared = Arc::clone(&self.shared);
+        let control = self.control;
+        threads.push(thread::spawn(move || serve_control(&shared, &control)));
+        Running {
+            shared: self.shared,
+            threads,
+            _control_file: self.control_file,
+        }
+    }
+}
+
+impl Running {
+    /// Stops the threads and removes the control socket.
+    pub fn stop(self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+        for t in self.threads {
+            let _ = t.join();
+        }
+    }
+
+    /// Waits until a thread ends (only on a fatal socket error).
+    pub fn wait(mut self) {
+        while !self.threads.iter().any(|t| t.is_finished()) {
+            thread::sleep(POLL);
+        }
+        self.shared.stop.store(true, Ordering::Relaxed);
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+fn serve_udp(shared: &Shared, socket: &StampedSocket) {
+    let mut buf = [0u8; 2048];
+    while !shared.stop.load(Ordering::Relaxed) {
+        let r = match socket.recv(&mut buf) {
+            Ok(Some(r)) => r,
+            Ok(None) => continue,
+            Err(e) => {
+                eprintln!("anyway-ntpd: receive: {e}");
+                thread::sleep(POLL);
+                continue;
+            }
+        };
+        if r.kernel {
+            shared.kernel_stamps.fetch_add(1, Ordering::Relaxed);
+        } else {
+            shared.user_stamps.fetch_add(1, Ordering::Relaxed);
+        }
+        let coin = getrandom::u32().unwrap_or(u32::MAX);
+        let now = match clocks::read() {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("anyway-ntpd: clocks: {e}");
+                continue;
+            }
+        };
+        let outcome = shared
+            .service()
+            .handle(&buf[..r.len], r.from.ip(), r.at, &now, coin);
+        let packet: Packet = match outcome {
+            Outcome::Answer(mut p) => {
+                p.header.transmit = Timestamp::now();
+                p
+            }
+            Outcome::Kiss(p) => p,
+            Outcome::Ignore(_) => continue,
+        };
+        let sent = packet
+            .encode()
+            .map_err(io::Error::other)
+            .and_then(|bytes| socket.reply(&bytes, &r));
+        if sent.is_err() {
+            shared.send_errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn serve_control(shared: &Arc<Shared>, listener: &UnixListener) {
+    let mut open: VecDeque<(UnixStream, JoinHandle<()>)> = VecDeque::new();
+    while !shared.stop.load(Ordering::Relaxed) {
+        open.retain(|(_, t)| !t.is_finished());
+        match listener.accept() {
+            Ok((stream, _)) => {
+                // Never wait for a peer: the oldest makes room.
+                while open.len() >= MAX_CONTROL {
+                    if let Some((s, _)) = open.pop_front() {
+                        let _ = s.shutdown(Shutdown::Both);
+                    }
+                }
+                let Ok(handle) = stream.try_clone() else {
+                    continue;
+                };
+                let shared = Arc::clone(shared);
+                let t = thread::spawn(move || {
+                    let _ = answer_control(&shared, &stream);
+                });
+                open.push_back((handle, t));
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(20))
+            }
+            Err(e) => {
+                eprintln!("anyway-ntpd: control: {e}");
+                thread::sleep(POLL);
+            }
+        }
+    }
+    for (s, _) in &open {
+        let _ = s.shutdown(Shutdown::Both);
+    }
+    for (_, t) in open {
+        let _ = t.join();
+    }
+}
+
+fn answer_control(shared: &Shared, stream: &UnixStream) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    let line = control::read_line(stream, Instant::now() + control::DEADLINE)?;
+    let answer = match control::parse(&line) {
+        Ok(r) => handle(shared, r),
+        Err(e) => control::error(e),
+    };
+    let out = serde_json::to_string(&answer).map_err(io::Error::other)?;
+    control::write_line(stream, &out, Instant::now() + control::DEADLINE)
+}
+
+fn handle(shared: &Shared, request: Request) -> Value {
+    let now = match clocks::read() {
+        Ok(n) => n,
+        Err(e) => return control::error(format!("clocks: {e}")),
+    };
+    match request {
+        Request::Serverstats => {
+            let s = shared.service().stats();
+            json!({
+                "ok": true,
+                "received": s.received,
+                "answered": s.answered,
+                "kissed": s.kissed,
+                "rate_limited": s.rate_limited,
+                "denied": s.denied,
+                "malformed": s.malformed,
+                "not_requests": s.not_requests,
+                "crypto_naks": s.crypto_naks,
+                "unsynchronised": s.unsynchronised,
+                "kernel_stamps": shared.kernel_stamps.load(Ordering::Relaxed),
+                "user_stamps": shared.user_stamps.load(Ordering::Relaxed),
+                "send_errors": shared.send_errors.load(Ordering::Relaxed),
+            })
+        }
+        Request::Clients => {
+            let clients: Vec<Value> = shared
+                .service()
+                .clients()
+                .iter()
+                .map(|c| {
+                    json!({
+                        "address": c.address.to_string(),
+                        "hits": c.hits,
+                        "drops": c.drops,
+                        "kisses": c.kisses,
+                        "last_ago_s": (now.boot_s - c.last_s).max(0.0),
+                    })
+                })
+                .collect();
+            json!({"ok": true, "clients": clients})
+        }
+        Request::State => {
+            let svc = shared.service();
+            let s = svc.state_at(&now);
+            let left = svc.offer().map(|o| match o.ended(&now) {
+                Some(_) => 0.0,
+                None => (o.made.boot_s + o.valid_for_s - now.boot_s).max(0.0),
+            });
+            let ended = svc.offer().and_then(|o| o.ended(&now));
+            json!({
+                "ok": true,
+                "synchronised": s.stratum < anyway_ntp::MAXSTRAT,
+                "leap": control::leap_name(s.leap),
+                "stratum": s.stratum,
+                "precision": s.precision,
+                "root_delay_s": s.root_delay_s,
+                "root_dispersion_s": s.root_dispersion_s,
+                "reference_id": s.reference_id.to_string(),
+                "offer_left_s": left,
+                "offer_ended": ended,
+            })
+        }
+        Request::Offer(o) => match o.to_offer() {
+            Ok(offer) => match shared.service().set_offer(offer, &now) {
+                Ok(()) => json!({"ok": true}),
+                Err(e) => control::error(e),
+            },
+            Err(e) => control::error(e),
+        },
+        Request::Withdraw => {
+            shared.service().withdraw(&now);
+            json!({"ok": true})
+        }
+    }
+}

@@ -19,6 +19,8 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use anyway_ntp::access::Network;
+
 use crate::quality::{Degradation, Oscillator, OscillatorKind, Policy};
 use crate::sanity::{Limits, Position};
 use crate::sm::{FrameRate, St2059};
@@ -292,83 +294,24 @@ impl Ntp {
     }
 }
 
-/// Checks one client network: an IPv4 or IPv6 address, optionally
-/// `/prefix` (1 to 32, or 1 to 128, no leading zeros). A prefix of 0
-/// (every address) is refused: this is for a site's own networks.
-/// Returns the network's first address as bits and its prefix length.
-fn check_network(v: &str) -> Result<(bool, u128, u8), Error> {
-    let bad = |why: &str| Error(format!("ntp.allow {v:?}: {why}"));
-    let (addr, prefix) = match v.split_once('/') {
-        Some((a, p)) => (a, Some(p)),
-        None => (v, None),
-    };
-    let ip: std::net::IpAddr = addr
-        .parse()
-        .map_err(|_| bad("an IPv4 or IPv6 address, optionally with /prefix"))?;
-    let (v4, bits, max) = match ip {
-        std::net::IpAddr::V4(a) => (true, u128::from(u32::from(a)), 32u8),
-        std::net::IpAddr::V6(a) => (false, u128::from(a), 128u8),
-    };
-    let n = match prefix {
-        None => max,
-        Some(p) => p
-            .parse()
-            .ok()
-            .filter(|n| {
-                *n <= max
-                    && p.chars().all(|c| c.is_ascii_digit())
-                    && !(p.len() > 1 && p.starts_with('0'))
-            })
-            .ok_or_else(|| {
-                bad(&format!(
-                    "a prefix length 1 to {max}, without leading zeros"
-                ))
-            })?,
-    };
-    if n == 0 {
-        return Err(bad(
-            "prefix 0 would serve every address; name the site's networks",
-        ));
-    }
-    let host = u32::from(max - n);
-    let mask = if host >= 128 {
-        0
-    } else {
-        !((1u128 << host) - 1)
-    };
-    Ok((v4, bits & mask, n))
-}
-
-/// Checks the client networks and drops repeats (the same network written
-/// twice, or with host bits set). Overlapping networks are refused: nft
-/// would merge them, but chrony and a reader of the settings would see
-/// two rules for one host.
+/// Checks the client networks (`anyway_ntp::access::Network`: an IPv4 or
+/// IPv6 address, optionally `/prefix`, never prefix 0, the rule the NTP
+/// server uses too) and drops repeats (the same network written twice, or
+/// with host bits set). Overlapping networks are refused: nft would merge
+/// them, but the NTP server and a reader of the settings would see two
+/// rules for one host.
 fn check_networks(list: Vec<String>) -> Result<Vec<String>, Error> {
-    let mut seen: Vec<((bool, u128, u8), String)> = Vec::new();
+    let mut seen: Vec<(Network, String)> = Vec::new();
     let mut out = Vec::new();
     for v in list {
-        let net = check_network(&v)?;
+        let net = Network::parse(&v).map_err(|e| Error(format!("ntp.allow {v:?}: {e}")))?;
         if seen.iter().any(|(n, _)| *n == net) {
             continue;
         }
-        let (v4, bits, len) = net;
-        let max = if v4 { 32 } else { 128 };
-        for ((v4b, bitsb, lenb), other) in &seen {
-            if *v4b != v4 {
-                continue;
-            }
-            let shorter = len.min(*lenb);
-            let host = u32::from(max - shorter);
-            let mask = if host >= 128 {
-                0
-            } else {
-                !((1u128 << host) - 1)
-            };
-            if bits & mask == bitsb & mask {
-                return Err(Error(format!(
-                    "ntp.allow: {v:?} overlaps {other:?}; list each network once"
-                )));
-            }
+        if let Some((_, other)) = seen.iter().find(|(n, _)| n.overlaps(&net)) {
+            return Err(Error(format!(
+                "ntp.allow: {v:?} overlaps {other:?}; list each network once"
+            )));
         }
         seen.push((net, v.clone()));
         out.push(v);
