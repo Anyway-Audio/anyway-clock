@@ -25,8 +25,8 @@
 //! discipline copes, but a servo that takes each offset as of now would
 //! correct again what it already corrected since: in `anyway-ntpd`'s
 //! closed-loop simulation, steering by those offsets swung the clock by
-//! seconds (RMS 0.67 s on a LAN), against 0.11 to 0.14 ms with the newest
-//! samples. So the update also carries
+//! seconds (RMS 0.67 s on a LAN), against 0.19 to 0.25 ms with the
+//! newest samples. So the update also carries
 //! [`Update::steer_offset_s`]: the survivors' newest samples, each taken
 //! only if it arrived within its last poll interval and its delay is
 //! within [`STEER_DELAY_GATE`] jitters of the filter's least delay (a
@@ -423,6 +423,15 @@ impl Peers {
         // One update per new sample of the system peer (not per new
         // filter estimate, which may not come for several polls).
         let r = r.and_then(|mut u| {
+            // A burst fills the filter; the clock waits for its last
+            // answer (section 13.1) rather than steer on samples 2 s apart.
+            if let Some(Entry {
+                kind: Kind::Net(s), ..
+            }) = self.entries.get(u.system_peer).and_then(Option::as_ref)
+                && s.in_burst()
+            {
+                return Err(NoUpdate::Stale);
+            }
             let newest = self.newest_at(u.system_peer);
             if newest.is_none_or(|t| self.last_peer_sample.is_some_and(|l| t <= l)) {
                 return Err(NoUpdate::Stale);
@@ -433,7 +442,10 @@ impl Peers {
         });
         self.housekeeping(now_s, r.as_ref().ok());
         if let Ok(u) = &r {
-            if u.offset_s.abs() < PGATE * u.jitter_s {
+            // The fresh offset, not the combined one: a filter's least-
+            // delay sample can be polls old and look steady when it is not.
+            let theta = u.steer_offset_s.unwrap_or(u.offset_s);
+            if theta.abs() < PGATE * u.jitter_s {
                 self.steady += 1;
                 if self.steady >= STEADY_COUNT {
                     self.steady = 0;

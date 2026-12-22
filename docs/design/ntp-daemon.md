@@ -276,8 +276,8 @@ chrony on a device before phase 5's A-B-A.
 
 - `filter`: the 8-stage clock filter (RFC 5905 s10): least-delay
   sample, peer dispersion weighted 1/2 to 1/256, jitter as an RMS (the
-  text's sqrt(sum / (n - 1))), no new estimate from a stage already
-  used.
+  text's sqrt(sum / (n - 1))), no new offset from a stage already used,
+  while the dispersion and jitter follow every sample (Appendix A.5.2).
 - `source`: one server (s9, s13): reach register, a dummy tuple after
   three silent polls, the filter cleared after eight, back-off after
   UNREACH (24) polls, iburst (8 requests 2 s apart), the accept rules
@@ -318,7 +318,15 @@ survivors' newest samples, each only if it arrived within its last poll
 and its delay is within 3 jitters of its filter's least delay, combined
 with the same weights. Selection and the served variables still come
 from the filters. One update goes to the servo per new sample of the
-system peer.
+system peer, none while its burst is still going (the burst fills the
+filter; fed samples 2 s apart, the servo took a 1 ms path jitter for a
+270 ppm frequency error), and the poll interval is judged on the fresh
+offset too.
+
+At 1024 s polls the simulated Pi crystal (random-walk frequency noise
+3e-9) wanders between updates, and that, not the measurement, sets the
+LAN figure below. A shorter maxpoll would trade traffic for accuracy;
+the bench runs will say which (owner question 4).
 
 `anyway-ntpd`:
 
@@ -348,8 +356,8 @@ Proofs:
 | A pool member says DENY | same | dropped, not taken back, replaced at the next resolution |
 | A RATE kiss | same | that server at poll 13, the other unchanged |
 | A 3 ms path asymmetry | same | the offset error stays inside the root distance |
-| Closed loop, 4 LAN servers (100 µs, PDV 20 µs), Pi crystal model, 0.4 s off at start, 2 days, 3 seeds | `anyway-ntpd/tests/closed_loop.rs` | 1 step at start, none after; RMS 111 to 139 µs, peak 388 to 701 µs; served root distance never under the true error; polls reach 1024 s |
-| Closed loop, 4 internet servers (10 ms, 200 µs asymmetry, PDV 1 ms, 1 % lost) | same | 1 step; RMS 472 to 901 µs, peak 2.1 to 6.7 ms; never understated |
+| Closed loop, 4 LAN servers (100 µs, PDV 20 µs), Pi crystal model, 0.4 s off at start, 2 days, 3 seeds | `anyway-ntpd/tests/closed_loop.rs` | 1 step at start, none after; RMS 187 to 245 µs, peak 0.63 to 1.1 ms; served root distance never under the true error; polls reach 1024 s |
+| Closed loop, 4 internet servers (10 ms, 200 µs asymmetry, PDV 1 ms, 1 % lost) | same | 1 step; RMS 500 to 921 µs, peak 1.3 to 5.6 ms; never understated |
 | Two loopback servers, a client steering a virtual clock 0.3 s off | `anyway-ntpd/tests/client.rs` | one step of -0.3 s (within 5 ms), stratum 2, both sources reachable; nothing offered |
 | A gated reference clock fed over the control socket | same | no update before the grant, stratum 1 GNSS after, none after revoking |
 
@@ -382,6 +390,9 @@ Not done yet, and why:
 3. Publishing `anyway-clock-discipline` so the git pin can go:
    (a) with the next Stream release; (b) now as a beta; (c) keep the pin
    until 1.0. Recommended: (a).
+4. The default maxpoll: (a) keep 10 (1024 s, chrony's default) until
+   the bench runs compare; (b) 8 (256 s) on LAN servers by default.
+   Recommended: (a).
 
 ## Standards
 

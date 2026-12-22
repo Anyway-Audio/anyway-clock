@@ -189,6 +189,13 @@ impl ClockFilter {
         }
         .max(self.precision_s);
         if self.last_used_at_s.is_some_and(|t| first.at_s <= t) {
+            // The peer dispersion and jitter are the filter's now even
+            // when its offset is not new (Appendix A.5.2): only the offset
+            // is not passed on again. Held as of the estimate's own time.
+            if let Some(e) = &mut self.estimate {
+                e.dispersion_s = (dispersion - PHI * (now_s - e.at_s)).max(0.0);
+                e.jitter_s = jitter;
+            }
             return None;
         }
         self.last_used_at_s = Some(first.at_s);
@@ -208,6 +215,20 @@ impl ClockFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sample_that_is_not_the_least_delay_still_lowers_the_dispersion() {
+        let mut f = ClockFilter::new(1e-6);
+        assert!(f.add(0.001, 0.001, 0.0, 0.0).is_some());
+        let before = f.estimate().unwrap().dispersion_at(2.0);
+        assert!(before > 7.0, "seven dummies: {before}");
+        // Longer delays: the first sample stays the least-delay one.
+        for i in 1..4 {
+            assert_eq!(f.add(0.001, 0.002, 0.0, 2.0 * f64::from(i)), None);
+        }
+        let after = f.estimate().unwrap().dispersion_at(6.0);
+        assert!(after < 1.1, "four samples: {after}");
+    }
 
     #[test]
     fn empty_is_nearly_maxdisp_and_gives_nothing() {

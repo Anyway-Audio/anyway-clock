@@ -356,6 +356,12 @@ impl Source {
         self.unreach
     }
 
+    /// True while a burst's requests are still to go: its answers fill
+    /// the filter, and the clock waits for the last.
+    pub fn in_burst(&self) -> bool {
+        self.burst_left > 0
+    }
+
     /// The reach register.
     pub fn reach(&self) -> u8 {
         self.reach

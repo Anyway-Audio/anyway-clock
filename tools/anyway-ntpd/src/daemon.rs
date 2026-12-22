@@ -430,6 +430,9 @@ fn handle(shared: &Shared, request: Request) -> Value {
                 json!({
                     "ok": true,
                     "steer": format!("{:?}", c.steer()).to_lowercase(),
+                    // The steered clock less the system clock: 0 when the
+                    // system clock is the one steered.
+                    "clock_minus_system_s": c.clock_now().since(Timestamp::now()).to_seconds(),
                     "state": d.state.name(),
                     "freq_ppb": d.freq_ppb,
                     "updates": c.stats.updates,

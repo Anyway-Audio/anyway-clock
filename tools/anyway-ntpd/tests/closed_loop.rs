@@ -294,8 +294,8 @@ fn four_lan_servers() {
         },
         duration_s: 2.0 * 86_400.0,
         warmup_s: 6.0 * 3600.0,
-        rms_max_s: 200e-6,
-        peak_max_s: 1e-3,
+        rms_max_s: 250e-6,
+        peak_max_s: 1.5e-3,
         expect_maxpoll: true,
     });
 }

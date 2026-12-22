@@ -104,17 +104,19 @@ fn a_client_follows_two_loopback_servers_and_steps_once() {
         ),
         Some(clock.clone()),
     );
-    // The burst (8 requests, 2 s apart) and the servo's first decision.
+    // The burst (8 requests, 2 s apart) gives the first update, the next
+    // poll (16 s) the second, and the servo decides on the second.
     assert!(
-        wait_for(Duration::from_secs(40), || clock
+        wait_for(Duration::from_secs(60), || clock
             .0
             .lock()
             .unwrap()
             .steps
             .len()
             == 1),
-        "no step: {}",
-        c.ask(&Request::Tracking)
+        "no step: {} {}",
+        c.ask(&Request::Tracking),
+        c.ask(&Request::Sources)
     );
     let step = clock.0.lock().unwrap().steps[0];
     assert!((step + 300_000_000).abs() < 5_000_000, "stepped {step} ns");
@@ -126,6 +128,12 @@ fn a_client_follows_two_loopback_servers_and_steps_once() {
     let t = c.ask(&Request::Tracking);
     assert_eq!(t["ok"], true);
     assert_eq!(t["steer"], "virtual");
+    let d = t["clock_minus_system_s"].as_f64().unwrap();
+    // Stepped onto the servers' time, which is this machine's.
+    assert!(
+        d.abs() < 0.005,
+        "the virtual clock is {d} s from the system's"
+    );
     assert_eq!(t["last"]["stratum"], 2, "{t}");
     let s = c.ask(&Request::Sources);
     let list = s["sources"].as_array().unwrap();
