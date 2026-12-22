@@ -19,3 +19,4 @@ anyway-stream-proto = "0.1.0-beta.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+anyway-ntp = { path = "../anyway-ntp" }
