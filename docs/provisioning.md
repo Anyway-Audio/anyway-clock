@@ -93,9 +93,10 @@ anyway-clock program to render them, so the program must be there:
 `ANYWAY_CLOCK_BIN`, or a release build in the repository) and lets UDP
 123 in from those networks only. Without the program, or with one older
 than `[ntp]`, it warns and NTP stays closed. `06-ptp-services.sh` renders
-chrony.conf with the same `allow` lines and, on timehat, adds
-`ExecStopPost=chronyc selectopts GNSS +noselect` to `anyway-clock.service`
-(see [design.md](design.md), "NTP from the same clock"). Point clients at
+chrony.conf with the same `allow` lines and, on timehat, the card
+`noselect`; `anyway-clock-ntp-gate.path` and the fail-safe let chrony
+select it only while `serve` says GNSS is locked
+(see [design.md](design.md), "No stale claim"). Point clients at
 the address of the port they reach; DHCP option 42 ("NTP servers") is the
 usual way to hand it out.
 

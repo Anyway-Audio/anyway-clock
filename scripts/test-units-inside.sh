@@ -1,0 +1,259 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+#
+# Run by scripts/test-units.sh as root inside a container whose init is
+# systemd: installs this repo's units, sysusers file and fail-safe script
+# as provisioning does, with stand-ins for the hardware only, and checks
+# that no good claim outlives `serve`:
+#   ptp4l   the real one, software timestamps on loopback, domain 110
+#   ts2phc  a script that logs a locked sample a second while
+#           /run/fake-pulse exists, under the real unit's confinement
+#   chronyd the real one with no control of the clock (-x) and a card
+#           that needs no hardware (refclock SHM, refid GNSS, noselect)
+# /src is the repo, /bin-src/anyway-clock the program.
+set -uo pipefail
+
+fails=0
+ok() { echo "ok   $*"; }
+bad() { echo "FAIL $*"; fails=$((fails + 1)); }
+uds=/run/anyway-ptp4l/ptp4l
+get() { timeout 4 pmc -u -b 0 -d 110 -s "${2:-$uds}" "GET $1" 2>/dev/null; }
+class() { get GRANDMASTER_SETTINGS_NP "${1:-$uds}" | awk '$1 == "clockClass" { print $2 }'; }
+priority1() { get PRIORITY1 | awk '$1 == "priority1" { print $2 }'; }
+card() { chronyc selectdata 2>/dev/null | awk '$2 == "GNSS" { print $4 }'; }
+instance() { systemctl show -p InvocationID --value anyway-ptp4l; }
+# within SECONDS COMMAND...: true once the command is, tried 5 times a second.
+within() {
+    local n=$(($1 * 5))
+    shift
+    while [ "$n" -gt 0 ]; do
+        "$@" && return 0
+        sleep 0.2
+        n=$((n - 1))
+    done
+    return 1
+}
+is_class() { [ "$(class)" = "$1" ]; }
+is_card() { [ "$(card)" = "$1" ]; }
+# expect NAME SECONDS COMMAND...
+expect() {
+    local name="$1" secs="$2" t0=$SECONDS
+    shift 2
+    if within "$secs" "$@"; then ok "$name ($((SECONDS - t0)) s)"; else
+        bad "$name: not within $secs s (class '$(class)', card '$(card)')"
+        journalctl -b -q --no-pager -o cat -n 15 -u anyway-clock -u anyway-clock-failsafe -u anyway-clock-ntp-gate -u anyway-ptp4l | grep -v '^/dev/ptp1' | sed 's/^/     | /'
+    fi
+}
+healthy() { expect "$1: class 6 again" 30 is_class 6; }
+
+# --- install, as provision/06-ptp-services.sh does.
+install -d /etc/anyway-clock
+cat > /etc/anyway-clock/clock.toml <<'TOML'
+profile = "timehat"
+interface = "lo"
+domain = 110
+[gnss]
+sanity = false
+[ntp]
+serve = true
+allow = ["192.0.2.0/24"]
+TOML
+install -m 0755 /bin-src/anyway-clock /usr/local/bin/anyway-clock
+anyway-clock config --config /etc/anyway-clock/clock.toml --out /etc/anyway-clock >/dev/null || bad "config renders"
+install -D -m 0644 /src/contrib/sysusers.d/anyway-clock.conf /etc/sysusers.d/anyway-clock.conf
+systemd-sysusers /etc/sysusers.d/anyway-clock.conf
+install -m 0755 /src/contrib/failsafe/anyway-clock-failsafe /usr/local/sbin/anyway-clock-failsafe
+for u in anyway-ptp4l.service anyway-ts2phc.service anyway-clock.service anyway-clock-failsafe.service \
+    anyway-clock-failsafe.timer anyway-clock-ntp-gate.service anyway-clock-ntp-gate.path; do
+    install -m 0644 "/src/contrib/systemd/$u" "/etc/systemd/system/$u"
+done
+# The stand-ins.
+dropin() { install -d "/etc/systemd/system/$1.d" && printf '%b' "$2" > "/etc/systemd/system/$1.d/90-test.conf"; }
+dropin anyway-ptp4l.service '[Service]\nExecStart=\nExecStart=/usr/sbin/ptp4l -f /etc/anyway-clock/ptp4l.conf -S\n'
+dropin anyway-ts2phc.service '[Service]\nExecStart=\nExecStart=/usr/local/bin/fake-ts2phc\nSyslogIdentifier=ts2phc\n'
+cat > /usr/local/bin/fake-ts2phc <<'SH'
+#!/bin/sh
+while :; do
+    [ -e /run/fake-pulse ] && echo "/dev/ptp1 offset          3 s2 freq   -8719"
+    sleep 1
+done
+SH
+chmod +x /usr/local/bin/fake-ts2phc
+touch /run/fake-pulse
+# The card as the rendered chrony.conf has it when serving NTP: noselect.
+grep -q '^refclock .* refid GNSS .*noselect' /etc/anyway-clock/chrony.conf || bad "the rendered chrony.conf holds the card back"
+printf 'refclock SHM 0 refid GNSS noselect\ncmdport 0\n' > /etc/chrony/chrony.conf
+dropin chrony.service '[Unit]\nConditionCapability=\n[Service]\nExecStart=\nExecStart=!/usr/sbin/chronyd -x\n'
+systemctl daemon-reload
+systemctl restart chrony || bad "chronyd starts"
+systemctl enable --now anyway-clock-failsafe.timer anyway-clock-ntp-gate.path anyway-ts2phc anyway-ptp4l anyway-clock >/dev/null 2>&1 ||
+    bad "the units start"
+
+# --- A. healthy.
+expect "A locked: class 6" 30 is_class 6
+same() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: got '$2', want '$3'"; fi; }
+# said NAME SECONDS TEXT: serve's journal of the last SECONDS has TEXT.
+said() {
+    if journalctl -b -q --no-pager -o cat -u anyway-clock --since "-${2}s" | grep -q "$3"; then ok "$1"; else bad "$1"; fi
+}
+same "A priority1 raised from 255 once locked" "$(priority1)" 128
+expect "A chrony may select the card" 15 is_card "-----"
+pid="$(systemctl show -p MainPID --value anyway-clock)"
+same "A serve is not root" "$(ps -o user= -p "$pid" | tr -d ' ')" anyway-clock
+same "A serve has no capability" "$(awk '$1 == "CapEff:" { print $2 }' "/proc/$pid/status")" 0000000000000000
+same "A the read-write socket is root's and the group's" "$(stat -c '%U:%G %a' $uds)" "root:anyway-clock 660"
+runuser -u nobody -- timeout 4 pmc -u -b 0 -d 110 -s $uds -i /tmp/stranger 'SET PRIORITY1 5' >/dev/null 2>&1
+same "A a stranger's SET changes nothing" "$(priority1)" 128
+
+# --- B. stop.
+systemctl stop anyway-clock
+expect "B stop: class 248" 2 is_class 248
+expect "B stop: the card is noselect" 2 is_card "N----"
+systemctl start anyway-clock
+healthy B
+expect "B chrony has the card again" 15 is_card "-----"
+
+# --- C. crash.
+pkill -9 -x anyway-clock
+expect "C kill -9: class 248" 2 is_class 248
+healthy C
+
+# --- D. a settings file serve refuses: the crash loop.
+cp /etc/anyway-clock/clock.toml /root/good.toml
+echo 'profil = "typo"' >> /etc/anyway-clock/clock.toml
+systemctl restart anyway-clock 2>/dev/null
+expect "D bad settings: class 248" 3 is_class 248
+sleep 8
+same "D still 248 after 8 s of the loop" "$(class)" 248
+same "D the card stays noselect" "$(card)" "N----"
+cp /root/good.toml /etc/anyway-clock/clock.toml
+healthy D
+
+# --- E. pulse lost: the class and NTP follow at once, by serve itself.
+rm /run/fake-pulse
+not6() { [ -n "$(class)" ] && [ "$(class)" != 6 ]; }
+expect "E pulse lost: class 6 is left" 8 not6
+expect "E pulse lost: the card is noselect" 3 is_card "N----"
+touch /run/fake-pulse
+healthy E
+expect "E chrony has the card again" 15 is_card "-----"
+
+# --- F. a ptp4l that does not answer, and `systemctl stop anyway-clock`:
+# the stop hook asks for the restart and does not wait for it (waiting
+# would be waiting for this very stop job).
+before="$(instance)"
+kill -STOP "$(systemctl show -p MainPID --value anyway-ptp4l)"
+t0=$SECONDS
+timeout 60 systemctl stop anyway-clock
+took=$((SECONDS - t0))
+if [ "$took" -le 15 ]; then ok "F stop with a silent ptp4l returns ($took s)"; else bad "F stop with a silent ptp4l took $took s"; fi
+replaced() { [ -n "$(instance)" ] && [ "$(instance)" != "$before" ] && is_class 248; }
+expect "F the silent ptp4l is replaced by one at class 248" 20 replaced
+t0=$SECONDS
+timeout 40 systemctl start anyway-clock-failsafe.service
+took=$((SECONDS - t0))
+if [ "$took" -le 12 ]; then ok "F the guard's check is not held up ($took s)"; else bad "F the guard's check took $took s"; fi
+systemctl start anyway-clock
+healthy F
+
+# --- G. the guard restarts a silent ptp4l (and marks it); serve raises
+# the new one; serve dies and ptp4l is silent again. The mark must not
+# say "already restarted": class 6 would stand.
+systemctl stop anyway-clock
+before="$(instance)"
+kill -STOP "$(systemctl show -p MainPID --value anyway-ptp4l)"
+systemctl start anyway-clock-failsafe.service
+expect "G the guard replaces the silent ptp4l" 20 replaced
+systemctl start anyway-clock
+healthy G
+same "G serve removed the guard's mark before it raised" "$([ -e /run/anyway-clock/failsafe-restarted ] && echo there || echo gone)" gone
+before="$(instance)"
+echo 'profil = "typo"' >> /etc/anyway-clock/clock.toml   # serve does not come back
+kill -STOP "$(systemctl show -p MainPID --value anyway-ptp4l)"
+pkill -9 -x anyway-clock
+expect "G silent again with class 6 in it: replaced again, class 248" 60 replaced
+cp /root/good.toml /etc/anyway-clock/clock.toml
+healthy G
+
+# --- H. the stop hook fails and serve stays dead: the timer alone takes
+# back the class and the card.
+install -d /run/systemd/system/anyway-clock.service.d
+printf '[Service]\nExecStopPost=\nExecStopPost=-+/bin/false\nRestart=no\n' > /run/systemd/system/anyway-clock.service.d/99-break.conf
+systemctl daemon-reload
+systemctl restart anyway-clock
+healthy H
+expect "H chrony has the card" 15 is_card "-----"
+pkill -9 -x anyway-clock
+sleep 1
+same "H a second after the kill nothing has lowered it" "$(class)" 6
+expect "H the timer alone: class 248" 47 is_class 248
+expect "H the timer alone: the card is noselect" 3 is_card "N----"
+rm /run/systemd/system/anyway-clock.service.d/99-break.conf
+systemctl daemon-reload
+systemctl restart anyway-clock
+healthy H
+
+# --- I. serve hung: the watchdog, then the stop hook.
+kill -STOP "$(systemctl show -p MainPID --value anyway-clock)"
+expect "I serve hung: class 248" 47 is_class 248
+healthy I
+
+# --- J. no guard timer: serve gives ptp4l nothing above what it starts
+# with, and takes back what stands.
+# (As on an install from before the guard: no timer unit at all.
+# anyway-clock.service wants the timer, and would start one that exists.)
+systemctl stop anyway-clock-failsafe.timer
+mv /etc/systemd/system/anyway-clock-failsafe.timer /root/
+systemctl daemon-reload
+systemctl restart anyway-clock
+sleep 6
+same "J without the timer: class 248 with a locked pulse" "$(class)" 248
+same "J without the timer: the card is noselect" "$(card)" "N----"
+said "J serve says why" 10 withheld
+mv /root/anyway-clock-failsafe.timer /etc/systemd/system/
+systemctl daemon-reload
+systemctl start anyway-clock-failsafe.timer
+systemctl restart anyway-clock
+healthy J
+
+# --- K. the program replaced, the configs not rendered again: ptp4l
+# listens on another socket with class 6. serve sets it back and refuses.
+systemctl stop anyway-clock
+sed -i 's#^uds_address .*#uds_address /run/anyway-ptp4l/old#' /etc/anyway-clock/ptp4l.conf
+systemctl restart anyway-ptp4l
+old=/run/anyway-ptp4l/old
+answers_old() { [ "$(class $old)" = 248 ]; }
+expect "K ptp4l on the old socket" 15 answers_old
+timeout 4 pmc -u -b 0 -d 110 -s $old 'SET GRANDMASTER_SETTINGS_NP clockClass 6 clockAccuracy 0xfe offsetScaledLogVariance 0xffff currentUtcOffset 37 leap61 0 leap59 0 currentUtcOffsetValid 1 ptpTimescale 1 timeTraceable 1 frequencyTraceable 1 timeSource 0x20' >/dev/null
+same "K class 6 left standing there" "$(class $old)" 6
+systemctl start anyway-clock 2>/dev/null
+is_old_248() { [ "$(class $old)" = 248 ]; }
+expect "K serve sets the unreachable ptp4l back" 10 is_old_248
+sleep 3
+said "K serve says what to do" 15 'another version'
+same "K it stays 248 while serve refuses" "$(class $old)" 248
+anyway-clock config --config /etc/anyway-clock/clock.toml --out /etc/anyway-clock >/dev/null
+systemctl restart anyway-ptp4l anyway-clock
+healthy K
+
+# --- M. the fail-safe script is gone (the timer runs and its check fails
+# every time): serve sees a guard that does not work and gives nothing.
+mv /usr/local/sbin/anyway-clock-failsafe /root/
+expect "M no script: serve takes class 6 back itself" 50 is_class 248
+said "M serve says why" 50 'fails'
+mv /root/anyway-clock-failsafe /usr/local/sbin/
+expect "M the script back: class 6 again" 50 is_class 6
+
+# --- L. the guard is quiet while all is well, and the script runs under
+# this system's sh.
+same "L /bin/sh here" "$(readlink -f /bin/sh)" /usr/bin/dash
+sleep 12
+same "L no line from the guard in 10 healthy seconds" "$(journalctl -b -q --no-pager -u anyway-clock-failsafe -u anyway-clock-ntp-gate --since -10s | wc -l)" 0
+same "L nothing failed" "$(systemctl --failed --no-legend --plain | grep -c anyway)" 0
+
+if [ "$fails" -ne 0 ]; then
+    echo "test-units: $fails failed"
+    exit 1
+fi
+echo "test-units: all passed"

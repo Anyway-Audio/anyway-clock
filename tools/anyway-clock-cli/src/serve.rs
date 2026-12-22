@@ -10,18 +10,16 @@
 //! when something changes.
 
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyway_clock_core::chrony;
 use anyway_clock_core::files::write_atomic;
 use anyway_clock_core::metrics::{self, Context};
 use anyway_clock_core::pin::{self, Action, Role};
 use anyway_clock_core::pmc::{GrandmasterSettings, Management, Pmc};
 use anyway_clock_core::quality::State;
-use anyway_clock_core::render::GNSS_REFID;
 use anyway_clock_core::sanity::{self, Tracker};
 use anyway_clock_core::settings::Settings;
 use anyway_clock_core::sm::LeapTable;
@@ -41,6 +39,12 @@ pub struct Options {
     pub identities: bool,
     /// Time between passes.
     pub interval: Duration,
+    /// Run without the fail-safe timer (`--without-failsafe`): for a
+    /// bench with no systemd. Nothing then takes a class back when
+    /// `serve` dies.
+    pub without_failsafe: bool,
+    /// The folder of the rendered configs (the settings file's).
+    pub rendered: Option<PathBuf>,
 }
 
 impl Default for Options {
@@ -50,6 +54,8 @@ impl Default for Options {
             apply_quality: false,
             identities: false,
             interval: Duration::from_secs(1),
+            without_failsafe: false,
+            rendered: None,
         }
     }
 }
@@ -87,6 +93,9 @@ pub struct Memory {
     /// After the last pass ptp4l answered and announces no more than the
     /// clock can show: the heartbeat may be written.
     pub claim_in_hand: bool,
+    /// Why nothing above what ptp4l starts with may be announced (the
+    /// fail-safe guard is not there to take it back); None: it may.
+    pub withhold: Option<String>,
 }
 
 /// How often the NTP gate is sent again unchanged: chronyd, restarted,
@@ -212,13 +221,48 @@ pub fn claims_more(a: &GrandmasterSettings, b: &GrandmasterSettings) -> bool {
 pub const HEARTBEAT_MARGIN: Duration = Duration::from_secs(30);
 
 /// The heartbeat file's text: the time since boot it was written at, and
-/// for how many seconds it stands (`interval` plus [`HEARTBEAT_MARGIN`]).
+/// for how many seconds it stands: the time to the next one (`interval`,
+/// or [`WATCHDOG_STEP`] of a longer wait) plus [`HEARTBEAT_MARGIN`].
 pub fn heartbeat_text(uptime_s: f64, interval: Duration) -> String {
     format!(
         "{} {}\n",
         uptime_s as u64,
-        (interval + HEARTBEAT_MARGIN).as_secs()
+        (interval.min(WATCHDOG_STEP) + HEARTBEAT_MARGIN).as_secs()
     )
+}
+
+/// What `serve` asks of chrony, for the root helper to apply
+/// (`anyway-clock-failsafe ntp`): the word "open" (the card's clock may
+/// be selected) or "closed". `serve` is not root and chronyd takes
+/// `selectopts` from root or its own user only. The helper gives "open"
+/// only with a fresh heartbeat beside it. When "closed" cannot be written
+/// the file is removed: no file is closed too.
+pub fn write_gate(path: &Path, open: bool) -> Result<(), String> {
+    let text = if open { "open\n" } else { "closed\n" };
+    match write_atomic(path, text, false) {
+        Ok(()) => Ok(()),
+        Err(e) if !open => match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(r) if r.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(format!("{}: {e}", path.display())),
+        },
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// The management socket in a rendered `ptp4l.conf`, when it is not the
+/// one the settings give: the config (and the ptp4l running from it) was
+/// rendered by another version of this program.
+pub fn stale_socket(rendered: &str, uds: &str) -> Option<String> {
+    rendered
+        .lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            (w.next() == Some("uds_address")).then(|| w.next())?
+        })
+        .find(|v| v.starts_with('/'))
+        .filter(|v| *v != uds)
+        .map(str::to_string)
 }
 
 /// Writes the heartbeat: "serve is running and ptp4l announces no more
@@ -242,12 +286,19 @@ fn unix_now() -> u64 {
 /// One pass's decisions, given what was read. Returns the lines to say,
 /// and leaves in `memory.claim_in_hand` whether ptp4l now announces no
 /// more than the clock can show.
-pub fn pass(
+///
+/// `before_raise` runs before any SET that does not lower what ptp4l
+/// announces. It tells the fail-safe guard (the heartbeat,
+/// which is true at that moment: ptp4l announces no more than can be
+/// shown; and the guard's mark removed); when that fails nothing is
+/// raised, since the guard would take it back at the end of every lease.
+pub fn pass_gated(
     management: &dyn Management,
     report: &Report,
     apply_quality: bool,
     utc: &Utc,
     memory: &mut Memory,
+    before_raise: &mut dyn FnMut() -> Result<(), String>,
 ) -> Vec<String> {
     let mut lines = Vec::new();
     if report.state == State::Locked {
@@ -299,7 +350,21 @@ pub fn pass(
     // lock, then degraded), as the NTP gate takes it in the same pass. A
     // class kept because nothing could be seen would be a claim with
     // nothing behind it.
-    let want = wanted(report, utc);
+    let mut want = wanted(report, utc);
+    if let Some(why) = &memory.withhold {
+        // Nothing would take a claim back: none is made.
+        let honest = want;
+        want = GrandmasterSettings {
+            utc_offset: honest.utc_offset,
+            ..GrandmasterSettings::startup(honest.quality.variance)
+        };
+        if honest != want {
+            lines.push(format!(
+                "quality: {} withheld, class 248 announced: {why}",
+                status::quality_text(honest.quality)
+            ));
+        }
+    }
     let current = report.readings.pmc.grandmaster.as_ref().ok().copied();
     memory.claim_in_hand = match (report.announced(), current) {
         // ptp4l does not answer: what it announces is not known.
@@ -317,7 +382,25 @@ pub fn pass(
                 Some(c) => c != want,
                 None => announced != want.quality || memory.sent != Some(want),
             };
-            if differs {
+            // A SET that takes nothing back gives something: the guard
+            // is told first.
+            let lowers = match current {
+                Some(c) => claims_more(&c, &want),
+                None => status::overstates(announced, want.quality),
+            };
+            let told = if differs && !lowers {
+                before_raise()
+            } else {
+                Ok(())
+            };
+            if let Err(e) = &told {
+                lines.push(format!(
+                    "quality: {} not raised to {}: the fail-safe guard could not be told ({e})",
+                    status::quality_text(announced),
+                    status::quality_text(want.quality)
+                ));
+            }
+            if differs && told.is_ok() {
                 match management.set_grandmaster_settings(&want) {
                     Ok(()) => {
                         memory.sent = Some(want);
@@ -558,8 +641,86 @@ pub fn kept_role(
     }
 }
 
-/// The longest sleep between watchdog messages.
-const WATCHDOG_STEP: Duration = Duration::from_secs(5);
+/// The longest sleep between watchdog messages (and heartbeats).
+pub const WATCHDOG_STEP: Duration = Duration::from_secs(5);
+
+/// The timer that runs the fail-safe guard.
+const GUARD_TIMER: &str = "anyway-clock-failsafe.timer";
+/// How often its presence is checked.
+const GUARD_CHECK: Duration = Duration::from_secs(30);
+
+/// The oneshot the timer runs.
+const GUARD_CHECK_UNIT: &str = "anyway-clock-failsafe.service";
+
+/// Whether the fail-safe guard is there: its timer active (`systemctl
+/// is-active`) and its last check not failed (`is-failed`: a script that
+/// is not installed fails every run). Without it a class given to ptp4l
+/// would stand when `serve` is gone.
+pub fn guard_active(systemctl: &str) -> Result<(), String> {
+    let ask = |verb: &str, unit: &str| {
+        let args = [verb, "--quiet", unit].map(String::from);
+        anyway_clock_core::run::Command::new(systemctl, &args, Duration::from_secs(3)).output()
+    };
+    let fix =
+        "install and start it (docs/getting-started.md step 5), or run with --without-failsafe";
+    ask("is-active", GUARD_TIMER)
+        .map_err(|e| format!("the fail-safe timer ({GUARD_TIMER}) is not active ({e}): {fix}"))?;
+    // is-failed succeeds when the unit HAS failed.
+    match ask("is-failed", GUARD_CHECK_UNIT) {
+        Ok(_) => Err(format!(
+            "the fail-safe check ({GUARD_CHECK_UNIT}) fails: see its journal; {fix}"
+        )),
+        Err(_) => Ok(()),
+    }
+}
+
+/// The program was replaced and the configs were not rendered again: the
+/// running ptp4l listens where the old version put its socket, out of
+/// this version's reach, with whatever class it was last given and (the
+/// old units) nothing to take it back. Sets that ptp4l back to what it
+/// starts with, and says what to do. `Some`: serve must not go on.
+fn refuse_stale_install(settings: &Settings, options: &Options) -> Option<String> {
+    let conf = options.rendered.as_ref()?.join("ptp4l.conf");
+    let old = stale_socket(
+        &std::fs::read_to_string(&conf).ok()?,
+        &settings.linuxptp.uds,
+    )?;
+    let pmc = Pmc {
+        program: settings.linuxptp.pmc.clone(),
+        uds_ro: old.clone(),
+        uds: old.clone(),
+        domain: settings.domain,
+        timeout: Duration::from_secs(3),
+    };
+    let done = match pmc.snapshot().grandmaster {
+        Ok(g) => {
+            let start = GrandmasterSettings {
+                utc_offset: g.utc_offset,
+                ..GrandmasterSettings::startup(g.quality.variance)
+            };
+            if g == start {
+                "ptp4l there announces class 248".to_string()
+            } else {
+                match pmc.set_grandmaster_settings(&start) {
+                    Ok(()) => format!(
+                        "ptp4l there was set back from class {} to class 248",
+                        g.quality.class
+                    ),
+                    Err(e) => format!(
+                        "ptp4l there announces class {} and could NOT be set back ({e}): stop it",
+                        g.quality.class
+                    ),
+                }
+            }
+        }
+        Err(e) => format!("no ptp4l answers there ({e})"),
+    };
+    Some(format!(
+        "{} is from another version of anyway-clock: its management socket is {old}, this version's is {}. {done}. Render the configs again and install this version's units (run provisioning again, or docs/getting-started.md steps 4 and 5)",
+        conf.display(),
+        settings.linuxptp.uds
+    ))
+}
 
 /// Runs until killed.
 pub fn run(
@@ -569,6 +730,9 @@ pub fn run(
     last_lock_path: &Path,
     version: &str,
 ) -> Result<ExitCode, String> {
+    if let Some(why) = refuse_stale_install(settings, options) {
+        return Err(why);
+    }
     let started = Instant::now();
     let start_time = unix_now();
     let text = Arc::new(Mutex::new(String::new()));
@@ -612,7 +776,10 @@ pub fn run(
     let mut last_role_error = None;
     let mut last_role = None;
     let heartbeat_path = last_lock_path.with_file_name("heartbeat");
+    let mark_path = last_lock_path.with_file_name("failsafe-restarted");
+    let gate_path = last_lock_path.with_file_name("ntp-gate");
     let mut heartbeat_said = None;
+    let mut guard_checked: Option<Instant> = None;
     let notifier = Notifier::from_env();
     notifier.send("READY=1");
     loop {
@@ -635,12 +802,28 @@ pub fn run(
             &mut memory.tracker,
             started.elapsed(),
         );
-        // The NTP gate first: the pmc SETs below may each wait for their
-        // time limit, and a lost lock must reach chrony at once.
-        let mut set = |selectable: bool| {
-            chrony::set_selectable(&programs.chronyc, GNSS_REFID, selectable, programs.timeout)
-        };
-        let gate_line = ntp_gate(settings, &report, Instant::now(), &mut memory, &mut set);
+        // Is the guard there to take a class back? Asked at the start
+        // and every 30 s.
+        if !options.without_failsafe && guard_checked.is_none_or(|t| t.elapsed() >= GUARD_CHECK) {
+            memory.withhold = guard_active("systemctl").err();
+            guard_checked = Some(Instant::now());
+        }
+        // The NTP gate: serve writes what it asks for, and the root
+        // helper (anyway-clock-ntp-gate.path) tells chronyd. Closing
+        // comes first: the pmc SETs below may each wait for their time
+        // limit, and a lost lock must reach chrony at once. Opening
+        // comes after the heartbeat, without which the helper gives
+        // nothing.
+        let mut set = |open: bool| write_gate(&gate_path, open);
+        let open = report.state == State::Locked && memory.withhold.is_none();
+        let mut gate_line = None;
+        if !open {
+            let mut closed = report.clone();
+            if closed.state == State::Locked {
+                closed.state = State::FreeRunning;
+            }
+            gate_line = ntp_gate(settings, &closed, Instant::now(), &mut memory, &mut set);
+        }
         let now = unix_now() as i64;
         let leaps = table.unwrap_or_default();
         let date_trusted = report
@@ -649,19 +832,42 @@ pub fn run(
             .as_ref()
             .is_ok_and(|t| t.synchronised());
         let utc = utc(&leaps, now, date_trusted);
-        let mut lines = pass(&pmc, &report, options.apply_quality, &utc, &mut memory);
-        lines.extend(gate_line);
+        // Before anything is raised: the heartbeat (true now, ptp4l
+        // announces no more than can be shown), and the guard's mark
+        // gone (it says "this ptp4l has been given nothing").
+        let mut before_raise = || {
+            write_heartbeat(&heartbeat_path, options.interval)?;
+            match std::fs::remove_file(&mark_path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!("{}: {e}", mark_path.display())),
+            }
+        };
+        let mut lines = pass_gated(
+            &pmc,
+            &report,
+            options.apply_quality,
+            &utc,
+            &mut memory,
+            &mut before_raise,
+        );
         // The heartbeat the fail-safe guard reads: only after a pass that
         // left ptp4l announcing no more than can be shown.
+        let mut beating = false;
         if memory.claim_in_hand {
             let written = write_heartbeat(&heartbeat_path, options.interval).err();
+            beating = written.is_none();
             if written != heartbeat_said {
                 if let Some(e) = &written {
-                    eprintln!("anyway-clock: heartbeat not written ({e}): the fail-safe guard will return ptp4l to class 248");
+                    eprintln!("anyway-clock: heartbeat not written ({e}): the fail-safe guard returns ptp4l to class 248, and nothing is raised until it can be");
                 }
                 heartbeat_said = written;
             }
         }
+        if open && beating {
+            gate_line = ntp_gate(settings, &report, Instant::now(), &mut memory, &mut set);
+        }
+        lines.extend(gate_line);
         if let Some(line) = send_sm(settings, &report, &leaps, now, &mut sm_socket, &mut memory) {
             if line != sm_said {
                 eprintln!("anyway-clock: {line}");
@@ -715,6 +921,11 @@ pub fn run(
             }
             std::thread::sleep(rest.min(WATCHDOG_STEP));
             notifier.send("WATCHDOG=1");
+            // The heartbeat at least every 5 s, so that it stands no
+            // longer at a long --interval than at a short one.
+            if beating {
+                beating = write_heartbeat(&heartbeat_path, options.interval).is_ok();
+            }
         }
     }
 }
@@ -726,6 +937,19 @@ mod tests {
     use anyway_clock_core::status::Readings;
     use anyway_clock_core::{chrony, gpsd, ts2phc};
     use std::cell::RefCell;
+
+    /// A pass with a guard that can always be told.
+    fn pass(
+        management: &dyn Management,
+        report: &Report,
+        apply_quality: bool,
+        utc: &Utc,
+        memory: &mut Memory,
+    ) -> Vec<String> {
+        pass_gated(management, report, apply_quality, utc, memory, &mut || {
+            Ok(())
+        })
+    }
 
     /// A recording ptp4l: SETs are kept, and change the next snapshot.
     struct Fake {
@@ -1426,10 +1650,176 @@ mod tests {
         assert_eq!(kept_role(Err("x".into()), &mut last, &mut said), Role::Auto);
     }
 
+    /// A locked report against a ptp4l that announces `pmc`.
+    fn locked_report(f: &Fake) -> Report {
+        let readings = Readings {
+            pmc: f.snapshot(),
+            ts2phc: locked_sample(),
+            gpsd: Ok(gpsd::parse(&fixture("gpsd-no-device.jsonl"))),
+            chrony: Ok(chrony::parse_tracking(&fixture("chronyc-tracking-phc.csv")).unwrap()),
+            chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
+            leaps: None,
+            leaps_refused: None,
+            unix_now: 1_798_761_600,
+            ntp: None,
+            uptime: None,
+        };
+        status::assess(&settings(), readings, Role::Auto, None)
+    }
+
+    #[test]
+    fn nothing_is_raised_unless_the_guard_can_be_told_first() {
+        // The heartbeat (and the guard's mark) come before a raise: when
+        // they cannot be written the class is left, not raised and then
+        // taken back by the guard every lease.
+        let f = fake("pmc-leading.txt", false);
+        let mut m = Memory::default();
+        let r = locked_report(&f);
+        let lines = pass_gated(&f, &r, true, &UTC37, &mut m, &mut || {
+            Err("heartbeat: No space left on device".into())
+        });
+        assert!(f.sets.borrow().is_empty(), "{:?}", f.sets.borrow());
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("not raised") && l.contains("No space left")),
+            "{lines:?}"
+        );
+        // Told first, then raised: the gate runs before the SET.
+        let seen = RefCell::new(None);
+        let lines = pass_gated(&f, &r, true, &UTC37, &mut m, &mut || {
+            *seen.borrow_mut() = Some(f.sets.borrow().len());
+            Ok(())
+        });
+        assert_eq!(*seen.borrow(), Some(0));
+        assert_eq!(f.sets.borrow().len(), 1, "{lines:?}");
+        assert_eq!(f.snapshot().default.unwrap().quality.class, 6);
+        // Lowering never asks: class 6 announced, the pulse gone.
+        let readings = Readings {
+            pmc: f.snapshot(),
+            ts2phc: Some(Ok(None)),
+            gpsd: Ok(gpsd::parse(&fixture("gpsd-no-device.jsonl"))),
+            chrony: Ok(chrony::parse_tracking(&fixture("chronyc-tracking-phc.csv")).unwrap()),
+            chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
+            leaps: None,
+            leaps_refused: None,
+            unix_now: 1_798_761_600,
+            ntp: None,
+            uptime: None,
+        };
+        let r = status::assess(&settings(), readings, Role::Auto, None);
+        pass_gated(&f, &r, true, &UTC37, &mut m, &mut || {
+            panic!("a lowering SET must not wait for the gate")
+        });
+        assert_ne!(f.snapshot().default.unwrap().quality.class, 6);
+    }
+
+    #[test]
+    fn without_the_guard_the_clock_stays_at_what_ptp4l_starts_with() {
+        // No fail-safe timer (an old install with a new program): nothing
+        // would take a class back if serve died, so none is given, and
+        // one that stands is taken back.
+        let f = fake("pmc-leading.txt", false);
+        let mut m = Memory {
+            withhold: Some("the fail-safe timer is not active".into()),
+            ..Memory::default()
+        };
+        let r = locked_report(&f);
+        let lines = pass(&f, &r, true, &UTC37, &mut m);
+        assert!(f.sets.borrow().is_empty(), "{:?}", f.sets.borrow());
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("withheld") && l.contains("fail-safe timer")),
+            "{lines:?}"
+        );
+        let g = fake("pmc-leading-gnss.txt", false);
+        let r = locked_report(&g);
+        pass(&g, &r, true, &UTC37, &mut m);
+        let q = g.snapshot().grandmaster.unwrap();
+        assert_eq!(q.quality.class, 248);
+        assert!(!q.time_traceable && !q.ptp_timescale && !q.utc_offset_valid);
+    }
+
+    #[test]
+    fn the_guard_must_be_there_and_working() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("anyway-clock-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A stand-in systemctl: $1 the timer's state, $2 the check's.
+        let fake = |timer: &str, check: &str| {
+            let p = dir.join(format!("systemctl-{timer}-{check}"));
+            std::fs::write(
+                &p,
+                format!(
+                    "#!/bin/sh\ncase \"$1 $3\" in\n\"is-active anyway-clock-failsafe.timer\") [ {timer} = active ] ;;\n\"is-failed anyway-clock-failsafe.service\") [ {check} = failed ] ;;\n*) exit 9 ;;\nesac\n"
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p.to_str().unwrap().to_string()
+        };
+        assert_eq!(guard_active(&fake("active", "ok")), Ok(()));
+        let e = guard_active(&fake("inactive", "ok")).unwrap_err();
+        assert!(
+            e.contains("anyway-clock-failsafe.timer") && e.contains("--without-failsafe"),
+            "{e}"
+        );
+        // The timer runs, but its check fails every time (the script is
+        // not installed, say): no guard.
+        let e = guard_active(&fake("active", "failed")).unwrap_err();
+        assert!(
+            e.contains("anyway-clock-failsafe.service") && e.contains("fails"),
+            "{e}"
+        );
+        assert!(guard_active("/nonexistent/systemctl").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_ntp_gate_file_is_one_word() {
+        let dir = std::env::temp_dir().join(format!("anyway-clock-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("ntp-gate");
+        write_gate(&p, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "open\n");
+        write_gate(&p, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "closed\n");
+        // Closing where nothing can be written: the file is removed, and
+        // no file is closed to the guard.
+        write_gate(&p, true).unwrap();
+        let blocked = dir.join("ntp-gate.tmp");
+        std::fs::create_dir_all(blocked.join("x")).unwrap();
+        let r = write_gate(&p, false);
+        assert!(r.is_ok() || !p.exists(), "{r:?}");
+        assert!(!p.exists() || std::fs::read_to_string(&p).unwrap() == "closed\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_ptp4l_config_from_before_this_program_is_seen() {
+        // The program was replaced and nothing else: the rendered config
+        // (and the running ptp4l) still have the old socket.
+        let old = "[global]\ndomainNumber 110\nuds_address /var/run/ptp4l\nuds_ro_address /var/run/ptp4lro\n";
+        assert_eq!(
+            stale_socket(old, "/run/anyway-ptp4l/ptp4l").as_deref(),
+            Some("/var/run/ptp4l")
+        );
+        let new = "[global]\nuds_address               /run/anyway-ptp4l/ptp4l\n";
+        assert_eq!(stale_socket(new, "/run/anyway-ptp4l/ptp4l"), None);
+        // No such line, or no config: nothing to say.
+        assert_eq!(stale_socket("[global]\n", "/run/anyway-ptp4l/ptp4l"), None);
+        assert_eq!(stale_socket("uds_address relative\n", "/run/x"), None);
+    }
+
     #[test]
     fn the_heartbeat_file_says_when_and_for_how_long() {
         assert_eq!(heartbeat_text(1234.9, Duration::from_secs(1)), "1234 31\n");
-        assert_eq!(heartbeat_text(10.0, Duration::from_secs(60)), "10 90\n");
+        // A long interval: it is written every 5 s of the wait, so it
+        // stands no longer than at a short one.
+        assert_eq!(heartbeat_text(10.0, Duration::from_secs(60)), "10 35\n");
         let dir = std::env::temp_dir().join(format!("anyway-clock-hb-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let p = dir.join("heartbeat");

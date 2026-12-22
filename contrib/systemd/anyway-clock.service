@@ -9,7 +9,7 @@
 [Unit]
 Description=Anyway Clock (role, honest quality, metrics)
 After=anyway-ptp4l.service
-Wants=anyway-ptp4l.service anyway-clock-failsafe.timer
+Wants=anyway-ptp4l.service anyway-clock-failsafe.timer anyway-clock-ntp-gate.path
 # A settings file serve refuses, or a bad program, fails at once and for
 # ever: keep trying (each failure runs ExecStopPost), never give up.
 StartLimitIntervalSec=0
@@ -31,13 +31,16 @@ SupplementaryGroups=systemd-journal
 UMask=0007
 ExecStart=/usr/local/bin/anyway-clock serve --config /etc/anyway-clock/clock.toml --apply-quality
 # Whenever serve is not running, ptp4l must not go on announcing the last
-# class serve gave it. This runs after every stop: by hand, a crash, the
-# watchdog, a settings file serve refused. As root ("+"): it SETs on
-# ptp4l's socket and may restart ptp4l.
-ExecStopPost=+/usr/local/sbin/anyway-clock-failsafe stop
-# The stop hook's own note (the ptp4l it had to restart), and pmc's socket
-# beside ptp4l's.
-ReadWritePaths=-/run/anyway-clock-failsafe -/run/anyway-ptp4l
+# class serve gave it, nor chrony answer at stratum 1. This runs after
+# every stop: by hand, a crash, the watchdog, a settings file serve
+# refused. As root and outside this unit's confinement ("+"): it SETs on
+# ptp4l's socket, tells chronyd, and may ask for a restart of ptp4l
+# (without waiting for it). "-": when it fails the unit is restarted all
+# the same, and the guard timer does its work.
+ExecStopPost=-+/usr/local/sbin/anyway-clock-failsafe stop
+# serve ends at SIGTERM; the stop hook needs at most its time limits
+# (chronyc twice and pmc twice, 3 s each).
+TimeoutStopSec=20
 Restart=always
 RestartSec=2
 StateDirectory=anyway-clock

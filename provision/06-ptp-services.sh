@@ -28,7 +28,7 @@ fingerprint() {
     cat /usr/local/bin/anyway-clock /usr/local/sbin/anyway-clock-failsafe \
         "$ETC_DIR"/clock.toml "$ETC_DIR"/ptp4l.conf \
         "$ETC_DIR"/ts2phc.conf /etc/systemd/system/anyway-*.service \
-        /etc/systemd/system/anyway-clock-failsafe.timer \
+        /etc/systemd/system/anyway-*.timer /etc/systemd/system/anyway-*.path \
         /etc/systemd/system/anyway-clock.service.d/*.conf 2>/dev/null | sha256sum
 }
 before="$(fingerprint)"
@@ -95,8 +95,14 @@ units=(anyway-ptp4l anyway-clock)
 for u in "${units[@]}"; do
     install -m 0644 "$UNITS/$u.service" "/etc/systemd/system/$u.service"
 done
-install -m 0644 "$UNITS/anyway-clock-failsafe.service" /etc/systemd/system/anyway-clock-failsafe.service
-install -m 0644 "$UNITS/anyway-clock-failsafe.timer" /etc/systemd/system/anyway-clock-failsafe.timer
+# The guard's own units: its timer, and the helper that tells chronyd what
+# serve asks for (serve is not root).
+guard_units=(anyway-clock-failsafe.service anyway-clock-failsafe.timer
+    anyway-clock-ntp-gate.service anyway-clock-ntp-gate.path)
+guard_changed=0
+for u in "${guard_units[@]}"; do
+    install_if_changed 0644 "$UNITS/$u" "/etc/systemd/system/$u" && guard_changed=1
+done
 
 # SERVE_ARGS from site.env: a drop-in that adds them to `serve`.
 dropin=/etc/systemd/system/anyway-clock.service.d/10-site.conf
@@ -112,25 +118,22 @@ if [ -n "${SERVE_ARGS:-}" ]; then
 else
     rm -f "$dropin"
 fi
-# Serving NTP on timehat: `serve` lets chrony select the card's clock only
-# while GNSS is locked. When serve stops (or dies), put noselect back, so
-# chrony does not go on answering at stratum 1 on a card nobody watches.
-gate=/etc/systemd/system/anyway-clock.service.d/20-ntp-gate.conf
-if [ "$profile" = timehat ] && grep -qv '^[[:space:]]*\(#\|$\)' "$ETC_DIR/ntp-allow.txt" 2>/dev/null; then
-    install -d -m 0755 "$(dirname "$gate")"
-    # chronyd takes `selectopts` only on its Unix socket, in a folder open
-    # to root and its own user (chronyc(1)). serve is neither, so, serving
-    # NTP only, it may pass file permissions (DAC_OVERRIDE) and write that
-    # one folder; the rest of its confinement stands. The stop hook runs
-    # as root ("+").
-    printf '# Written by anyway-clock provision/06-ptp-services.sh: serving NTP, the\n# card is noselect whenever serve is not running.\n[Service]\nAmbientCapabilities=CAP_DAC_OVERRIDE\nCapabilityBoundingSet=CAP_DAC_OVERRIDE\nReadWritePaths=/run/chrony\nExecStopPost=-+/usr/bin/chronyc selectopts GNSS +noselect\n' > "$tmp2"
-    install_if_changed 0644 "$tmp2" "$gate" && log "serving NTP: chrony gets noselect for the card whenever serve stops"
-else
-    rm -f "$gate"
-fi
+# Serving NTP on timehat, chrony may select the card's clock only while
+# GNSS is locked: serve asks, anyway-clock-ntp-gate tells chronyd, and the
+# fail-safe takes it back when serve stops or dies. An earlier version did
+# this with a drop-in that gave serve a capability: gone.
+rm -f /etc/systemd/system/anyway-clock.service.d/20-ntp-gate.conf
 systemctl daemon-reload
-systemctl enable "${units[@]/%/.service}" chrony.service anyway-clock-failsafe.timer >/dev/null
-systemctl start anyway-clock-failsafe.timer
+systemctl enable "${units[@]/%/.service}" chrony.service \
+    anyway-clock-failsafe.timer anyway-clock-ntp-gate.path >/dev/null
+# `enable --now` and `start` leave a running unit on its old definition:
+# restart the guard's when they changed, start them when they are not up.
+if [ "$guard_changed" -eq 1 ]; then
+    systemctl restart anyway-clock-failsafe.timer anyway-clock-ntp-gate.path
+    log "fail-safe units (re)started"
+else
+    systemctl start anyway-clock-failsafe.timer anyway-clock-ntp-gate.path
+fi
 
 if "$(dirname "$0")/04-nic-check.sh" >/dev/null 2>&1; then
     after="$(fingerprint)"

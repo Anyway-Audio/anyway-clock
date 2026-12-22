@@ -3,14 +3,27 @@
 ## Unreleased
 
 - Fixes from the 2026-12-22 review. **Upgrading: run provisioning again
-  (or follow getting-started step 5): there is a new user, a new script
-  and a timer, and ptp4l's socket has moved.**
-  - No stale claim: ptp4l no longer keeps class 6 when `serve` is
-    stopped, crash-loops, hangs or refuses `clock.toml`. A stop hook
-    (`anyway-clock-failsafe stop`) and a 10 s guard timer
+  (or follow getting-started steps 4 and 5, with the restarts): there is
+  a new user, a new script, a timer and a path unit, and ptp4l's socket
+  has moved. Do not replace the program alone: the running ptp4l would
+  keep the class it was last given, on a socket the new program does not
+  use, with nothing to take it back. The new `serve` detects that, sets
+  that ptp4l back to class 248 and refuses to run; and it announces
+  nothing above class 248 while `anyway-clock-failsafe.timer` is not
+  active (`--without-failsafe` for a bench with no systemd).**
+  - No stale claim: ptp4l no longer keeps class 6, nor chrony stratum 1,
+    when `serve` is stopped, crash-loops, hangs or refuses `clock.toml`.
+    A stop hook (`anyway-clock-failsafe stop`) and a 10 s guard timer
     (`anyway-clock-failsafe.timer`, on a heartbeat `serve` writes) each
-    return ptp4l to class 248; ptp4l starts at 248 after a reboot. The
-    watchdog is 30 s (was 60) and `serve` restarts without a start limit.
+    return ptp4l to class 248 and chrony's card to `noselect`; ptp4l
+    starts at 248 after a reboot. Worst case with the hook failing too:
+    about 43 s (47 s at `--interval 60`), 58 s when ptp4l must be
+    restarted. The guard lowers the class, not priority1. The watchdog
+    is 30 s (was 60) and `serve` restarts without a start limit.
+  - The NTP gate no longer needs `serve` to reach chronyd: `serve`
+    writes what it asks for and `anyway-clock-ntp-gate.path` (root)
+    applies it. The drop-in `20-ntp-gate.conf` is removed by
+    provisioning; remove it by hand on a manual install.
   - A ts2phc journal that cannot be read lowers the class (was: the
     announced class was left standing).
   - ts2phc sample ages are measured on the monotonic clock
@@ -23,7 +36,7 @@
     leap-seconds list on every pass (were frozen at the last class
     change; the leap flags were never set).
   - systemd hardening: `serve` runs as the new user `anyway-clock`
-    without capabilities; ptp4l and ts2phc keep four and two
+    without any capability; ptp4l and ts2phc keep four and two
     capabilities and a read-only file system. ptp4l's sockets are now
     `/run/anyway-ptp4l/ptp4l` (0660, group `anyway-clock`) and
     `ptp4l-ro`. Run `status` and `pmc` with sudo: ptp4l no longer has

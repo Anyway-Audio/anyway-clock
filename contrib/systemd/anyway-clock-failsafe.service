@@ -7,12 +7,15 @@
 # restart ptp4l. It needs neither the anyway-clock program nor its
 # settings file.
 [Unit]
-Description=Anyway Clock fail-safe: class 248 unless serve is healthy
-After=anyway-ptp4l.service
-
+Description=Anyway Clock fail-safe: class 248 and no stratum 1 unless serve is healthy
+# Not ordered after ptp4l: a restart of ptp4l in progress (which this
+# script may have asked for) must not hold the next check back.
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/anyway-clock-failsafe check
+# At most its time limits (chronyc twice and pmc twice, 3 s each); a run
+# that hangs must not stand in the way of the next.
+TimeoutStartSec=30
 # What it says (only when it acts) is a warning; the start and finish
 # lines of a unit run every 10 s are not kept.
 SyslogLevel=warning
@@ -25,9 +28,7 @@ PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
-# pmc binds its own socket beside ptp4l's (missing while ptp4l is stopped).
-ReadWritePaths=-/run/anyway-ptp4l
-# Where it notes the ptp4l it restarted, so a ptp4l that stays silent is
-# restarted once and not every 10 s.
-RuntimeDirectory=anyway-clock-failsafe
-RuntimeDirectoryPreserve=yes
+# pmc binds its own socket beside ptp4l's and chronyc beside chronyd's
+# (each missing while its daemon is stopped); the mark of a ptp4l it
+# restarted is kept in serve's folder, where serve removes it.
+ReadWritePaths=-/run/anyway-ptp4l -/run/chrony -/run/anyway-clock

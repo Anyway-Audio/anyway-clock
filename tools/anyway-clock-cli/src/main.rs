@@ -43,9 +43,14 @@ Usage:
       `serve` applies a waiting role when the lock comes.
   anyway-clock serve [--config FILE] [--metrics ADDR:PORT] [--apply-quality]
                      [--metrics-identities] [--interval SECONDS]
+                     [--without-failsafe]
       Run: check every pass, apply the role, and with --apply-quality
       announce the quality the clock can show. --metrics serves Prometheus
       text at http://ADDR:PORT/metrics, read-only, to the local subnet.
+      Nothing above class 248 is announced unless the fail-safe timer
+      (anyway-clock-failsafe.timer) is active: it takes the class back
+      when serve is gone. --without-failsafe, for a bench with no
+      systemd, announces it anyway.
   anyway-clock survey [--seconds N]
       Average gpsd's 3D fixes for N seconds (default 600) and print the
       [gnss.survey] block for clock.toml, which the GNSS sanity check
@@ -235,6 +240,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 );
             }
             "--apply-quality" if command == "serve" => serve_opts.apply_quality = true,
+            "--without-failsafe" if command == "serve" => serve_opts.without_failsafe = true,
             "--metrics-identities" if command == "serve" => serve_opts.identities = true,
             "--interval" if command == "serve" => {
                 let v = value(&mut i, a)?;
@@ -267,6 +273,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         "pin" => pin_command(&common, role.ok_or("pin: give primary, backup or auto")?),
         "serve" => {
             let s = common.settings()?;
+            serve_opts.rendered = common.config.parent().map(Path::to_path_buf);
             serve::run(
                 &s,
                 &serve_opts,

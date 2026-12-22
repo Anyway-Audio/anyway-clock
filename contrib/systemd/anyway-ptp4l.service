@@ -24,6 +24,9 @@ StartLimitIntervalSec=0
 ExecStart=/usr/sbin/ptp4l -f /etc/anyway-clock/ptp4l.conf
 Restart=always
 RestartSec=2
+# The fail-safe restarts a ptp4l that will not take a lower class: one
+# that does not end at SIGTERM is killed after 5 s, not 90.
+TimeoutStopSec=5
 # The sockets (ptp4l.conf: uds_address, uds_ro_address) are in
 # /run/anyway-ptp4l. The read-write one is made with mode 0660 (ptp4l(8),
 # uds_file_mode) in this group: root and `anyway-clock serve`.
