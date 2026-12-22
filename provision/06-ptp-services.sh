@@ -25,8 +25,10 @@ log "$(/usr/local/bin/anyway-clock version)"
 # that changes nothing restarts nothing (a restart drops the grandmaster
 # and starts it again at class 248).
 fingerprint() {
-    cat /usr/local/bin/anyway-clock "$ETC_DIR"/clock.toml "$ETC_DIR"/ptp4l.conf \
+    cat /usr/local/bin/anyway-clock /usr/local/sbin/anyway-clock-failsafe \
+        "$ETC_DIR"/clock.toml "$ETC_DIR"/ptp4l.conf \
         "$ETC_DIR"/ts2phc.conf /etc/systemd/system/anyway-*.service \
+        /etc/systemd/system/anyway-*.timer /etc/systemd/system/anyway-*.path \
         /etc/systemd/system/anyway-clock.service.d/*.conf 2>/dev/null | sha256sum
 }
 before="$(fingerprint)"
@@ -74,10 +76,32 @@ fi
 chrony_changed=0
 install_if_changed 0644 "$ETC_DIR/chrony.conf" /etc/chrony/chrony.conf && chrony_changed=1
 
+# The user `serve` runs as, and the group ptp4l's read-write socket is
+# open to. Before the units: they name both.
+install_if_changed 0644 "$REPO_ROOT/contrib/sysusers.d/anyway-clock.conf" /etc/sysusers.d/anyway-clock.conf &&
+    log "sysusers: anyway-clock"
+systemd-sysusers /etc/sysusers.d/anyway-clock.conf
+if ! getent passwd anyway-clock >/dev/null || ! getent group anyway-clock >/dev/null; then
+    die "the user and group anyway-clock were not made (systemd-sysusers)"
+fi
+
+# The fail-safe: class 248 whenever serve is not running and healthy. A
+# shell script on purpose: it works with a bad anyway-clock or clock.toml.
+install_if_changed 0755 "$REPO_ROOT/contrib/failsafe/anyway-clock-failsafe" /usr/local/sbin/anyway-clock-failsafe &&
+    log "fail-safe installed: /usr/local/sbin/anyway-clock-failsafe"
+
 units=(anyway-ptp4l anyway-clock)
 [ "$profile" = timehat ] && units=(anyway-ts2phc "${units[@]}")
 for u in "${units[@]}"; do
     install -m 0644 "$UNITS/$u.service" "/etc/systemd/system/$u.service"
+done
+# The guard's own units: its timer, and the helper that tells chronyd what
+# serve asks for (serve is not root).
+guard_units=(anyway-clock-failsafe.service anyway-clock-failsafe.timer
+    anyway-clock-ntp-gate.service anyway-clock-ntp-gate.path)
+guard_changed=0
+for u in "${guard_units[@]}"; do
+    install_if_changed 0644 "$UNITS/$u" "/etc/systemd/system/$u" && guard_changed=1
 done
 
 # SERVE_ARGS from site.env: a drop-in that adds them to `serve`.
@@ -94,19 +118,32 @@ if [ -n "${SERVE_ARGS:-}" ]; then
 else
     rm -f "$dropin"
 fi
-# Serving NTP on timehat: `serve` lets chrony select the card's clock only
-# while GNSS is locked. When serve stops (or dies), put noselect back, so
-# chrony does not go on answering at stratum 1 on a card nobody watches.
+# Serving NTP on timehat, chrony may select the card's clock only while
+# GNSS is locked: serve asks, anyway-clock-ntp-gate tells chronyd, and the
+# fail-safe takes it back when serve stops or dies. One more line for the
+# case that the fail-safe script itself is gone or hangs: chronyd is told
+# directly, first, when serve stops. (Only when serving: without the gate
+# chrony uses the card as its own source and must keep it.) The stop
+# hooks are listed again so that this one comes first.
 gate=/etc/systemd/system/anyway-clock.service.d/20-ntp-gate.conf
 if [ "$profile" = timehat ] && grep -qv '^[[:space:]]*\(#\|$\)' "$ETC_DIR/ntp-allow.txt" 2>/dev/null; then
     install -d -m 0755 "$(dirname "$gate")"
-    printf '# Written by anyway-clock provision/06-ptp-services.sh: serving NTP, the\n# card is noselect whenever serve is not running.\n[Service]\nExecStopPost=-/usr/bin/chronyc selectopts GNSS +noselect\n' > "$tmp2"
+    printf '# Written by anyway-clock provision/06-ptp-services.sh: serving NTP, the\n# card is noselect whenever serve is not running, also without the\n# fail-safe script.\n[Service]\nExecStopPost=\nExecStopPost=-+/usr/bin/chronyc selectopts GNSS +noselect\nExecStopPost=-+/usr/local/sbin/anyway-clock-failsafe stop\n' > "$tmp2"
     install_if_changed 0644 "$tmp2" "$gate" && log "serving NTP: chrony gets noselect for the card whenever serve stops"
 else
     rm -f "$gate"
 fi
 systemctl daemon-reload
-systemctl enable "${units[@]/%/.service}" chrony.service >/dev/null
+systemctl enable "${units[@]/%/.service}" chrony.service \
+    anyway-clock-failsafe.timer anyway-clock-ntp-gate.path >/dev/null
+# `enable --now` and `start` leave a running unit on its old definition:
+# restart the guard's when they changed, start them when they are not up.
+if [ "$guard_changed" -eq 1 ]; then
+    systemctl restart anyway-clock-failsafe.timer anyway-clock-ntp-gate.path
+    log "fail-safe units (re)started"
+else
+    systemctl start anyway-clock-failsafe.timer anyway-clock-ntp-gate.path
+fi
 
 if "$(dirname "$0")/04-nic-check.sh" >/dev/null 2>&1; then
     after="$(fingerprint)"

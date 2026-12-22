@@ -275,42 +275,13 @@ pub fn degraded_class(osc: &Oscillator, policy: &Policy) -> u8 {
     }
 }
 
-/// The clockAccuracy enumeration (IEEE 1588-2019 Table 5) as (code, bound
-/// in nanoseconds), finest first.
-pub const ACCURACY_TABLE: [(u8, f64); 27] = [
-    (0x17, 0.001),
-    (0x18, 0.0025),
-    (0x19, 0.01),
-    (0x1A, 0.025),
-    (0x1B, 0.1),
-    (0x1C, 0.25),
-    (0x1D, 1.0),
-    (0x1E, 2.5),
-    (0x1F, 10.0),
-    (0x20, 25.0),
-    (0x21, 100.0),
-    (0x22, 250.0),
-    (0x23, 1_000.0),
-    (0x24, 2_500.0),
-    (0x25, 10_000.0),
-    (0x26, 25_000.0),
-    (0x27, 100_000.0),
-    (0x28, 250_000.0),
-    (0x29, 1_000_000.0),
-    (0x2A, 2_500_000.0),
-    (0x2B, 10_000_000.0),
-    (0x2C, 25_000_000.0),
-    (0x2D, 100_000_000.0),
-    (0x2E, 250_000_000.0),
-    (0x2F, 1_000_000_000.0),
-    (0x30, 10_000_000_000.0),
-    (0x31, f64::INFINITY),
-];
-
-/// clockAccuracy "unknown".
-pub const ACCURACY_UNKNOWN: u8 = 0xFE;
-/// offsetScaledLogVariance "not computed".
-pub const VARIANCE_UNKNOWN: u16 = 0xFFFF;
+// The clockAccuracy enumeration (IEEE 1588-2019 Table 5), the two
+// "unknown" values and the wording of an accuracy for people are Anyway
+// Base's, the same items Anyway Stream's ordinary clock announces with:
+// one table for every Anyway clock, not a copy here.
+pub use anyway_stream_proto::ptp::quality::{
+    accuracy_bound_ns, accuracy_text, ACCURACY_TABLE, ACCURACY_UNKNOWN, VARIANCE_UNKNOWN,
+};
 
 /// The smallest clockAccuracy whose bound covers `bound_ns`.
 pub fn accuracy_for(bound_ns: f64) -> u8 {
@@ -322,15 +293,6 @@ pub fn accuracy_for(bound_ns: f64) -> u8 {
         .find(|(_, b)| bound_ns <= *b)
         .map(|(c, _)| *c)
         .unwrap_or(0x31)
-}
-
-/// The bound, nanoseconds, of a clockAccuracy code; None when unknown or
-/// reserved.
-pub fn accuracy_bound_ns(code: u8) -> Option<f64> {
-    ACCURACY_TABLE
-        .iter()
-        .find(|(c, _)| *c == code)
-        .map(|(_, b)| *b)
 }
 
 /// offsetScaledLogVariance of a PTP variance in s² (IEEE 1588-2019
@@ -416,20 +378,6 @@ fn holdover_accuracy(since: Duration, osc: &Oscillator, policy: &Policy) -> u8 {
     ) {
         (Some(r), Some(b)) => accuracy_for(b + r),
         _ => ACCURACY_UNKNOWN,
-    }
-}
-
-/// Names a clockAccuracy for people: "within 100 ns", "unknown".
-pub fn accuracy_text(code: u8) -> String {
-    match accuracy_bound_ns(code) {
-        Some(b) if b.is_infinite() => "worse than 10 s".into(),
-        Some(b) if b >= 1e9 => format!("within {} s", b / 1e9),
-        Some(b) if b >= 1e6 => format!("within {} ms", b / 1e6),
-        Some(b) if b >= 1e3 => format!("within {} us", b / 1e3),
-        Some(b) if b >= 1.0 => format!("within {b} ns"),
-        Some(b) => format!("within {} ps", b * 1e3),
-        None if code == ACCURACY_UNKNOWN => "unknown".into(),
-        None => format!("0x{code:02x} (reserved or profile-defined)"),
     }
 }
 

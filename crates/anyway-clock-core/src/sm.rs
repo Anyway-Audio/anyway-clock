@@ -166,6 +166,29 @@ impl LeapTable {
             .map(|(_, o)| *o)
     }
 
+    /// What the table gives timePropertiesDS at `unix`: the UTC offset and
+    /// the leap flags. A flag is up from 12 hours before the midnight
+    /// (UTC) at which its leap second falls until that midnight (IEEE
+    /// 1588-2019 9.4). Nothing is known from an expired table, or before
+    /// its first entry: no offset, no flags.
+    pub fn utc_properties(&self, unix: i64) -> UtcProperties {
+        let Some(offset) = self.offset_at(unix).filter(|_| !self.expired(unix)) else {
+            return UtcProperties::default();
+        };
+        let (mut leap61, mut leap59) = (false, false);
+        if let Some((at, before, after)) = self.next_after(unix) {
+            if at - unix <= LEAP_NOTICE_S {
+                leap61 = after > before;
+                leap59 = after < before;
+            }
+        }
+        UtcProperties {
+            offset: Some(offset),
+            leap61,
+            leap59,
+        }
+    }
+
     /// The next change after `unix`: (Unix seconds it takes effect, the
     /// offset before, the offset after).
     pub fn next_after(&self, unix: i64) -> Option<(i64, i16, i16)> {
@@ -175,6 +198,21 @@ impl LeapTable {
             .find(|(t, o)| *t > unix && *o != before)
             .map(|(t, o)| (*t, before, *o))
     }
+}
+
+/// How long before a leap second its flag is announced: 12 hours (IEEE
+/// 1588-2019 9.4).
+pub const LEAP_NOTICE_S: i64 = 12 * 3600;
+
+/// The UTC part of timePropertiesDS, from a leap table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UtcProperties {
+    /// TAI less UTC, seconds; None when the table does not say.
+    pub offset: Option<i16>,
+    /// The last minute of this UTC day has 61 seconds.
+    pub leap61: bool,
+    /// The last minute of this UTC day has 59 seconds.
+    pub leap59: bool,
 }
 
 /// A PTP port identity: clockIdentity and portNumber.
@@ -342,6 +380,94 @@ pub fn encode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_leap_flags_are_up_for_the_twelve_hours_before_a_leap() {
+        // A made-up table: 37 s, then a positive leap at the end of
+        // 2027-06-30 (Unix 1814400000 is 2027-07-01 00:00:00 UTC), then a
+        // negative one a year on. Valid until 2030.
+        let leap = 1_814_400_000i64;
+        let next = leap + 365 * 86_400;
+        let text = format!(
+            "#@\t{}\n3692217600\t37\n{}\t38\n{}\t37\n",
+            1_893_456_000i64 + NTP_TO_UNIX,
+            leap + NTP_TO_UNIX,
+            next + NTP_TO_UNIX
+        );
+        let t = LeapTable::parse(&text);
+        let p = |unix| t.utc_properties(unix);
+        // A day before: nothing yet.
+        assert_eq!(
+            p(leap - 86_400),
+            UtcProperties {
+                offset: Some(37),
+                leap61: false,
+                leap59: false
+            }
+        );
+        // More than 12 h before: not yet (IEEE 1588-2019 9.4).
+        assert!(!p(leap - 43_201).leap61);
+        // From 12 h before to the last second: leap61, offset still 37.
+        assert_eq!(
+            p(leap - 43_200),
+            UtcProperties {
+                offset: Some(37),
+                leap61: true,
+                leap59: false
+            }
+        );
+        assert_eq!(
+            p(leap - 1),
+            UtcProperties {
+                offset: Some(37),
+                leap61: true,
+                leap59: false
+            }
+        );
+        // At the new day: the new offset, the flag down.
+        assert_eq!(
+            p(leap),
+            UtcProperties {
+                offset: Some(38),
+                leap61: false,
+                leap59: false
+            }
+        );
+        // A negative leap second raises leap59.
+        assert_eq!(
+            p(next - 3600),
+            UtcProperties {
+                offset: Some(38),
+                leap61: false,
+                leap59: true
+            }
+        );
+        assert_eq!(
+            p(next),
+            UtcProperties {
+                offset: Some(37),
+                leap61: false,
+                leap59: false
+            }
+        );
+        // Past the file's expiry, or before its first entry, or with no
+        // table: nothing is known, and nothing is claimed.
+        let none = UtcProperties {
+            offset: None,
+            leap61: false,
+            leap59: false,
+        };
+        assert_eq!(p(1_893_456_001), none);
+        assert_eq!(p(0), none);
+        assert_eq!(LeapTable::default().utc_properties(leap - 10), none);
+        // An expired table says nothing of a leap it lists.
+        let expired = LeapTable::parse(&format!(
+            "#@\t{}\n3692217600\t37\n{}\t38\n",
+            leap - 50_000 + NTP_TO_UNIX,
+            leap + NTP_TO_UNIX
+        ));
+        assert_eq!(expired.utc_properties(leap - 10), none);
+    }
     use std::time::Duration;
 
     const LEAPS: &str =

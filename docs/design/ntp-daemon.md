@@ -393,33 +393,33 @@ was ever past the root distance served:
 
 | Steered on | Servo, and the interval it is told | LAN | Internet | Public pool |
 |---|---|---|---|---|
-| newest | Kalman, the poll (the daemon) | 0.080 (0.096) | 0.34 (0.38) | 0.54 (0.62) |
+| newest | Kalman, the poll (the daemon) | 0.079 (0.093) | 0.34 (0.38) | 0.54 (0.63) |
 | newest | PI, the poll | 0.14 (0.17) | 0.36 (0.39) | 1.4 (1.5) |
-| filter, paced as the daemon does | Kalman, 1 poll | 3.4 (20), understated | 2.9 (7.0) | 0.62 (0.68) |
-| filter, paced as the daemon does | Kalman, 4 polls | 3.9 (16) | 2.5 (4.2) | 0.68 (0.75) |
-| filter, paced as the daemon does | Kalman, 8 polls | 2.3 (13) | 2.0 (2.8) | 0.59 (0.71) |
+| filter, paced as the daemon does | Kalman, 1 poll | 5.3 (11) | 2.9 (18) | 0.76 (0.94) |
+| filter, paced as the daemon does | Kalman, 4 polls | 2.5 (5.7) | 2.9 (8.4) | 0.73 (1.4) |
+| filter, paced as the daemon does | Kalman, 8 polls | 2.8 (9.8) | 1.9 (2.9) | 0.61 (0.69) |
 | filter, paced as the daemon does | PI, 1 poll | 33 792 (40 731), understated | 36 291 (41 668), understated | 402 (446), understated |
 | filter, paced as the daemon does | PI, 4 polls | 1.5 (2.5) | 1.7 (3.3) | 1.5 (1.7) |
 | filter, paced as the daemon does | PI, 8 polls | 1.3 (2.8) | 1.9 (3.6) | 0.83 (1.1) |
-| filter, the clause alone | Kalman, 1 poll | 4.7 (9.3) | 3.5 (5.7) | 0.59 (0.72) |
-| filter, the clause alone | Kalman, 4 polls | 5.2 (24) | 2.8 (65) | 0.72 (0.82) |
+| filter, the clause alone | Kalman, 1 poll | 4.9 (11) | 3.4 (19) | 0.88 (1.4) |
+| filter, the clause alone | Kalman, 4 polls | 3.2 (8.9) | 3.4 (17) | 0.81 (1.3) |
 | filter, the clause alone | PI, 1 poll | 39 836 (41 873), understated | 39 873 (43 066), understated | 399 (415), understated |
 | filter, the clause alone | PI, 4 polls | 2.0 (29) | 4.2 (12) | 6.0 (62), understated |
 
 Against the best row of the RFC's rule for each path, newest samples
-with Kalman do 29 times better on the LAN and 6 times on the internet
-path, and with PI 9 and 5 times. On the public pool they gain nothing
-that shows: 0.54 against 0.59 ms with Kalman, and with PI the filters do
+with Kalman do 31 times better on the LAN and 5 times on the internet
+path, and with PI 9 and 5 times. On the public pool they gain little:
+0.54 against 0.61 ms with Kalman, and with PI the filters do
 better (0.83 against 1.4), since they pick the quiet samples out of the
 noise. So the departure earns its place on quiet paths, which is where
 Clock's are, and costs little on noisy ones with the servo the daemon
 uses. The rows told one poll show the mistuning, not the clause.
 
-The second departure hardly matters any more. With a falseticker at 16 s
-polls the worst seed is 0.07 ms with it and 0.12 without (0.54 before
-the newest samples went through selection themselves); elsewhere it makes
-no difference. What it still does is let a source count at the start
-when its first sample had the least delay.
+The second departure makes no difference to the error any more: with a
+falseticker at 16 s polls the worst seed is 0.07 ms with it and without
+(0.17 without before the newest samples went through selection
+themselves). What it still does is let a source count at the start when
+its first sample had the least delay.
 
 These are simulations; the bench has measured neither. They say nothing
 against RFC 5905's rule with RFC 5905's own discipline, which was not
@@ -440,10 +440,30 @@ it looked steady because it, too, was ignoring most of what it read. The
 root distance served covered the error all the time (57 % of it used at
 most).
 
-Two changes, in Anyway Base (`Tuning::Ntp`): the servo is told the
-burst's jitter before its first reading, and learns its noise from the
-readings it throws out as well. On the Pi's own trace the error goes
-from 26 ms to 2.
+The fix, in Anyway Base (`Tuning::Ntp`), is that the servo is told the
+burst's jitter before its first reading. Fed that trace, its error is
+1.0 ms RMS from the sixth reading on; it was 13.6. From there it also
+learns the noise, up from readings it throws out and down when they come
+closer than expected. That does nothing for this trace; it is for noise
+that changes later, and for a first burst that misled it (a noise told a
+hundred times too large is unlearnt; at first it was not).
+
+On the other client's trace the new servo is worse: 0.53 ms RMS against
+0.31. That client looked steady because it threw out 10 of 25 readings,
+and what it kept happened to give the right frequency. With the same
+readings in random orders the old servo's median is 3.8 ms and the new
+one's 0.45, and the new one is better in 97 % of them; the order it was
+given is among the old one's luckiest 2 %.
+
+"Locked" allows for the noise, but never further than 5 ms from the
+servers: fed the first client's offsets and jitters, it says "locked" at
+none of the readings more than 5 ms off.
+
+What no servo can see: if every server is 10 ms off, it follows them all
+within some ten polls. Servers that are 10 ms off one time in ten, and
+get past selection, cost 0.21 to 0.44 ms RMS at 1024 s polls, and 23 to
+28 µs at 64 s (Anyway Base's simulation). Against the first there is only
+the choice of servers that do not share a source.
 
 Why the simulation had not shown it: it left out the first six hours, and
 its servers were too quiet. Both are tested now
@@ -466,10 +486,10 @@ seeds, median RMS in ms.
 |---|---|---|---|---|---|---|
 | 16 s | 0.003 | 0.004 | 0.12 | 0.26 | 0.20 | 1.1 |
 | 64 s | 0.006 | 0.006 | 0.15 | 0.34 | 0.33 | 1.5 |
-| 128 s | 0.010 | 0.009 | 0.18 | 0.33 | 0.43 | 1.4 |
-| 256 s | 0.016 | 0.019 | 0.22 | 0.33 | 0.55 | 1.4 |
-| 512 s | 0.032 | 0.052 | 0.28 | 0.35 | 0.71 | 1.5 |
-| 1024 s | 0.079 | 0.14 | 0.35 | 0.36 | 1.0 | 1.5 |
+| 128 s | 0.009 | 0.009 | 0.18 | 0.33 | 0.43 | 1.4 |
+| 256 s | 0.014 | 0.019 | 0.22 | 0.33 | 0.57 | 1.4 |
+| 512 s | 0.030 | 0.052 | 0.29 | 0.35 | 0.72 | 1.5 |
+| 1024 s | 0.077 | 0.14 | 0.35 | 0.36 | 1.0 | 1.5 |
 
 Kalman is as good as PI or better on every path and at every poll (they
 tie at 64 and 128 s on the LAN), so there is nothing to choose by the
@@ -479,9 +499,9 @@ With the poll adapting from 64 s up to maxpoll, as the daemon runs:
 
 | maxpoll | LAN, Kalman | LAN, PI | Internet, Kalman | Internet, PI | Pool, Kalman | Pool, PI |
 |---|---|---|---|---|---|---|
-| 10 (1024 s, the default) | 0.080 | 0.14 | 0.34 | 0.36 | 1.0 | 1.5 |
-| 9 (512 s) | 0.033 | 0.051 | 0.28 | 0.33 | 0.69 | 1.4 |
-| 8 (256 s) | 0.016 | 0.020 | 0.21 | 0.33 | 0.54 | 1.4 |
+| 10 (1024 s, the default) | 0.079 | 0.14 | 0.34 | 0.36 | 1.0 | 1.5 |
+| 9 (512 s) | 0.031 | 0.051 | 0.28 | 0.33 | 0.70 | 1.4 |
+| 8 (256 s) | 0.014 | 0.020 | 0.21 | 0.33 | 0.54 | 1.4 |
 
 A maxpoll of 8 gives a fifth of the error of 10 on the LAN and six
 tenths of it or less on the others (question 4; the bench decides).
@@ -591,7 +611,7 @@ Proofs:
 | A pool member says DENY | same | dropped, not taken back, replaced at the next resolution |
 | A RATE kiss | same | that server at poll 13, the other unchanged |
 | A 3 ms path asymmetry | same | the offset error stays inside the root distance |
-| Closed loop, 4 LAN servers (100 µs, PDV 20 µs), Pi crystal model, 0.4 s off at start, 2 days, 3 seeds | `anyway-ntpd/tests/closed_loop.rs` | 1 step at start, none after; RMS 0.080 to 0.086 ms, peak under 0.4 ms; the root distance served covers the true error in every second; polls reach 1024 s |
+| Closed loop, 4 LAN servers (100 µs, PDV 20 µs), Pi crystal model, 0.4 s off at start, 2 days, 3 seeds | `anyway-ntpd/tests/closed_loop.rs` | 1 step at start, none after; RMS 0.079 to 0.085 ms, peak under 0.4 ms; the root distance served covers the true error in every second; polls reach 1024 s |
 | Closed loop, 4 internet servers (10 ms, 200 µs asymmetry, PDV 1 ms, 1 % lost) | same | 1 step; RMS 0.30 to 0.35 ms, peak under 1.2 ms; never understated |
 | Two loopback servers, a client steering a virtual clock 0.3 s off | `anyway-ntpd/tests/client.rs` | one step of -0.3 s (within 5 ms), stratum 2, both sources reachable; nothing offered |
 | Network namespaces and `tc netem`, real sockets, 16 s polls, a virtual clock 0.3 s off and 10 ppm fast (`tests/netns.rs`, CI job "NTP client over impaired paths") | | in every case one step, and the root distance covers the true error at every look |

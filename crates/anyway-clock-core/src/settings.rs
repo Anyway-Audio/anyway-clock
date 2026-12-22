@@ -212,12 +212,14 @@ struct GnssFile {
     ntp_limit_ms: Option<f64>,
     ntp_min_sources: Option<usize>,
     require_sanity_check: Option<bool>,
+    first_lock_wait_s: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChronyFile {
     servers: Option<Vec<String>>,
+    nts_servers: Option<Vec<String>>,
     allow: Option<Vec<String>>,
     leapsectz: Option<String>,
     phc: Option<String>,
@@ -258,6 +260,10 @@ pub struct Gnss {
 pub struct Chrony {
     /// NTP servers or pools, `pool` lines when the name says "pool".
     pub servers: Vec<String>,
+    /// NTP servers asked with Network Time Security (RFC 8915): their
+    /// answers are authenticated, so nobody on the path can forge the
+    /// time the GNSS-against-NTP check compares with.
+    pub nts_servers: Vec<String>,
     /// The time zone file chrony reads leap seconds from.
     pub leapsectz: String,
     /// The card's clock as chrony's `refclock PHC` names it: a device path
@@ -316,9 +322,11 @@ fn check_networks(list: Vec<String>) -> Result<Vec<String>, Error> {
 /// Where linuxptp is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Linuxptp {
-    /// ptp4l's read-write socket (SETs, root).
+    /// ptp4l's read-write socket (SETs: root and the anyway-clock group).
+    /// In ptp4l's own runtime folder, so its unit needs no other place
+    /// to write.
     pub uds: String,
-    /// ptp4l's read-only socket (GETs, any user).
+    /// ptp4l's read-only socket (GETs).
     pub uds_ro: String,
     /// The pmc program.
     pub pmc: String,
@@ -359,6 +367,10 @@ pub struct Settings {
     pub linuxptp: Linuxptp,
     /// NTP for other machines.
     pub ntp: Ntp,
+    /// On a GNSS clock: how long after boot priority1 stays at its start
+    /// value (255) when GNSS has not locked. Once GNSS locks it rises at
+    /// once.
+    pub first_lock_wait: Duration,
 }
 
 /// A settings file that cannot be used.
@@ -479,6 +491,7 @@ impl Settings {
             ));
         }
         let g = g.unwrap_or_default();
+        let g_first_lock_wait = g.first_lock_wait_s;
         let policy = Policy {
             lock_limit_ns: g.lock_limit_ns.unwrap_or(100),
             holdover: Duration::from_secs(g.holdover_s.unwrap_or(300)),
@@ -600,6 +613,7 @@ impl Settings {
         };
         let c = f.chrony.unwrap_or(ChronyFile {
             servers: None,
+            nts_servers: None,
             allow: None,
             leapsectz: None,
             phc: None,
@@ -612,11 +626,21 @@ impl Settings {
         }
         let chrony = Chrony {
             servers: c.servers.unwrap_or_else(|| vec!["pool.ntp.org".into()]),
+            nts_servers: c.nts_servers.unwrap_or_default(),
             leapsectz: c.leapsectz.unwrap_or_else(|| "right/UTC".into()),
             phc: c.phc.unwrap_or_else(|| f.interface.clone()),
         };
-        for s in &chrony.servers {
+        for s in chrony.servers.iter().chain(&chrony.nts_servers) {
             check_name("chrony entry", s)?;
+        }
+        if let Some(twice) = chrony
+            .nts_servers
+            .iter()
+            .find(|n| chrony.servers.contains(n))
+        {
+            return Err(Error(format!(
+                "chrony.nts_servers {twice:?} is in chrony.servers too: name a server once"
+            )));
         }
         let n = f.ntp.unwrap_or(NtpFile {
             serve: None,
@@ -646,8 +670,10 @@ impl Settings {
             ts2phc_unit: None,
         });
         let linuxptp = Linuxptp {
-            uds: l.uds.unwrap_or_else(|| "/var/run/ptp4l".into()),
-            uds_ro: l.uds_ro.unwrap_or_else(|| "/var/run/ptp4l-ro".into()),
+            uds: l.uds.unwrap_or_else(|| "/run/anyway-ptp4l/ptp4l".into()),
+            uds_ro: l
+                .uds_ro
+                .unwrap_or_else(|| "/run/anyway-ptp4l/ptp4l-ro".into()),
             pmc: l.pmc.unwrap_or_else(|| "pmc".into()),
             ts2phc_unit: l.ts2phc_unit.unwrap_or_else(|| "anyway-ts2phc".into()),
         };
@@ -660,6 +686,12 @@ impl Settings {
             return Err(Error(format!(
                 "linuxptp.ts2phc_unit {:?}: a unit name, without /",
                 linuxptp.ts2phc_unit
+            )));
+        }
+        let first_lock_wait = g_first_lock_wait.unwrap_or(300);
+        if first_lock_wait > 86_400 {
+            return Err(Error(format!(
+                "gnss.first_lock_wait_s {first_lock_wait}: 0 to 86400"
             )));
         }
         let dscp = f.dscp.unwrap_or(46);
@@ -682,7 +714,20 @@ impl Settings {
             chrony,
             linuxptp,
             ntp,
+            first_lock_wait: Duration::from_secs(first_lock_wait),
         })
+    }
+
+    /// The priority1 ptp4l starts with (its config file's): on a clock
+    /// with a GNSS receiver 255, raised by `anyway-clock serve` once GNSS
+    /// has locked ([`crate::pin::first_lock_gate`]); otherwise the
+    /// automatic value.
+    pub fn start_priority1(&self) -> u8 {
+        if self.gnss.is_some() {
+            crate::pin::START_PRIORITY1
+        } else {
+            self.priority1
+        }
     }
 
     /// Reads and checks a settings file.
@@ -696,6 +741,61 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_lock_wait_and_the_start_priority() {
+        let s = Settings::parse("profile = \"timehat\"\ninterface = \"eth1\"\n").unwrap();
+        assert_eq!(s.first_lock_wait, Duration::from_secs(300));
+        // A GNSS clock starts last in rank, whatever its automatic value.
+        assert_eq!((s.priority1, s.start_priority1()), (128, 255));
+        let s = Settings::parse(
+            "profile = \"timehat\"\ninterface = \"eth1\"\n[gnss]\nfirst_lock_wait_s = 0\n",
+        )
+        .unwrap();
+        assert_eq!(s.first_lock_wait, Duration::ZERO);
+        assert!(Settings::parse(
+            "profile = \"timehat\"\ninterface = \"eth1\"\n[gnss]\nfirst_lock_wait_s = 86401\n"
+        )
+        .is_err());
+        // No receiver: ptp4l starts at the automatic value, as before.
+        let p = Settings::parse("profile = \"plain-pi\"\ninterface = \"eth0\"\n").unwrap();
+        assert_eq!((p.priority1, p.start_priority1()), (250, 250));
+    }
+
+    #[test]
+    fn ptp4l_sockets_are_in_its_own_runtime_folder() {
+        let s = Settings::parse("profile = \"timehat\"\ninterface = \"eth1\"\n").unwrap();
+        assert_eq!(s.linuxptp.uds, "/run/anyway-ptp4l/ptp4l");
+        assert_eq!(s.linuxptp.uds_ro, "/run/anyway-ptp4l/ptp4l-ro");
+    }
+
+    #[test]
+    fn nts_servers_are_named_apart() {
+        let s = Settings::parse(
+            "profile = \"plain-pi\"\ninterface = \"eth0\"\n[chrony]\nservers = [\"pool.ntp.org\"]\nnts_servers = [\"nts.example.net\", \"192.0.2.9\"]\n",
+        )
+        .unwrap();
+        assert_eq!(s.chrony.nts_servers, ["nts.example.net", "192.0.2.9"]);
+        assert!(
+            Settings::parse("profile = \"plain-pi\"\ninterface = \"eth0\"\n")
+                .unwrap()
+                .chrony
+                .nts_servers
+                .is_empty()
+        );
+        // Checked like every name: nothing that could add an option or a line.
+        for bad in ["nts.example.net nts", "a\\nserver b", ""] {
+            let t = format!(
+                "profile = \"plain-pi\"\ninterface = \"eth0\"\n[chrony]\nnts_servers = [\"{bad}\"]\n"
+            );
+            assert!(Settings::parse(&t).is_err(), "{bad:?}");
+        }
+        // A name in both lists is one server asked twice: refused.
+        assert!(Settings::parse(
+            "profile = \"plain-pi\"\ninterface = \"eth0\"\n[chrony]\nservers = [\"a.example\"]\nnts_servers = [\"a.example\"]\n"
+        )
+        .is_err());
+    }
 
     #[test]
     fn the_smallest_timehat_file_and_its_defaults() {
@@ -714,7 +814,7 @@ mod tests {
         assert_eq!(g.baud, 38400);
         assert_eq!(g.pps_pin, 2);
         assert_eq!(s.chrony.servers, vec!["pool.ntp.org".to_string()]);
-        assert_eq!(s.linuxptp.uds_ro, "/var/run/ptp4l-ro");
+        assert_eq!(s.linuxptp.uds_ro, "/run/anyway-ptp4l/ptp4l-ro");
         assert_eq!(s.policy.degradation, Degradation::B);
         assert!(s.sanity.enabled);
         assert_eq!(s.sanity.survey, None);

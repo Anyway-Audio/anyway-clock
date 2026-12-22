@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+#
+# The fail-safe's regular check (contrib/failsafe/anyway-clock-failsafe):
+# ptp4l is returned to class 248 unless `anyway-clock serve` wrote its
+# heartbeat within its lease. Root: it SETs on ptp4l's socket and may
+# restart ptp4l. It needs neither the anyway-clock program nor its
+# settings file.
+[Unit]
+Description=Anyway Clock fail-safe: class 248 and no stratum 1 unless serve is healthy
+# Not ordered after ptp4l: a restart of ptp4l in progress (which this
+# script may have asked for) must not hold the next check back.
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/anyway-clock-failsafe check
+# At most its time limits (chronyc twice and pmc twice, 3 s each); a run
+# that hangs must not stand in the way of the next.
+TimeoutStartSec=30
+# What it says (only when it acts) is a warning; the start and finish
+# lines of a unit run every 10 s are not kept.
+SyslogLevel=warning
+LogLevelMax=notice
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+# pmc binds its own socket beside ptp4l's and chronyc beside chronyd's
+# (each missing while its daemon is stopped). In serve's folder it only
+# removes names (a stale heartbeat, serve's note).
+ReadWritePaths=-/run/anyway-ptp4l -/run/chrony -/run/anyway-clock
+# The mark of a ptp4l it restarted: a folder of root's alone, never
+# serve's, so that nothing serve plants there is written through.
+RuntimeDirectory=anyway-clock-failsafe
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes

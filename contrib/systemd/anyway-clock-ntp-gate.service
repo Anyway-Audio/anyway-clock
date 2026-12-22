@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+#
+# Tells chronyd what serve asks for: the card's clock selectable (NTP
+# stratum 1) while GNSS is locked, `noselect` otherwise. serve is not
+# root and chronyd takes `selectopts` from root or its own user only, so
+# serve writes one word to /run/anyway-clock/ntp-gate and this unit, run
+# when that file changes (anyway-clock-ntp-gate.path), applies it. The
+# script gives chrony the card only with serve's fresh heartbeat beside
+# the word, and does nothing when chrony's config has no `noselect` card.
+[Unit]
+Description=Anyway Clock: chrony's use of the card's clock, as serve asks
+# Run as often as the file changes: never "start limit hit", which would
+# stop the path unit too.
+StartLimitIntervalSec=0
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/anyway-clock-failsafe ntp
+TimeoutStartSec=15
+SyslogLevel=warning
+LogLevelMax=notice
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+# chronyc binds its own socket beside chronyd's.
+ReadWritePaths=-/run/chrony

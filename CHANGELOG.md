@@ -2,6 +2,53 @@
 
 ## Unreleased
 
+- Fixes from the 2026-12-22 review. **Upgrading: run provisioning again
+  (or follow getting-started steps 4 and 5, with the restarts): there is
+  a new user, a new script, a timer and a path unit, and ptp4l's socket
+  has moved. Do not replace the program alone: the running ptp4l would
+  keep the class it was last given, on a socket the new program does not
+  use, with nothing to take it back. The new `serve` detects that, sets
+  that ptp4l back to class 248 and refuses to run; and it announces
+  nothing above class 248 while `anyway-clock-failsafe.timer` is not
+  active (`--without-failsafe` for a bench with no systemd).**
+  - No stale claim: ptp4l no longer keeps class 6, nor chrony stratum 1,
+    when `serve` is stopped, crash-loops, hangs or refuses `clock.toml`.
+    A stop hook (`anyway-clock-failsafe stop`) and a 10 s guard timer
+    (`anyway-clock-failsafe.timer`, on a heartbeat `serve` writes) each
+    return ptp4l to class 248 and chrony's card to `noselect`; ptp4l
+    starts at 248 after a reboot. Worst case with the hook failing too:
+    about 43 s (47 s at `--interval 60`), 58 s when ptp4l must be
+    restarted. The guard lowers the class, not priority1. The watchdog
+    is 30 s (was 60) and `serve` restarts without a start limit.
+  - The NTP gate no longer needs `serve` to reach chronyd: `serve`
+    writes what it asks for and `anyway-clock-ntp-gate.path` (root)
+    applies it. The drop-in `20-ntp-gate.conf` no longer gives `serve`
+    a capability: it now only tells chronyd first when `serve` stops
+    (replace it by hand on a manual install, getting-started step 4).
+    New metric `anyway_clock_failsafe_withheld`, and a `Fail-safe` line
+    in `status`.
+  - A ts2phc journal that cannot be read lowers the class (was: the
+    announced class was left standing).
+  - ts2phc sample ages are measured on the monotonic clock
+    (`journalctl -o short-monotonic`, CLOCK_MONOTONIC): a backward step
+    of the system clock no longer makes old lines fresh.
+  - timehat: ptp4l starts at priority1 255; `serve` raises it once GNSS
+    has locked in this boot or after `gnss.first_lock_wait_s` (new,
+    default 300).
+  - currentUtcOffset, its valid flag, leap59 and leap61 are set from the
+    leap-seconds list on every pass (were frozen at the last class
+    change; the leap flags were never set).
+  - systemd hardening: `serve` runs as the new user `anyway-clock`
+    without any capability; ptp4l and ts2phc keep four and two
+    capabilities and a read-only file system. ptp4l's sockets are now
+    `/run/anyway-ptp4l/ptp4l` (0660, group `anyway-clock`) and
+    `ptp4l-ro`. Run `status` and `pmc` with sudo: ptp4l no longer has
+    CAP_DAC_OVERRIDE, so it cannot answer a socket in another user's
+    private folder.
+  - `[chrony] nts_servers` (new): upstream servers asked with NTS.
+  - State and config files are written whole (temporary file, rename);
+    provisioning refuses a host name that is not one.
+
 - `anyway-ntp`, the first piece of Anyway's own NTP daemon (to replace
   chrony; design in docs/design/ntp-daemon.md): NTPv4 timestamps and eras,
   the packet codec with RFC 7822 extension fields and MAC, offset, delay
@@ -38,6 +85,16 @@
   stepped or the machine suspended. `serverstats`, `clients` and `state` queries as
   JSON. The `[ntp] allow` check now uses `anyway-ntp`'s network parser
   (same rules and messages).
+
+- The clockAccuracy table (IEEE 1588-2019 Table 5), the "unknown" values
+  of clockAccuracy and offsetScaledLogVariance, and the wording of an
+  accuracy (`quality::ACCURACY_TABLE`, `ACCURACY_UNKNOWN`,
+  `VARIANCE_UNKNOWN`, `accuracy_bound_ns`, `accuracy_text`) now come from
+  `anyway-stream-proto`, a crate of Anyway Base
+  (https://github.com/Anyway-Audio/anyway-base), where Anyway Stream's
+  clock takes them too: one copy for every Anyway clock. The names in
+  `anyway_clock_core::quality` and what they return are unchanged. This
+  is Anyway Clock's first dependency on another Anyway crate.
 - NTP for other machines (`[ntp]`): with `serve = true`, chrony answers
   the networks in `[ntp] allow` (IPv4 or IPv6 addresses or prefixes,
   checked; no host names, no prefix 0), rate-limited per client

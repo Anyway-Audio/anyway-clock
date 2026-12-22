@@ -9,6 +9,7 @@ leader), addresses are documentation ranges (RFC 5737).
 |---|---|
 | `pmc-leading.txt` | Captured: `pmc -u -b 0` GETs against linuxptp 4.4 `ptp4l`, run in a private user and network namespace over a veth pair, software timestamps, domain 110. Identities scrubbed. |
 | `pmc-uncalibrated.txt` | Captured as above, from the second `ptp4l` (priority1 250) following the first; it stayed UNCALIBRATED (a user namespace cannot steer the system clock). Identities scrubbed. |
+| GRANDMASTER_SETTINGS_NP in `pmc-leading.txt`, `pmc-leading-gnss.txt` | The last block of each. `pmc-leading.txt`: captured, `GET GRANDMASTER_SETTINGS_NP` on the read-only socket of a just-started linuxptp 4.4 `ptp4l` (loopback, software stamps, domain 110, private namespace), identity replaced. `pmc-leading-gnss.txt`: synthetic, the same edited to class 6. The other pmc files have no such block: a ptp4l that does not answer it. |
 | `pmc-set-priority1.txt` | Captured: `SET PRIORITY1 1` on the read-write socket. |
 | `pmc-set-grandmaster.txt` | Captured: `SET GRANDMASTER_SETTINGS_NP` (class 6, accuracy 0x21, variance 0x3bfa) on the read-write socket, ptp4l running the rendered `timehat/ptp4l.conf` on loopback with software stamps. The identity is loopback's all-zero one. |
 | `pmc-set-refused.txt` | Captured: the same SET on the read-only socket (`uds_ro_address`). |
@@ -23,4 +24,4 @@ leader), addresses are documentation ranges (RFC 5737).
 | `chronyc-clients.csv` | Synthetic, in the field order of chrony 4.9's `chronyc -c -n clients` (client.c): address, NTP hits, drops, interval, timeout interval, seconds since the last NTP request (4294967295: never), then the command columns. The intervals' "-" form is a guess; they are not read. |
 | `gpsd-no-device.jsonl` | Captured: `gpspipe -w` from gpsd 3.25 with no receiver attached. |
 | `gpsd-3d-fix.jsonl`, `gpsd-no-fix.jsonl` | Synthetic, in gpsd's JSON protocol (proto 3.15): a 3D fix with a SKY count and a made-up position (open sea, 0.5 N 30.25 W), and no fix with a satellite list. |
-| `ts2phc-journal.txt`, `ts2phc-journal-unlocked.txt` | Synthetic: `journalctl -o short-unix` lines (host "clock") carrying the message format of linuxptp 4.4's `ts2phc` (`%s offset %10ld s%d freq %+7.0f`, read from the binary's strings). Not yet captured on a TimeHAT. |
+| `ts2phc-journal.txt`, `ts2phc-journal-unlocked.txt` | Synthetic: `journalctl -o short-monotonic` lines (seconds since boot; the form checked against journalctl 262 on a desktop) (host "clock") carrying the message format of linuxptp 4.4's `ts2phc` (`%s offset %10ld s%d freq %+7.0f`, read from the binary's strings). Not yet captured on a TimeHAT. |
