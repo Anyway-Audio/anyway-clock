@@ -660,7 +660,8 @@ has been read by it yet.
 For a Raspberry Pi that nothing else relies on, attended, with **access to
 its console** (screen and keyboard, or serial): if the network's logins
 depend on the time, a wrong clock locks them out. No reference clock.
-Never run yet: every step here is a plan. Not across 31 December (or any
+Its first ten minutes (step 4) were run on 2026-12-22, on Raspberry Pi
+OS; what they showed is at the end. Not across 31 December (or any
 end of a month), and without suspending the machine.
 
 The unit is started, never enabled, so after a reboot the machine's own
@@ -675,12 +676,21 @@ is installed). Commands are for a root shell, in one directory.
 What it is measured against: the card's clock, kept on a grandmaster's
 time by a ptp4l with hardware timestamps, follower only. That may run
 beside the daemon; phc2sys may not. The daemon does not see the card.
+Where there is no card clock to trust: other servers than the daemon's
+own, asked by a small program that only reads. (Not `chronyd -Q`: it
+sets nothing, but the daemon takes any chronyd without `-x` for another
+one that steers, and stops.) Their own error is then in every figure,
+some milliseconds for public ones, so the limits below cannot be tighter
+than that.
 
-1. **Record what is there** (`adjtimex` is a Debian package):
+1. **Record what is there.** Raspberry Pi OS comes without `adjtimex`,
+   and without `hwclock` (package `util-linux-extra`), which is only of
+   use where there is an RTC:
    ```
+   apt-get install adjtimex
    systemctl list-units --type=service | grep -Ei 'chron|timesync|ntp|phc2sys|ptp4l' | tee units.txt
    adjtimex --print | tee adjtimex.before
-   hwclock -r | tee hwclock.before              # fails where there is no RTC
+   ls /dev/rtc0 && hwclock -r | tee hwclock.before
    timedatectl | tee timedatectl.before
    phc_ctl eth0 cmp                             # the card is on TAI, 37 s ahead
    ```
@@ -692,7 +702,7 @@ beside the daemon; phc2sys may not. The daemon does not see the card.
 2. **Install** the program as `/usr/local/bin/anyway-ntpd`, then from
    the repository:
    ```
-   install -m 0644 contrib/sysusers.d/anyway-ntpd.conf /etc/sysusers.d/
+   install -D -m 0644 contrib/sysusers.d/anyway-ntpd.conf /etc/sysusers.d/anyway-ntpd.conf
    systemd-sysusers /etc/sysusers.d/anyway-ntpd.conf
    install -m 0644 contrib/systemd/anyway-ntpd.service /etc/systemd/system/
    install -D -m 0644 contrib/systemd/anyway-ntpd-steer.conf \
@@ -764,12 +774,22 @@ beside the daemon; phc2sys may not. The daemon does not see the card.
    systemctl daemon-reload
    adjtimex --tick 10000 --frequency FREQUENCY   # from adjtimex.before
    systemctl start KEEPER
-   timedatectl; date -u; hwclock -r
+   timedatectl; date -u                          # and hwclock -r, with an RTC
    ```
    If the date is wrong and KEEPER does not put it right within a minute,
    set it by hand from another clock (`date -u -s`), then `hwclock -w`
    where there is an RTC. If the machine cannot be reached: a power
    cycle, and then, at the console, the date before anything else.
+
+**The first ten minutes, run on a Raspberry Pi on 2026-12-22** (four
+public servers, measured against three others). systemd-timesyncd had left
+the clock 40 to 51 ms slow. It was under 1 ms after some four and a half
+minutes, without a step (the first step is for more than 125 ms), and
+within about 3 ms from then on. The tick stayed at 10000. At the stop the
+journal said "the clock is left at -10797 ppb", `adjtimex` had -707620
+(-10797 x 65.536), and `NTPSynchronized` went to `no`. The state was still
+"locking: estimated error 4.8 ms, at most 52.2 ms": the estimate had
+not stayed within 5 ms to the next poll yet.
 
 ### Time and trust in the client
 
