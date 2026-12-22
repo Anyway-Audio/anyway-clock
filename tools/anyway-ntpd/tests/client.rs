@@ -105,9 +105,9 @@ fn a_client_follows_two_loopback_servers_and_steps_once() {
         Some(clock.clone()),
     );
     // The burst (8 requests, 2 s apart) gives the first update, the next
-    // poll (16 s) the second, and the servo decides on the second.
+    // polls (16 s) the next; the servo decides on its third reading.
     assert!(
-        wait_for(Duration::from_secs(60), || clock
+        wait_for(Duration::from_secs(90), || clock
             .0
             .lock()
             .unwrap()

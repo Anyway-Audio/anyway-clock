@@ -327,7 +327,10 @@ impl ClientCore {
             Ok(u) => u,
             Err(e) => {
                 self.last_miss = Some(e);
-                let _ = self.discipline.failed(now_s, self.clock.as_mut());
+                // Stale is no failure: the system peer had nothing new.
+                if e != NoUpdate::Stale {
+                    let _ = self.discipline.failed(now_s, self.clock.as_mut());
+                }
                 return None;
             }
         };

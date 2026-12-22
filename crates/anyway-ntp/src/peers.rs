@@ -28,10 +28,11 @@
 //! seconds (RMS 0.67 s on a LAN), against 0.19 to 0.25 ms with the
 //! newest samples. So the update also carries
 //! [`Update::steer_offset_s`]: the survivors' newest samples, each taken
-//! only if it arrived within its last poll interval and its delay is
-//! within [`STEER_DELAY_GATE`] jitters of the filter's least delay (a
-//! sample delayed in a queue is left out), combined with the same
-//! weights. The selection still runs on the filters.
+//! only if it arrived within its last poll interval and its delay exceeds
+//! the filter's least delay by no more than [`STEER_DELAY_GATE`] jitters
+//! or [`STEER_DELAY_SHARE`] of that delay, whichever is more (a sample
+//! delayed in a queue is left out), combined with the same weights. The
+//! selection still runs on the filters.
 //!
 //! Pool members are dropped and replaced when a kiss stops them, when
 //! they stay unreachable for [`source::UNREACH`] polls, or when they are
@@ -56,6 +57,10 @@ pub const FALSE_LIMIT: u32 = 8;
 /// A newest sample is used to steer only if its delay is within this many
 /// jitters of its filter's least delay.
 pub const STEER_DELAY_GATE: f64 = 3.0;
+/// Or a sample whose delay is within this share of the least delay: the
+/// offset jitter can be far smaller than the delay's spread (loopback,
+/// a quiet LAN), and a gate on it alone would pass nothing.
+pub const STEER_DELAY_SHARE: f64 = 0.25;
 
 /// A pulse per second is numbered only while the last update is this
 /// recent, s.
@@ -491,7 +496,9 @@ impl Peers {
                 continue;
             };
             if now_s - n.at_s > interval_s + 1.0
-                || n.delay_s > est.delay_s + STEER_DELAY_GATE * est.jitter_s
+                || n.delay_s
+                    > est.delay_s
+                        + (STEER_DELAY_GATE * est.jitter_s).max(STEER_DELAY_SHARE * est.delay_s)
             {
                 continue;
             }

@@ -315,7 +315,8 @@ offset as of now and so corrected again what it had already corrected:
 in the closed-loop simulation the clock swung by seconds (RMS 0.67 s on
 a LAN). The update now also carries the offset to steer by: the
 survivors' newest samples, each only if it arrived within its last poll
-and its delay is within 3 jitters of its filter's least delay, combined
+and its delay is within 3 jitters, or a quarter, of its filter's least
+delay, combined
 with the same weights. Selection and the served variables still come
 from the filters. One update goes to the servo per new sample of the
 system peer, none while its burst is still going (the burst fills the
@@ -357,7 +358,7 @@ Proofs:
 | A RATE kiss | same | that server at poll 13, the other unchanged |
 | A 3 ms path asymmetry | same | the offset error stays inside the root distance |
 | Closed loop, 4 LAN servers (100 µs, PDV 20 µs), Pi crystal model, 0.4 s off at start, 2 days, 3 seeds | `anyway-ntpd/tests/closed_loop.rs` | 1 step at start, none after; RMS 187 to 245 µs, peak 0.63 to 1.1 ms; served root distance never under the true error; polls reach 1024 s |
-| Closed loop, 4 internet servers (10 ms, 200 µs asymmetry, PDV 1 ms, 1 % lost) | same | 1 step; RMS 500 to 921 µs, peak 1.3 to 5.6 ms; never understated |
+| Closed loop, 4 internet servers (10 ms, 200 µs asymmetry, PDV 1 ms, 1 % lost) | same | 1 step; RMS 455 to 828 µs, peak 1.4 to 4.0 ms; never understated |
 | Two loopback servers, a client steering a virtual clock 0.3 s off | `anyway-ntpd/tests/client.rs` | one step of -0.3 s (within 5 ms), stratum 2, both sources reachable; nothing offered |
 | A gated reference clock fed over the control socket | same | no update before the grant, stratum 1 GNSS after, none after revoking |
 
