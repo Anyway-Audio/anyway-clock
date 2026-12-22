@@ -21,7 +21,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use std::{fs, io};
 
-use anyway_ntp::packet::Packet;
+use anyway_ntp::packet::{Packet, ReferenceId};
 use anyway_ntp::service::{Outcome, Service};
 use anyway_ntp::time::Timestamp;
 use nix::sys::socket::{
@@ -34,6 +34,7 @@ use crate::client::{ClientCore, Serve};
 use crate::clocks;
 use crate::config::{Config, Steer};
 use crate::control::{self, Request};
+use crate::devices::{self, DeviceConfig, RETRY_S, Read, Taken};
 use crate::discipline::{SteeredClock, VirtualClock, in_words};
 use crate::socket::StampedSocket;
 
@@ -53,6 +54,8 @@ struct Shared {
     stop: AtomicBool,
     /// Another program steers the clock now: it is no longer ours to set.
     let_go: AtomicBool,
+    /// The reference clocks read here, from their devices.
+    read_here: Vec<ReferenceId>,
     kernel_stamps: AtomicU64,
     user_stamps: AtomicU64,
     send_errors: AtomicU64,
@@ -79,7 +82,11 @@ pub struct Daemon {
     control: UnixListener,
     control_file: ControlFile,
     watch: Option<(Duration, LookForOthers)>,
+    devices: Vec<(DeviceConfig, OpenDevice)>,
 }
+
+/// Opens a reference clock's device.
+type OpenDevice = Box<dyn FnMut() -> io::Result<Read> + Send>;
 
 /// Programs that steer the clock: their ids and names.
 type Others = Vec<(u32, String)>;
@@ -210,11 +217,27 @@ impl Daemon {
             Some(Steer::Virtual) => Ok(Some(Box::new(VirtualClock::new(0.0)) as _)),
             Some(Steer::System) => take_system_clock().map(Some),
         })?;
+        let devices = cfg.client.iter().flat_map(|c| &c.devices);
+        let daemon = devices.cloned().fold(daemon, |daemon, d| {
+            let device = d.device.clone();
+            daemon.reading(d, move || devices::open(&device))
+        });
         Ok(if steer == Some(Steer::System) {
             daemon.watching(LOOK_EVERY, || other_steerers().map(|(others, _)| others))
         } else {
             daemon
         })
+    }
+
+    /// Reads reference clock `cfg` with what `open` gives, on a thread of
+    /// its own, and opens it again after a failure.
+    pub fn reading(
+        mut self,
+        cfg: DeviceConfig,
+        open: impl FnMut() -> io::Result<Read> + Send + 'static,
+    ) -> Daemon {
+        self.devices.push((cfg, Box::new(open)));
+        self
     }
 
     /// Looks for other programs that steer the clock, at the start and
@@ -275,6 +298,12 @@ impl Daemon {
                     .is_some_and(|c| c.steer == Steer::System),
                 stop: AtomicBool::new(false),
                 let_go: AtomicBool::new(false),
+                read_here: cfg
+                    .client
+                    .iter()
+                    .flat_map(|c| &c.devices)
+                    .map(|d| d.reference_id)
+                    .collect(),
                 kernel_stamps: AtomicU64::new(0),
                 user_stamps: AtomicU64::new(0),
                 send_errors: AtomicU64::new(0),
@@ -283,6 +312,7 @@ impl Daemon {
             control,
             control_file,
             watch: None,
+            devices: Vec::new(),
         })
     }
 
@@ -308,6 +338,12 @@ impl Daemon {
         if let Some((every, look)) = self.watch {
             let shared = Arc::clone(&self.shared);
             threads.push(thread::spawn(move || watch(&shared, every, look)));
+        }
+        for (cfg, open) in self.devices {
+            // Never waited for: a driver may keep it for as long as it
+            // likes. It holds nothing while it reads, and ends by itself.
+            let shared = Arc::clone(&self.shared);
+            thread::spawn(move || read_device(&shared, &cfg, open));
         }
         let shared = Arc::clone(&self.shared);
         let control = self.control;
@@ -385,6 +421,80 @@ fn serve_udp(shared: &Shared, socket: &StampedSocket) {
         if sent.is_err() {
             shared.send_errors.fetch_add(1, Ordering::Relaxed);
         }
+    }
+}
+
+/// Says what is new about one device, and nothing twice in a row.
+struct Say(String, Option<String>);
+
+impl Say {
+    fn say(&mut self, what: String) {
+        if self.1.as_ref() != Some(&what) {
+            eprintln!("anyway-ntpd: refclock {}: {what}", self.0);
+            self.1 = Some(what);
+        }
+    }
+}
+
+/// See [`Daemon::reading`].
+fn read_device(shared: &Shared, cfg: &DeviceConfig, mut open: OpenDevice) {
+    let mut say = Say(cfg.reference_id.to_string(), None);
+    let stopped = || shared.stop.load(Ordering::Relaxed);
+    let wait_until = |t: Instant| {
+        while !stopped() && Instant::now() < t {
+            thread::sleep(POLL.min(t.saturating_duration_since(Instant::now())));
+        }
+    };
+    while !stopped() {
+        let failed = open().and_then(|mut read| {
+            let mut next = Instant::now();
+            loop {
+                wait_until(next);
+                if stopped() {
+                    return Ok(());
+                }
+                next = Instant::now().max(next + Duration::from_secs_f64(cfg.interval_s));
+                // The lock is not held here.
+                let before = clocks::read()?;
+                let taken = read()?;
+                let after = clocks::read()?;
+                let Some(taken) = taken else {
+                    say.say("no pulse".into());
+                    continue;
+                };
+                // The clock was set between the two: which one it was read
+                // against is not known.
+                if before.broken_by(&after).is_some() {
+                    continue;
+                }
+                let made = match taken {
+                    Taken::Time { .. } => before,
+                    // It was waited for.
+                    Taken::Pulse { .. } => {
+                        next = Instant::now();
+                        after
+                    }
+                };
+                let r = {
+                    let Some(mut c) = shared.client() else {
+                        return Ok(());
+                    };
+                    let now = clocks::read()?;
+                    c.device_sample(cfg.reference_id, taken, cfg.error_s, made, now)
+                };
+                match r {
+                    Ok(offer) => {
+                        say.say("read".into());
+                        apply_offer(shared, offer);
+                    }
+                    Err(why) => say.say(why),
+                }
+            }
+        });
+        if let Err(e) = failed {
+            say.say(e.to_string());
+        }
+        wait_until(Instant::now() + Duration::from_secs(RETRY_S));
     }
 }
 
@@ -681,6 +791,17 @@ fn handle(shared: &Shared, request: Request) -> Value {
                 })
             }
         },
+        Request::Refclock(r)
+            if shared
+                .read_here
+                .iter()
+                .any(|id| Some(*id) == ReferenceId::from_ascii(&r.reference_id)) =>
+        {
+            control::error(format!(
+                "refclock {:?} is read here, from its device",
+                r.reference_id
+            ))
+        }
         Request::Refclock(r) => {
             let parsed = anyway_ntp::packet::ReferenceId::from_ascii(&r.reference_id)
                 .ok_or_else(|| format!("reference_id {:?}", r.reference_id))

@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+#
+# The group of anyway-ntpd may read a card's clock and a pulse per second
+# (for anyway-ntpd-refclock.conf). To read only: the kernel sets a card's
+# clock only through a descriptor open for writing.
+# Install in /etc/udev/rules.d, after the sysusers file, and then
+#   udevadm control --reload
+#   udevadm trigger --action=change --subsystem-match=ptp --subsystem-match=pps
+SUBSYSTEM=="ptp", GROUP="anyway-ntpd", MODE="0640"
+SUBSYSTEM=="pps", GROUP="anyway-ntpd", MODE="0640"

@@ -74,6 +74,9 @@
   round itself steer.
   Its state is given with the estimated error and the largest possible
   (`summary` in `tracking`), and stated to the kernel.
+  It reads reference clocks itself (`phc`, `pps`, with `error_s`; a systemd
+  drop-in and a udev rule give it the devices), and serves nothing while
+  the clock is about to be stepped or may be a second off.
   `sources` and `tracking` queries; reference clock samples and grants
   over the control socket. Two departures from RFC 5905 are on by
   default, each with a setting for the RFC's rule (`steer_on`,

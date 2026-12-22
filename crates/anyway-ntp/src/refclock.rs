@@ -128,6 +128,13 @@ impl Refclock {
         self.filter.estimate()
     }
 
+    /// The reference's own stated error and the filter's jitter, s: how far
+    /// it should be from another that is right, without the filter's
+    /// dispersion, which is seconds at first and would excuse anything.
+    pub fn stated_error_s(&self) -> Option<f64> {
+        Some(self.error_s + self.estimate()?.jitter_s)
+    }
+
     /// The newest sample, if the newest stage holds one.
     pub fn newest(&self) -> Option<crate::filter::Stage> {
         self.filter.newest()

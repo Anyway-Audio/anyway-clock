@@ -43,7 +43,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use crate::packet::{Packet, ReferenceId};
 use crate::pool::Pool;
-use crate::refclock::{PPS_LOCK_S, Refclock, RefclockConfig};
+use crate::refclock::{PPS_LOCK_S, Refclock, RefclockConfig, RefclockKind};
 use crate::select::{Candidate, NMIN, cluster, combine, select};
 use crate::source::{ANSWER_WAIT_S, Received, Source, SourceConfig, SourceState, Unfit};
 use crate::system::{NoUpdate, PANICT, PeerVars, System, SystemConfig, Update, reference_id_of};
@@ -106,7 +106,8 @@ struct Entry {
     origin: Origin,
     kind: Kind,
     false_in_a_row: u32,
-    /// A reference clock the servers contradict.
+    /// A reference clock the servers contradict, or a pulse that one with
+    /// a full time does.
     doubted: bool,
 }
 
@@ -605,6 +606,43 @@ impl Peers {
         }
     }
 
+    /// A pulse per second says nothing of which second it marks, nor
+    /// whether its edge is the right one. So while there is a reference
+    /// clock with a full time, a pulse is doubted unless the two agree to
+    /// within their stated errors. One that does may lead: it can be the
+    /// better of the two (a receiver's time over a serial line, say).
+    fn check_pulses(&mut self, refs: &[Candidate]) {
+        let clock = |id: usize| match &self.entries.get(id)?.as_ref()?.kind {
+            Kind::Ref(r) => Some((r.config().kind, r.stated_error_s()?)),
+            Kind::Net(_) => None,
+        };
+        let full = refs
+            .iter()
+            .filter(|c| !self.doubted(c.id))
+            .filter_map(|c| match clock(c.id)? {
+                (RefclockKind::Time, error_s) => Some((c.offset_s, error_s)),
+                _ => None,
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        let Some((time_s, time_error_s)) = full else {
+            return;
+        };
+        let pulses: Vec<(usize, bool)> = refs
+            .iter()
+            .filter_map(|c| match clock(c.id)? {
+                (RefclockKind::Pps, error_s) => {
+                    Some((c.id, (c.offset_s - time_s).abs() > time_error_s + error_s))
+                }
+                _ => None,
+            })
+            .collect();
+        for (id, doubted) in pulses {
+            if let Some(Some(e)) = self.entries.get_mut(id) {
+                e.doubted = doubted;
+            }
+        }
+    }
+
     fn undoubted(&self, id: usize, e: &Entry, now_s: f64) -> Result<Candidate, Unfit> {
         match &e.kind {
             Kind::Net(s) => s.candidate(id, now_s, &self.own),
@@ -654,6 +692,7 @@ impl Peers {
             .filter_map(|(id, e)| self.undoubted(id, e.as_ref()?, now_s).ok())
             .partition(|c| self.is_refclock(c.id));
         self.check_refclocks(&refs, &servers);
+        self.check_pulses(&refs);
         let trusted = refs
             .into_iter()
             .filter(|c| !matches!(&self.entries[c.id], Some(e) if e.doubted))

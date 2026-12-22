@@ -16,5 +16,6 @@ pub mod clocks;
 pub mod config;
 pub mod control;
 pub mod daemon;
+pub mod devices;
 pub mod discipline;
 pub mod socket;

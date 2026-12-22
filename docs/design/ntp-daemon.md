@@ -57,12 +57,12 @@ What chrony does for us today, and what replaces it:
 | Steering the system clock (its own PLL) | **not ours to write**: the combined offset goes to Stream's `SysSync` and the shared servo (below). RFC 5905's s11.3 discipline and s12 clock-adjust are replaced, as that section allows | 4 |
 | `makestep 1 3` | the shared `StepPolicy`, plus "step only in the first N updates" | 4 |
 | NTP server, `allow`, `ratelimit interval 3 burst 8 leak 2` | stateless answer (s9.2 FXMIT, built in phase 1), the same `[ntp] allow` list, a per-address limiter with chrony's documented interval/burst/leak meaning, optional KoD RATE | 2 |
-| `refclock PHC ... tai refid GNSS` | a PHC refclock read through Stream's `RealtimeReader` (`PTP_SYS_OFFSET_PRECISE`/`EXTENDED`), TAI less TAI-UTC from the shared leap table | 4 |
+| `refclock PHC ... tai refid GNSS` | a PHC refclock read through Anyway Base's `phc::PhcReader` (`PTP_SYS_OFFSET_PRECISE`/`EXTENDED`), TAI less TAI-UTC from the shared leap table | 4 |
 | `refclock SHM`/`SOCK` (gpsd) | not needed: we read GNSS state ourselves. A PPS refclock (`/dev/ppsN`, the RFC 2783 interface) for boards without a PHC | 4 |
 | `chronyc selectopts GNSS +/-noselect` | an in-process **gate with a lease**: `anyway-clock serve` grants "GNSS selectable for 90 s" each pass; no grant, no stratum 1. A crashed or hung `serve` drops stratum 1 by itself, with no `ExecStopPost` | 4 |
 | `chronyc tracking`, `sources`, `serverstats`, `clients` | `anyway-ntpd` query commands over a local Unix socket, JSON; no network control protocol (mode 6 and 7 are refused by the codec; RFC 8633 s3.4) | 5 |
 | `leapsectz`, leap status, kernel leap insertion | the shared `LeapTable` (leap-seconds.list), the kernel's `STA_INS`/`STA_DEL` through the shared `SystemClock::set_leap`, and LI in answers only on the last day of the month (RFC 8633 s3.7) | 4 |
-| `rtcsync` | the kernel's own 11-minute copy to the RTC (chrony.conf(5)), which runs while the kernel holds the clock synchronised (`STA_UNSYNC` clear); whether the shared `SystemClock` leaves it so is UNVERIFIED | 4 |
+| `rtcsync` | the kernel's own 11-minute copy to the RTC (chrony.conf(5)), which runs while the kernel holds the clock synchronised: the daemon tells it so, with the errors (`SystemClock::set_errors`) | 4 |
 | `driftfile` | the servo's frequency saved and restored | 4 |
 | NTS (RFC 8915) | later | 6 |
 | Interleaved mode (RFC 9769) | later: needs transmit timestamps | 6 |
@@ -612,6 +612,49 @@ What it does with the rest of the kernel's clock state:
   it dies, the kernel's own error grows by 500 ppm until it sets the bit
   itself.
 
+### Reference clocks read here
+
+A `[[refclock]]` with `phc = "/dev/ptpN"` or `pps = "/dev/ppsN"` is read
+by the daemon, through Anyway Base's readers; without either its samples
+come over the control socket, and one that is read here takes none from
+there.
+
+- **A thread for each, holding nothing while it reads.** A driver may keep
+  a reading waiting without limit. The daemon serves, answers and stops all
+  the same. A device that does not open or fails is tried again every 10 s
+  and said once in the log.
+- **`error_s` has to be given**: how far the reference may be from UTC.
+  Reading a card's clock says how the system clock stands to it, not how
+  right it is. It is the root dispersion served.
+- **A card on TAI** (the default) is taken to UTC with the leap-second
+  table alone. With no table, or an expired one, the card gives no time:
+  an expired table does not know of a leap second announced since, and
+  the answer would be wrong by a whole second.
+- **A pulse says neither which second it marks nor whether its edge is the
+  right one.** While a reference clock with a full time is usable, a pulse
+  that is further from it than both their stated errors is doubted. One
+  that agrees may lead, and goes on if the other ends. With servers alone
+  beside it, a pulse is only doubted past 100 ms, so a wrong edge of a
+  shorter pulse is not noticed: check the edge.
+- **The right to the devices** is not in `anyway-ntpd.service`, which hides
+  them all. `anyway-ntpd-refclock.conf` allows the two kinds, to read, and
+  `contrib/udev/70-anyway-ntpd.rules` gives them to the daemon's group.
+  That cannot set a card's clock: the kernel wants a descriptor open for
+  writing for that.
+
+Before the first step, and while the root distance is a second or more,
+nothing is served and the kernel is not told "synchronized": a clock known
+to be seconds off is no time to give, however large an error goes with
+it.
+
+All of this was run in a virtual machine under systemd (kernel 7.3.10,
+Debian 13): KVM's clock as the card, a test module's pulse, and the
+system clock itself, set 4.5 s wrong: one step, then under 0.1 µs from
+the reference, through a restart and a kill. It showed two faults, both
+fixed here: the kernel was told "synchronized" before the step, and a
+pulse 238 ms from the card's clock was followed. No card and no receiver
+has been read by it yet.
+
 ### Bench run B2: the system clock, from servers only
 
 For a Raspberry Pi that nothing else relies on, attended, with **access to
@@ -791,13 +834,6 @@ Proofs:
 | A gated reference clock fed over the control socket | same | no update before the grant, stratum 1 GNSS after, none after revoking |
 
 Not done yet, and why:
-
-- Reading the card's clock and a PPS on the device. Stream's PHC
-  reader (`PTP_SYS_OFFSET_*`, ioctls with `unsafe`) is in
-  `anyway-stream`, not in the shared crate, and `anyway-ntpd` forbids
-  unsafe code. Until it moves, samples come in over the control socket
-  (`refclock`), as chrony's SOCK refclock takes them. Owner question
-  below.
 - Drift saved across restarts, systemd notify and watchdog: phase 5.
 
 ## Owner questions (phase 3 and 4)
@@ -809,11 +845,7 @@ Not done yet, and why:
    unsynchronised answer); (c) send nothing until synchronised.
    Recommended: (a) for now. Clock's status and the tests read INIT, and
    an appliance restarting is not secret on a LAN.
-2. Where the card's clock and the PPS are read for the daemon:
-   (a) move Stream's PHC reader (and a PPS reader) into
-   `anyway-clock-discipline`'s `linux` module, so `anyway-ntpd` reads
-   them in-process; (b) keep feeding samples over the control socket
-   from a Stream tool; (c) both. Recommended: (a).
+2. (Answered: in the daemon itself; see "Reference clocks read here".)
 3. Publishing `anyway-clock-discipline` so the git pin can go:
    (a) with the next Stream release; (b) now as a beta; (c) keep the pin
    until 1.0. Recommended: (a).

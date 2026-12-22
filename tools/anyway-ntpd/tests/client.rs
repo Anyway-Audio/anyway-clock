@@ -245,3 +245,49 @@ fn one_server_may_ask_for_a_large_first_step_only_if_told_so() {
     assert!(miss.as_str().unwrap().starts_with("Panic"), "{miss}");
     assert!(told.join().unwrap().0);
 }
+
+/// A driver that keeps a reading for ever, and one that fails: the daemon
+/// answers, says so, and stops.
+#[test]
+fn a_device_that_hangs_or_fails_holds_nothing_up() {
+    use anyway_ntpd::daemon::Daemon;
+    let control = control_path();
+    let cfg = Config::parse(&format!(
+        "control = {control:?}\n[client]\n[[refclock]]\nreference_id = \"GNSS\"\nphc = \"/dev/none\"\nerror_s = 1e-6\ngated = false\n"
+    ))
+    .unwrap();
+    let device = cfg.client.as_ref().unwrap().devices[0].clone();
+    let (reading, hung) = std::sync::mpsc::channel();
+    let daemon = Daemon::bind(&cfg).unwrap().reading(device, move || {
+        let reading = reading.clone();
+        Ok(Box::new(move || {
+            let _ = reading.send(());
+            loop {
+                std::thread::park();
+            }
+        }))
+    });
+    let running = daemon.spawn();
+    hung.recv_timeout(Duration::from_secs(5)).unwrap();
+    let t = Instant::now();
+    let r = control::ask(&control, &Request::Sources).unwrap();
+    assert_eq!(r["sources"][0]["unfit"], "NoData", "{r}");
+    // Nobody else may feed a clock that is read here.
+    let fed = control::ask(
+        &control,
+        &Request::Refclock(RefclockSample {
+            made: Made::now().unwrap(),
+            reference_id: "GNSS".into(),
+            offset_s: 0.0,
+            error_s: 1e-7,
+            leap: "none".into(),
+        }),
+    )
+    .unwrap();
+    assert!(
+        fed["error"].as_str().unwrap().contains("read here"),
+        "{fed}"
+    );
+    running.stop();
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+}

@@ -50,7 +50,20 @@
 //! interval_s = 1
 //! precision = -20
 //! gated = true            # a candidate only while granted
+//! # Where its samples come from: a device read here, one of
+//! phc = "/dev/ptp0"       # a card's clock
+//! # pps = "/dev/pps0"     # a pulse per second (kind "pps")
+//! # and with either, how far the reference may be from UTC, s:
+//! error_s = 1e-6
+//! timescale = "tai"       # phc only; or "utc"
+//! samples = 10            # phc only: the best of so many
+//! # edge = "assert"       # pps only; or "clear"
 //! ```
+//!
+//! Without `phc` or `pps` its samples come over the control socket.
+//! `error_s` has no default: reading a clock does not show how right it is.
+//! On TAI the leap-second table is needed, and one that has expired is not
+//! used: the clock then gives no time until there is a newer one.
 //!
 //! `listen` may be empty only with a `[client]`.
 //!
@@ -60,6 +73,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use crate::devices::{Device, DeviceConfig};
 use anyway_clock_discipline::ServoKind;
 use anyway_ntp::access::AllowList;
 use anyway_ntp::packet::ReferenceId;
@@ -117,6 +131,92 @@ struct RefclockFile {
     interval_s: Option<f64>,
     precision: Option<i8>,
     gated: Option<bool>,
+    phc: Option<PathBuf>,
+    pps: Option<PathBuf>,
+    error_s: Option<f64>,
+    timescale: Option<String>,
+    samples: Option<usize>,
+    edge: Option<String>,
+}
+
+/// The device a `[[refclock]]` is read from, if any.
+fn device_config(
+    r: &RefclockFile,
+    reference_id: ReferenceId,
+    interval_s: f64,
+) -> Result<Option<DeviceConfig>, String> {
+    let bad = |what: &str| format!("refclock {:?}: {what}", r.reference_id);
+    let only = |given: bool, key: &str, with: &str| {
+        if given {
+            Err(bad(&format!("{key} is for {with}")))
+        } else {
+            Ok(())
+        }
+    };
+    if r.phc.is_none() {
+        only(r.timescale.is_some(), "timescale", "phc")?;
+        only(r.samples.is_some(), "samples", "phc")?;
+    }
+    if r.pps.is_none() {
+        only(r.edge.is_some(), "edge", "pps")?;
+    }
+    let device = match (&r.phc, &r.pps) {
+        (None, None) => {
+            only(r.error_s.is_some(), "error_s", "phc or pps")?;
+            return Ok(None);
+        }
+        (Some(_), Some(_)) => return Err(bad("phc or pps, not both")),
+        (Some(path), None) => {
+            if r.kind.as_deref().is_some_and(|k| k != "time") {
+                return Err(bad("a phc is of kind \"time\""));
+            }
+            let samples = r.samples.unwrap_or(10);
+            if !(1..=25).contains(&samples) {
+                return Err(bad(&format!("samples {samples}: 1 to 25")));
+            }
+            let tai = match r.timescale.as_deref().unwrap_or("tai") {
+                "tai" => true,
+                "utc" => false,
+                o => return Err(bad(&format!("timescale {o:?}: tai or utc"))),
+            };
+            Device::Phc {
+                path: path.clone(),
+                samples,
+                tai,
+            }
+        }
+        (None, Some(path)) => {
+            if r.kind.as_deref().is_some_and(|k| k != "pps") {
+                return Err(bad("a pps is of kind \"pps\""));
+            }
+            if interval_s != 1.0 {
+                return Err(bad("a pulse per second has an interval_s of 1"));
+            }
+            let clear = match r.edge.as_deref().unwrap_or("assert") {
+                "assert" => false,
+                "clear" => true,
+                o => return Err(bad(&format!("edge {o:?}: assert or clear"))),
+            };
+            Device::Pps {
+                path: path.clone(),
+                clear,
+            }
+        }
+    };
+    let Some(error_s) = r.error_s else {
+        return Err(bad("error_s: say how far the reference may be from UTC, s"));
+    };
+    if !(error_s > 0.0 && error_s < 1.0) {
+        return Err(bad(&format!(
+            "error_s {error_s}: more than 0 and less than 1"
+        )));
+    }
+    Ok(Some(DeviceConfig {
+        reference_id,
+        device,
+        error_s,
+        interval_s,
+    }))
 }
 
 /// Which clock the client steers.
@@ -155,6 +255,8 @@ pub struct ClientConfig {
     pub steer_on: SteerOn,
     /// Reference clocks.
     pub refclocks: Vec<RefclockConfig>,
+    /// Those of them read here, from their devices.
+    pub devices: Vec<DeviceConfig>,
 }
 
 #[derive(Deserialize)]
@@ -290,6 +392,7 @@ fn client_config(c: ClientFile, refclocks: &[RefclockFile]) -> Result<ClientConf
         return Err(format!("client: min_sources {min_sources}: 1 to 16"));
     }
     let mut seen = Vec::new();
+    let mut devices: Vec<DeviceConfig> = Vec::new();
     let refclocks = refclocks
         .iter()
         .map(|r| {
@@ -310,16 +413,21 @@ fn client_config(c: ClientFile, refclocks: &[RefclockFile]) -> Result<ClientConf
                 return Err(format!("refclock {:?}: named twice", r.reference_id));
             }
             seen.push(reference_id);
-            let kind = match r.kind.as_deref().unwrap_or("time") {
-                "time" => RefclockKind::Time,
-                "pps" => RefclockKind::Pps,
-                o => {
-                    return Err(format!(
-                        "refclock {:?}: kind {o:?}: time or pps",
-                        r.reference_id
-                    ));
-                }
-            };
+            let kind =
+                match r
+                    .kind
+                    .as_deref()
+                    .unwrap_or(if r.pps.is_some() { "pps" } else { "time" })
+                {
+                    "time" => RefclockKind::Time,
+                    "pps" => RefclockKind::Pps,
+                    o => {
+                        return Err(format!(
+                            "refclock {:?}: kind {o:?}: time or pps",
+                            r.reference_id
+                        ));
+                    }
+                };
             let interval_s = r.interval_s.unwrap_or(1.0);
             if !(interval_s.is_finite() && (0.0625..=64.0).contains(&interval_s)) {
                 return Err(format!(
@@ -327,6 +435,7 @@ fn client_config(c: ClientFile, refclocks: &[RefclockFile]) -> Result<ClientConf
                     r.reference_id
                 ));
             }
+            devices.extend(device_config(r, reference_id, interval_s)?);
             Ok(RefclockConfig {
                 reference_id,
                 kind,
@@ -350,6 +459,7 @@ fn client_config(c: ClientFile, refclocks: &[RefclockFile]) -> Result<ClientConf
             .leap_file
             .unwrap_or_else(|| anyway_clock_discipline::utc_offset::DEFAULT_LEAP_FILE.into()),
         refclocks,
+        devices,
     })
 }
 
@@ -412,6 +522,53 @@ mod tests {
         assert_eq!(k.refclocks.len(), 2);
         assert!(k.refclocks[0].gated && !k.refclocks[1].gated);
         assert_eq!(k.refclocks[1].kind, RefclockKind::Pps);
+    }
+
+    #[test]
+    fn reference_clocks_read_from_devices() {
+        let of = |refclock: &str| {
+            Config::parse(&format!(
+                "[client]\n[[refclock]]\nreference_id = \"GNSS\"\n{refclock}"
+            ))
+            .map(|c| {
+                let c = c.client.unwrap();
+                (c.refclocks[0].kind, c.devices)
+            })
+        };
+        let (kind, d) = of("phc = \"/dev/ptp-eth0\"\nerror_s = 1e-6\n").unwrap();
+        assert_eq!(kind, RefclockKind::Time);
+        assert_eq!((d[0].error_s, d[0].interval_s), (1e-6, 1.0));
+        let phc = Device::Phc {
+            path: "/dev/ptp-eth0".into(),
+            samples: 10,
+            tai: true,
+        };
+        assert_eq!(d[0].device, phc, "a card's clock is on TAI unless said");
+        let (kind, d) = of("pps = \"/dev/pps0\"\nerror_s = 1e-5\nedge = \"clear\"\n").unwrap();
+        assert_eq!(kind, RefclockKind::Pps);
+        let pps = Device::Pps {
+            path: "/dev/pps0".into(),
+            clear: true,
+        };
+        assert_eq!(d[0].device, pps);
+        assert!(of("").unwrap().1.is_empty(), "over the control socket");
+        for bad in [
+            // Nobody has said how good it is.
+            "phc = \"/dev/ptp0\"\n",
+            "phc = \"/dev/ptp0\"\nerror_s = 0.0\n",
+            "phc = \"/dev/ptp0\"\nerror_s = nan\n",
+            "phc = \"/dev/ptp0\"\npps = \"/dev/pps0\"\nerror_s = 1e-6\n",
+            "phc = \"/dev/ptp0\"\nerror_s = 1e-6\nkind = \"pps\"\n",
+            "phc = \"/dev/ptp0\"\nerror_s = 1e-6\ntimescale = \"gps\"\n",
+            "phc = \"/dev/ptp0\"\nerror_s = 1e-6\nsamples = 26\n",
+            "phc = \"/dev/ptp0\"\nerror_s = 1e-6\nedge = \"clear\"\n",
+            "pps = \"/dev/pps0\"\nerror_s = 1e-6\nkind = \"time\"\n",
+            "pps = \"/dev/pps0\"\nerror_s = 1e-6\ninterval_s = 2\n",
+            "pps = \"/dev/pps0\"\nerror_s = 1e-6\nsamples = 4\n",
+            "error_s = 1e-6\n",
+        ] {
+            assert!(of(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

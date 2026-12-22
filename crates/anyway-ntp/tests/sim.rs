@@ -747,3 +747,54 @@ fn machines_that_start_together_do_not_ask_in_step() {
     assert!(late.len() > 15);
     assert!(!late.iter().any(|t| near(t)), "in step: {a:?} {b:?}");
 }
+
+/// A card's clock and a pulse per second that is `late_s` late (the wrong
+/// edge, say): how far the clock would be moved, and by which.
+fn card_and_pulse(late_s: f64, card_error_s: f64) -> (f64, usize, bool) {
+    let mut peers = Peers::new(PeersConfig::default(), -20).unwrap();
+    let clock = |name, kind| RefclockConfig {
+        reference_id: ReferenceId::from_ascii(name).unwrap(),
+        kind,
+        precision: -20,
+        interval_s: 1.0,
+        gated: false,
+    };
+    let card = peers.add_refclock(clock("GNSS", RefclockKind::Time));
+    let pulse = peers.add_refclock(clock("PPS", RefclockKind::Pps));
+    let (mut worst, mut last) = (0.0f64, card);
+    for k in 0..60 {
+        let t = f64::from(k);
+        // Either may come first.
+        for id in if k % 2 == 0 {
+            [card, pulse]
+        } else {
+            [pulse, card]
+        } {
+            let (offset, error) = if id == card {
+                (0.2 * card_error_s, card_error_s)
+            } else {
+                (-late_s, 1e-5)
+            };
+            peers.refclock_sample(id, offset, error, Leap::None, t);
+            if let Ok(u) = peers.update(t, LargeStep::Refuse) {
+                worst = worst.max(u.steer_offset_s.unwrap_or(0.0).abs());
+                last = u.system_peer;
+            }
+        }
+    }
+    (worst, last, last == pulse)
+}
+
+#[test]
+fn a_pulse_that_the_card_s_clock_contradicts_is_not_followed() {
+    for late_s in [0.238, 0.1, 0.000_2] {
+        let (worst, _, by_pulse) = card_and_pulse(late_s, 1e-5);
+        assert!(!by_pulse && worst < 1e-5, "{late_s}: {worst}");
+    }
+    // One that agrees with a coarse time is the better of the two.
+    let (_, _, by_pulse) = card_and_pulse(0.002, 0.05);
+    assert!(by_pulse);
+    // But not one that is outside even that.
+    let (worst, _, by_pulse) = card_and_pulse(0.1, 0.05);
+    assert!(!by_pulse && worst < 0.05, "{worst}");
+}

@@ -33,12 +33,13 @@ use anyway_ntp::packet::{Leap, Packet, ReferenceId};
 use anyway_ntp::peers::{LargeStep, Origin, Peers, PeersConfig, REFCLOCK_CHECKERS};
 use anyway_ntp::server::ServerState;
 use anyway_ntp::service::{ClockReading, MAX_OFFER_S, Offer};
-use anyway_ntp::source::Received;
+use anyway_ntp::source::{MAXDIST, Received};
 use anyway_ntp::system::{NoUpdate, PANICT, SystemConfig, Update, reference_id_of};
 use anyway_ntp::time::{Timestamp, log2_seconds};
 use anyway_ntp::{PHI, PORT};
 
 use crate::config::{ClientConfig, Steer};
+use crate::devices::Taken;
 use crate::discipline::{Applied, ClockErrors, Discipline, SteeredClock};
 use crate::socket::StampedSocket;
 
@@ -708,6 +709,65 @@ impl ClientCore {
         Ok(self.update(now))
     }
 
+    /// What was read from reference clock `reference_id`'s own device, with
+    /// the reference's stated error: a sample against the clock steered,
+    /// whichever that is. See [`ClientCore::refclock_sample`] for the rest.
+    pub fn device_sample(
+        &mut self,
+        reference_id: ReferenceId,
+        taken: Taken,
+        error_s: f64,
+        made: ClockReading,
+        now: ClockReading,
+    ) -> Result<Option<Serve>, String> {
+        const SECOND: i128 = 1_000_000_000;
+        let (offset_ns, window_ns) = match taken {
+            Taken::Time {
+                sys_ns,
+                ref_ns,
+                tai,
+                window_ns,
+            } => {
+                let utc_ns = i128::from(ref_ns)
+                    - if tai {
+                        self.tai_minus_utc_ns(ref_ns)?
+                    } else {
+                        0
+                    };
+                (utc_ns - self.clock.at_system(sys_ns.into()), window_ns)
+            }
+            Taken::Pulse { sys_ns } => {
+                let at = self.clock.at_system(sys_ns.into());
+                (SECOND / 2 - (at + SECOND / 2).rem_euclid(SECOND), 0)
+            }
+        };
+        let error_s = error_s + window_ns.max(0) as f64 * 0.5e-9;
+        let offset_s = offset_ns as f64 * 1e-9;
+        self.refclock_sample(reference_id, offset_s, error_s, Leap::None, made, now)
+    }
+
+    /// TAI - UTC at `tai_ns`, from the leap-second table alone. An expired
+    /// one does not know of a leap second announced since, and a whole
+    /// second is too much to be wrong by.
+    fn tai_minus_utc_ns(&self, tai_ns: i64) -> Result<i128, String> {
+        let file = self.cfg.leap_file.display();
+        let tai = tai_ns.div_euclid(1_000_000_000);
+        let table = self
+            .leaps
+            .as_ref()
+            .ok_or_else(|| format!("on TAI, and there is no leap-second table at {file}"))?;
+        if table.near_leap(tai, LEAP_MARGIN_S) {
+            return Err("at a leap second".into());
+        }
+        let offset = table
+            .at_tai(tai)
+            .filter(|o| tai - i64::from(*o) < table.expires_unix)
+            .ok_or_else(|| {
+                format!("on TAI, and the leap-second table at {file} is not for the time it gives")
+            })?;
+        Ok(i128::from(offset) * 1_000_000_000)
+    }
+
     /// Grants a gated reference clock for `for_s` from `made` (0 revokes).
     pub fn grant(
         &mut self,
@@ -917,9 +977,19 @@ impl ClientCore {
             reference_id: u.reference_id,
             reference_time: self.clock.now(),
         };
+        // A clock known to be wrong is no time to serve, nor to vouch for to
+        // the kernel, however large an error is stated with it: not before
+        // the step that puts it right, and not from MAXDIST on, where a
+        // client would refuse it.
+        let wrong = u.root_distance_s() >= MAXDIST
+            || u.steer_offset_s
+                .is_some_and(|o| self.discipline.step_to_come(o));
         self.last = Some((u, now_s, applied));
         if self.cfg.steer != Steer::System {
             return None;
+        }
+        if wrong {
+            return self.serving.take().map(|_| Serve::Withdraw);
         }
         let serving = Serving {
             state,
@@ -1155,35 +1225,64 @@ mod tests {
         assert!(own_reference_ids(&[]).is_empty());
     }
 
+    /// A clock on made-up time: (ns since 1970, ppb set).
+    #[derive(Clone)]
+    struct Made(std::sync::Arc<std::sync::Mutex<(i128, f64)>>);
+
+    impl SteeredClock for Made {
+        fn unix_ns(&self) -> i128 {
+            self.0.lock().unwrap().0
+        }
+        fn at_system(&self, ns: i128) -> i128 {
+            ns
+        }
+        fn step_ns(&mut self, by_ns: i64) -> io::Result<()> {
+            self.0.lock().unwrap().0 += i128::from(by_ns);
+            Ok(())
+        }
+        fn set_frequency_ppb(&mut self, ppb: f64) -> io::Result<()> {
+            self.0.lock().unwrap().1 = ppb;
+            Ok(())
+        }
+        fn frequency_ppb(&self) -> io::Result<f64> {
+            Ok(self.0.lock().unwrap().1)
+        }
+        fn set_leap(&mut self, _leap: Leap) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn it_leaves_the_clock_on_what_it_learnt_or_what_it_found() {
         let left_after = |readings: u32| {
-            let clock = VirtualClock::new(0.0);
-            let mut handle = clock.clone();
-            handle.set_frequency_ppb(-1234.0).unwrap();
+            // The crystal is 20 ppm slow; found at -1234 ppb.
+            let start = 1_797_900_000_000_000_000i128;
+            let clock = Made(std::sync::Arc::new(std::sync::Mutex::new((start, -1234.0))));
             let cfg = core().cfg.clone();
-            let mut c = ClientCore::new(cfg, Box::new(clock), &[], -20, at(0.0)).unwrap();
+            let mut c = ClientCore::new(cfg, Box::new(clock.clone()), &[], -20, at(0.0)).unwrap();
             c.grant(GNSS, 90.0, at(0.0), at(0.0)).unwrap();
-            // The made-up time does not move the virtual clock, so to the
-            // servo it stands still while the reference gains 20 ppm.
-            let mut set = 0.0;
+            // 1 ms behind at the start.
+            let (mut err_ns, mut set) = (-1e6, 0.0);
             for k in 1..=readings {
                 let t = f64::from(k);
+                err_ns += clock.frequency_ppb().unwrap() - 20_000.0;
+                clock.0.lock().unwrap().0 = start + i128::from(k) * 1_000_000_000 + err_ns as i128;
                 c.pass(at(t));
-                let off = 0.001 + 20e-6 * t;
-                let _ = c.refclock_sample(GNSS, off, 1e-7, Leap::None, at(t), at(t));
-                set = handle.frequency_ppb().unwrap();
+                let _ = c.refclock_sample(GNSS, -err_ns * 1e-9, 1e-7, Leap::None, at(t), at(t));
+                set = clock.frequency_ppb().unwrap();
             }
             let left = c.leave().unwrap();
-            assert_eq!(handle.frequency_ppb().unwrap(), left);
+            assert_eq!(clock.frequency_ppb().unwrap(), left);
             (set, left)
         };
         let (set, left) = left_after(3);
         assert_ne!(set, -1234.0, "steering");
         assert_eq!(left, -1234.0, "three readings teach little");
+        // Twelve teach the crystal's own 20 ppm, and the part that was
+        // steering the millisecond out is not left on.
         let (set, left) = left_after(12);
-        assert_ne!(left, -1234.0, "twelve do");
-        assert_ne!(left, set, "without what was steering an offset out");
+        assert!((left - 20_000.0).abs() < 1_000.0, "{left} ppb left");
+        assert!((set - left).abs() > 100.0, "{set} ppb set, {left} left");
     }
 
     #[test]
@@ -1444,7 +1543,8 @@ mod tests {
         }
         let long = w.c.peers.report(21_000.0).iter().map(|r| r.poll).max();
         assert_eq!(long, Some(10));
-        assert_eq!(w.lost, 0);
+        assert!(w.lost <= 5, "{} s, at the start only", w.lost);
+        w.lost = 0;
         w.gnss = None;
         w.c.grant(GNSS, 0.0, at(20_000.5), at(20_000.5)).unwrap();
         for t in 20_001..=21_100 {
@@ -1503,6 +1603,100 @@ mod tests {
         assert_eq!(told.lock().unwrap().pop(), Some(None));
         c.leave().unwrap();
         assert_eq!(told.lock().unwrap().pop(), Some(None));
+    }
+
+    /// The device's reading against the clock steered, here one that is
+    /// `ahead_s` of the system clock.
+    fn device(ahead_s: f64, leaps: &str, taken: Taken) -> Result<f64, String> {
+        let cfg = Config::parse(
+            "[client]\n[[refclock]]\nreference_id = \"GNSS\"\nphc = \"/dev/none\"\nerror_s = 1e-6\ngated = false\n",
+        )
+        .unwrap();
+        let clock = Box::new(VirtualClock::new(ahead_s));
+        let mut c = ClientCore::new(cfg.client.unwrap(), clock, &[], -20, at(0.0)).unwrap();
+        c.leaps = LeapTable::parse(leaps);
+        c.device_sample(GNSS, taken, 1e-6, at(1.0), at(1.0))?;
+        let r = c.peers.report(1001.0);
+        assert!(r[0].root_distance_s.unwrap() > 1e-6, "its stated error");
+        Ok(r[0].offset_s.unwrap())
+    }
+
+    #[test]
+    fn a_card_s_clock_on_tai_is_read_through_the_leap_second_table() {
+        // 37 s from 2017 on, 38 from 2026-12-31 on (made up), expires in
+        // mid 2027.
+        let table = "#@ 4023129600\n3692217600 37\n4007750400 38\n";
+        let s = 1_000_000_000i64;
+        let sys = crate::clocks::read().unwrap();
+        let sys_ns = sys.wall_minus_boot_ns + (sys.boot_s * 1e9) as i64;
+        let card = |ref_ns, tai| Taken::Time {
+            sys_ns,
+            ref_ns,
+            tai,
+            window_ns: 1_000,
+        };
+        let near = |got: f64, want: f64| assert!((got - want).abs() < 1e-4, "{got} {want}");
+        // The system clock 3 ms behind the card; and one steered besides,
+        // that is 20 ms ahead of the system clock.
+        let leap = if sys_ns / s >= 1_798_761_600 { 38 } else { 37 };
+        let r = sys_ns + 3_000_000;
+        near(device(0.0, table, card(r + leap * s, true)).unwrap(), 0.003);
+        near(
+            device(0.02, table, card(r + leap * s, true)).unwrap(),
+            -0.017,
+        );
+        near(device(0.0, table, card(r, false)).unwrap(), 0.003);
+        // No table, one that has expired, and a card years ahead of it.
+        assert!(device(0.0, "", card(r + leap * s, true)).is_err());
+        let old = "#@ 3900000000\n3692217600 37\n";
+        assert!(device(0.0, old, card(r + leap * s, true)).is_err());
+        assert!(device(0.0, table, card(r + 315_576_000 * s, true)).is_err());
+        // Within seconds of the leap itself.
+        let edge = (1_798_761_600 + 37) * s;
+        assert!(device(0.0, table, card(edge + 2 * s, true)).is_err());
+    }
+
+    #[test]
+    fn a_pulse_gives_the_phase_of_the_second_of_the_clock_steered() {
+        let s = 1_000_000_000i64;
+        let sys = crate::clocks::read().unwrap();
+        let now = sys.wall_minus_boot_ns + (sys.boot_s * 1e9) as i64;
+        let second = now.div_euclid(s) * s;
+        for (late_ns, ahead_s, want) in [
+            (2_000_000, 0.0, -0.002),
+            (-2_000_000, 0.0, 0.002),
+            (2_000_000, 0.01, -0.012),
+            (400_000_000, 0.0, -0.4),
+            (600_000_000, 0.0, 0.4),
+        ] {
+            let sys_ns = second + late_ns;
+            let got = device(ahead_s, "", Taken::Pulse { sys_ns }).unwrap();
+            assert!((got - want).abs() < 1e-4, "{late_ns} {ahead_s}: {got}");
+        }
+    }
+
+    /// The system clock seconds off at the start: until it has been set,
+    /// nothing is served, and so nothing is said to the kernel.
+    #[test]
+    fn a_clock_about_to_be_stepped_is_not_served() {
+        for off_s in [3.6, -0.5, 0.2] {
+            let mut w = World::new(off_s, &[], Some(0.0));
+            for t in 1..=10 {
+                w.second(t);
+                assert!(
+                    w.c.serving.is_none() || w.off_s().abs() < 0.001,
+                    "{off_s}: served at {t} s, {} s off",
+                    w.off_s()
+                );
+            }
+            assert!(w.c.serving.is_some() && w.c.stats.steps == 1);
+        }
+        // One that is right is served once its filter knows it to a second.
+        let mut w = World::new(0.001, &[], Some(0.0));
+        for t in 1..=6 {
+            w.second(t);
+        }
+        assert!(w.c.serving.is_some());
     }
 
     #[test]

@@ -278,6 +278,12 @@ impl Discipline {
         self.readings >= 2
     }
 
+    /// Whether the clock is about to be stepped by an offset of `offset_s`:
+    /// that takes a second reading.
+    pub fn step_to_come(&self, offset_s: f64) -> bool {
+        !self.decided() && offset_s.abs() * 1e9 > self.sync.steps().first_step_threshold_ns
+    }
+
     /// Steers `clock` from `update`, the system peer polled every
     /// `poll_s`; `leap` is the leap second to arm (already limited to the
     /// last day of the month).
