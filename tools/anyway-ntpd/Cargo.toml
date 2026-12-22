@@ -1,0 +1,22 @@
+[package]
+name = "anyway-ntpd"
+description = "Anyway's NTP daemon: serves the time anyway-clock offers, to the networks allowed, rate-limited, with kernel receive timestamps; a local control socket for its state and counts"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "README.md"
+publish = false
+
+[[bin]]
+name = "anyway-ntpd"
+path = "src/main.rs"
+
+[dependencies]
+anyway-ntp = { path = "../../crates/anyway-ntp" }
+getrandom = "0.4.4"
+nix = { version = "0.32.0", features = ["fs", "socket", "uio", "net", "time"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2.3"
