@@ -1,0 +1,16 @@
+[package]
+name = "anyway-ntp"
+description = "NTPv4 (RFC 5905) in Rust, clean room: the packet codec with RFC 7822 extension fields, the on-wire calculations, and a client exchange. The base of Anyway's own NTP daemon."
+version.workspace = true
+# Edition 2024 with MSRV 1.95 (the owner's policy, 12-20); the rest of the
+# workspace moves with it in its own change.
+edition = "2024"
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "README.md"
+# Not published yet: a first crates.io publish needs the owner's per-crate OK.
+publish = false
+
+[dependencies]
+getrandom = "0.4.4"

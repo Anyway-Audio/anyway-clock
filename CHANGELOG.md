@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `anyway-ntp`, the first piece of Anyway's own NTP daemon (to replace
+  chrony; design in docs/design/ntp-daemon.md): NTPv4 timestamps and eras,
+  the packet codec with RFC 7822 extension fields and MAC, offset, delay
+  and dispersion, the client's answer checks with a random request nonce,
+  the stateless server answer and Kiss-o'-Death, and one query over UDP
+  on a fresh port. Written from the RFCs; nothing uses it yet, and chrony
+  still does all the clock work.
 - NTP for other machines (`[ntp]`): with `serve = true`, chrony answers
   the networks in `[ntp] allow` (IPv4 or IPv6 addresses or prefixes,
   checked; no host names, no prefix 0), rate-limited per client
