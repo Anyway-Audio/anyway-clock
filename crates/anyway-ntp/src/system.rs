@@ -73,6 +73,9 @@ pub struct PeerVars {
     pub jitter_s: f64,
     /// When its estimate's sample arrived (seconds counter).
     pub at_s: f64,
+    /// The arrival time of the sample it came from: p.t, which section
+    /// 11.2.3 wants strictly later than the last one used.
+    pub sample_at_s: f64,
     /// The reference ID to serve with this as system peer: its address's
     /// ([`reference_id_of`]) or a reference clock's name.
     pub reference_id: ReferenceId,
@@ -217,13 +220,13 @@ impl System {
         let combined = combine(&survivors, psi_s).expect("at least one survivor");
         let peer = survivors[0];
         let p = vars(peer.id);
-        if require_new && self.last_at_s.is_some_and(|t| p.at_s <= t) {
+        if require_new && self.last_at_s.is_some_and(|t| p.sample_at_s <= t) {
             return Err(NoUpdate::Stale);
         }
         if combined.offset_s.abs() > PANICT && !allow_panic {
             return Err(NoUpdate::Panic(combined.offset_s));
         }
-        self.last_at_s = Some(p.at_s);
+        self.last_at_s = Some(p.sample_at_s);
         // The leap indicator most survivors give; ties to none.
         let mut votes = [0usize; 3];
         for s in &survivors {
@@ -289,6 +292,7 @@ mod tests {
             dispersion_s: 0.001,
             jitter_s: 0.0005,
             at_s,
+            sample_at_s: at_s,
             reference_id: ReferenceId::from_ascii("GPS").unwrap(),
             reference_time: Timestamp::from_bits(1 << 63),
         }

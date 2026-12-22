@@ -29,6 +29,10 @@
 //! servo = "kalman"        # or "pi"
 //! steer = "virtual"       # or "system" (needs CAP_SYS_TIME)
 //! first_step_any = true   # the first step may pass 1000 s (no RTC)
+//! # Two departures from RFC 5905, on by default; the other value is the
+//! # RFC's own rule (docs/design/ntp-daemon.md, "Departures").
+//! steer_on = "newest"     # or "filter" (section 11.2.3)
+//! refresh_dispersion = true   # false: section 10 to the letter
 //!
 //! [[refclock]]
 //! reference_id = "GNSS"
@@ -49,6 +53,7 @@ use std::path::PathBuf;
 use anyway_clock_discipline::ServoKind;
 use anyway_ntp::access::AllowList;
 use anyway_ntp::packet::ReferenceId;
+use anyway_ntp::peers::SteerOn;
 use anyway_ntp::ratelimit::RateLimit;
 use anyway_ntp::refclock::{RefclockConfig, RefclockKind};
 use anyway_ntp::source::SourceConfig;
@@ -88,6 +93,8 @@ struct ClientFile {
     servo: Option<String>,
     steer: Option<String>,
     first_step_any: Option<bool>,
+    steer_on: Option<String>,
+    refresh_dispersion: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -130,6 +137,8 @@ pub struct ClientConfig {
     pub steer: Steer,
     /// Whether the first step may pass the panic threshold.
     pub first_step_any: bool,
+    /// What the clock is steered on.
+    pub steer_on: SteerOn,
     /// Reference clocks.
     pub refclocks: Vec<RefclockConfig>,
 }
@@ -225,6 +234,7 @@ fn client_config(c: ClientFile, refclocks: &[RefclockFile]) -> Result<ClientConf
         minpoll: c.minpoll.unwrap_or(d.minpoll),
         maxpoll: c.maxpoll.unwrap_or(d.maxpoll),
         iburst: c.iburst.unwrap_or(d.iburst),
+        refresh_dispersion: c.refresh_dispersion.unwrap_or(d.refresh_dispersion),
     };
     source.check().map_err(|e| format!("client: {e}"))?;
     if c.servers.is_empty() && c.pools.is_empty() && refclocks.is_empty() {
@@ -244,6 +254,11 @@ fn client_config(c: ClientFile, refclocks: &[RefclockFile]) -> Result<ClientConf
         "virtual" => Steer::Virtual,
         "system" => Steer::System,
         o => return Err(format!("client: steer {o:?}: virtual or system")),
+    };
+    let steer_on = match c.steer_on.as_deref().unwrap_or("newest") {
+        "newest" => SteerOn::Newest,
+        "filter" => SteerOn::Filter,
+        o => return Err(format!("client: steer_on {o:?}: newest or filter")),
     };
     let pool_sources = c.pool_sources.unwrap_or(anyway_ntp::pool::DEFAULT_WANT);
     if !(1..=16).contains(&pool_sources) {
@@ -308,6 +323,7 @@ fn client_config(c: ClientFile, refclocks: &[RefclockFile]) -> Result<ClientConf
         min_sources,
         servo,
         steer,
+        steer_on,
         first_step_any: c.first_step_any.unwrap_or(true),
         refclocks,
     })
@@ -366,6 +382,8 @@ mod tests {
             Steer::Virtual,
             "never the system clock unless asked"
         );
+        assert_eq!(k.steer_on, SteerOn::Newest);
+        assert!(k.source.refresh_dispersion);
         assert_eq!(k.refclocks.len(), 2);
         assert!(k.refclocks[0].gated && !k.refclocks[1].gated);
         assert_eq!(k.refclocks[1].kind, RefclockKind::Pps);
@@ -379,6 +397,7 @@ mod tests {
             "[client]\nservers = [\"x\"]\nminpoll = 3\n",
             "[client]\nservers = [\"x\"]\nmaxpoll = 18\n",
             "[client]\nservers = [\"x\"]\nsteer = \"wall\"\n",
+            "[client]\nservers = [\"x\"]\nsteer_on = \"oldest\"\n",
             "[client]\nservers = [\"x\"]\nserver = [\"y\"]\n",
             "[client]\nservers = [\"x\"]\n[[refclock]]\nreference_id = \"gnss\"\n",
             "[client]\nservers = [\"x\"]\n[[refclock]]\nreference_id = \"GNSS\"\n[[refclock]]\nreference_id = \"GNSS\"\n",

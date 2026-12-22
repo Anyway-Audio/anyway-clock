@@ -106,7 +106,7 @@ fn a_client_follows_two_loopback_servers_and_steps_once() {
         Some(clock.clone()),
     );
     // The burst (8 requests, 2 s apart) gives the first update, the next
-    // polls (16 s) the next; the servo decides on its third reading.
+    // polls (16 s) the next; the servo decides on its second reading.
     assert!(
         wait_for(Duration::from_secs(80), || clock
             .0
@@ -136,13 +136,16 @@ fn a_client_follows_two_loopback_servers_and_steps_once() {
         "the virtual clock is {d} s from the system's"
     );
     assert_eq!(t["last"]["stratum"], 2, "{t}");
-    let s = c.ask(&Request::Sources);
-    let list = s["sources"].as_array().unwrap();
-    assert_eq!(list.len(), 2);
-    for src in list {
-        assert_eq!(src["kind"], "server");
-        assert!(src["reach"].as_u64().unwrap() > 0, "{src}");
-    }
+    // The step reset both sources (RFC 5905 section 11.2.3); the next
+    // poll reaches them again.
+    let reached = || {
+        let s = c.ask(&Request::Sources);
+        let list = s["sources"].as_array().unwrap();
+        assert_eq!(list.len(), 2);
+        list.iter()
+            .all(|x| x["kind"] == "server" && x["reach"].as_u64().unwrap() > 0)
+    };
+    assert!(wait_for(Duration::from_secs(40), reached));
     // A virtual clock is never offered: the server half is not synchronised.
     assert_eq!(c.ask(&Request::State)["synchronised"], false);
     drop(c);

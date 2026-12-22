@@ -14,6 +14,13 @@
 //! than the one used last, no new estimate is given (section 10: "the
 //! routine exits without affecting the current peer variables").
 //!
+//! A departure, on by default ([`ClockFilter::set_refresh`]): the peer
+//! dispersion and jitter still follow every sample then. Read to the
+//! letter, a first sample that happens to have the least delay keeps its
+//! dispersion of nearly 8 s (seven dummies), and the source stays past
+//! MAXDIST until that sample leaves the filter, eight polls on. (The
+//! RFC's Appendix A, which is not normative, computes them every time.)
+//!
 //! The jitter is computed as the RMS average the text of section 10
 //! describes, sqrt(sum / (n - 1)).
 
@@ -67,8 +74,10 @@ pub struct Estimate {
     pub dispersion_s: f64,
     /// Jitter psi, s.
     pub jitter_s: f64,
-    /// The arrival time of the stage it came from.
+    /// When it was made: what the dispersion grows from.
     pub at_s: f64,
+    /// The arrival time of the sample it came from (p.t of section 10).
+    pub sample_at_s: f64,
 }
 
 impl Estimate {
@@ -85,6 +94,7 @@ pub struct ClockFilter {
     precision_s: f64,
     last_used_at_s: Option<f64>,
     estimate: Option<Estimate>,
+    refresh: bool,
 }
 
 impl ClockFilter {
@@ -96,7 +106,14 @@ impl ClockFilter {
             precision_s,
             last_used_at_s: None,
             estimate: None,
+            refresh: true,
         }
+    }
+
+    /// Whether the dispersion and jitter follow a sample that gives no new
+    /// offset (true, the default), or section 10 is kept to the letter.
+    pub fn set_refresh(&mut self, refresh: bool) {
+        self.refresh = refresh;
     }
 
     /// Back to all dummies (section 10: after eight polls with nothing,
@@ -189,10 +206,9 @@ impl ClockFilter {
         }
         .max(self.precision_s);
         if self.last_used_at_s.is_some_and(|t| first.at_s <= t) {
-            // The peer dispersion and jitter are the filter's now even
-            // when its offset is not new (Appendix A.5.2): only the offset
-            // is not passed on again. Held as of the estimate's own time.
-            if let Some(e) = &mut self.estimate {
+            // The departure from section 10 (module documentation). Held as
+            // of the estimate's own time.
+            if let Some(e) = self.estimate.as_mut().filter(|_| self.refresh) {
                 e.dispersion_s = (dispersion - PHI * (now_s - e.at_s)).max(0.0);
                 e.jitter_s = jitter;
             }
@@ -206,6 +222,7 @@ impl ClockFilter {
             dispersion_s: dispersion,
             jitter_s: jitter,
             at_s: now_s,
+            sample_at_s: first.at_s,
         };
         self.estimate = Some(e);
         Some(e)
@@ -228,6 +245,15 @@ mod tests {
         }
         let after = f.estimate().unwrap().dispersion_at(6.0);
         assert!(after < 1.1, "four samples: {after}");
+
+        // Section 10 to the letter: nothing changes but the ageing.
+        let mut f = ClockFilter::new(1e-6);
+        f.set_refresh(false);
+        assert!(f.add(0.001, 0.001, 0.0, 0.0).is_some());
+        for i in 1..4 {
+            assert_eq!(f.add(0.001, 0.002, 0.0, 2.0 * f64::from(i)), None);
+        }
+        assert!(f.estimate().unwrap().dispersion_at(6.0) > 7.0);
     }
 
     #[test]

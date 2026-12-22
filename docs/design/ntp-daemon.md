@@ -306,8 +306,9 @@ chrony on a device before phase 5's A-B-A.
 
 - `filter`: the 8-stage clock filter (RFC 5905 s10): least-delay
   sample, peer dispersion weighted 1/2 to 1/256, jitter as an RMS (the
-  text's sqrt(sum / (n - 1))), no new offset from a stage already used,
-  while the dispersion and jitter follow every sample (Appendix A.5.2).
+  text's sqrt(sum / (n - 1))), no new offset from a stage already used;
+  the dispersion and jitter follow every sample all the same, a
+  departure (below).
 - `source`: one server (s9, s13): reach register, a dummy tuple after
   three silent polls, the filter cleared after eight, back-off after
   UNREACH (24) polls, iburst (8 requests 2 s apart), the accept rules
@@ -338,39 +339,94 @@ chrony on a device before phase 5's A-B-A.
 - `peers`: all of these together; the poll lengthens after 8 updates in
   a row within 4 system jitters and shortens after one outside.
 
-One departure from the RFC, found in simulation. The combine algorithm
-works on each filter's least-delay sample, which can be up to eight
-polls old. RFC 5905's own discipline copes; the shared servo takes each
-offset as of now and so corrected again what it had already corrected:
-in the closed-loop simulation the clock swung by seconds (RMS 0.67 s on
-a LAN). The update now also carries the offset to steer by: the
-survivors' newest samples, each only if it arrived within its last poll
-and its delay is within 3 jitters, or a quarter, of its filter's least
-delay, combined
-with the same weights. Selection and the served variables still come
-from the filters. One update goes to the servo per new sample of the
-system peer, none while its burst is still going (the burst fills the
-filter; fed samples 2 s apart, the servo took a 1 ms path jitter for a
-270 ppm frequency error), and the poll interval is judged on the fresh
-offset too.
+### Departures
 
-At 1024 s polls the simulated Pi crystal (random-walk frequency noise
-3e-9) wanders between updates, and that, not the measurement, sets the
-LAN figure below. A shorter maxpoll would trade traffic for accuracy;
-the bench runs will say which (owner question 4).
+Two, both on by default, each with a setting that gives the RFC's own
+rule. RFC 5905 states both in plain prose (no RFC 2119 word), and its
+section 11.3 lets an implementation use another clock discipline; ours
+is the servo Stream uses, and it is what makes the first one needed.
+
+| ID (proposed) | Clause | The RFC | Ours | Setting for the RFC's rule |
+|---|---|---|---|---|
+| `ntp.steer-on-newest` | 11.2.3 | The combined offset of the filters goes to the discipline, each time the system peer's filter passes a sample for the first time | The survivors' newest samples, combined with the same weights, each only if it came within its last poll and its delay is within 3 jitters, or a quarter, of its filter's least delay; once per round, when the round's answers are in, and at most once in half a poll | `steer_on = "filter"` |
+| `ntp.filter-refresh` | 10 | When the least-delay sample is not new, the peer variables stay as they were | Its dispersion and jitter still follow every sample | `refresh_dispersion = false` |
+
+Selection, cluster, combine and every variable served are the RFC's
+either way.
+
+Why the first. A filter's least-delay sample can be up to eight polls
+old. The servo takes an offset as of now, so it corrects again what it
+has corrected since. Why the second. To the letter, a first sample that
+happens to have the least delay keeps the dispersion of a filter with
+seven dummies, nearly 8 s, and the source is past MAXDIST until that
+sample leaves, eight polls on. (Appendix A, which is not normative,
+computes them each time.)
+
+The evidence, from `anyway-ntpd/tests/closed_loop.rs`
+(`the_departures_from_rfc_5905_compared`, `-- --ignored --nocapture`):
+the whole loop with the Kalman servo and a simulated Pi crystal, 10
+seeds each. RMS is the median over the seeds, with the worst seed;
+"understated" counts seconds, over all seeds, in which the true error
+was past the root distance served.
+
+| Path | Steered on | Refresh | RMS, median (worst) | Peak | Understated |
+|---|---|---|---|---|---|
+| LAN, 64 to 1024 s polls, 2 days | newest | yes | 0.40 ms (0.49) | 2.9 ms | 0 s |
+| | newest | no | 0.36 ms (0.61) | 3.0 ms | 0 s |
+| | filter | yes | 23 ms (377) | 1.0 s | 21 449 s |
+| | filter (the RFC) | no | 12 ms (55) | 0.24 s | 0 s |
+| Internet, the same polls, 2 days | newest | yes | 0.82 ms (1.0) | 3.5 ms | 0 s |
+| | newest | no | 0.89 ms (1.6) | 5.8 ms | 0 s |
+| | filter | yes | 16 ms (126) | 0.45 s | 4 633 s |
+| | filter (the RFC) | no | 15 ms (312) | 1.4 s | 6 303 s |
+| One of four 100 ms ahead, 16 s polls, 1 hour | newest | yes | 0.06 ms (0.10) | 0.3 ms | 0 s |
+| | newest | no | 0.14 ms (2.5) | 8.1 ms | 0 s |
+| | filter | yes | 0.15 ms (40) | 0.16 s | 0 s |
+| | filter (the RFC) | no | 20 ms (140) | 0.37 s | 954 s |
+
+So the first departure decides whether the loop works with this servo.
+The second is worth having at short polls and at the start; at long
+polls it makes no difference that ten seeds can show. These are
+simulations: the bench has not measured either. They say nothing
+against RFC 5905's rule with RFC 5905's own discipline, which was not
+tried.
+
+(An earlier version of this page gave 0.67 s for steering on the
+filters. That run handed the servo the same old offset at every poll,
+which section 11.2.3 forbids, so it was not the RFC's rule.)
+
+At 1024 s polls the crystal's own wander between updates sets the LAN
+figure. With maxpoll 8 (256 s) the same run gives 0.045 ms (worst
+0.050) on the LAN and 0.28 ms (0.32) on the internet.
+
+### Time and trust in the client
+
+- Times are `CLOCK_BOOTTIME`. A step of the system clock by someone
+  else, or a suspend, voids every sample, the state served and every
+  grant; the sources start again with a burst and the servo may step
+  again.
+- A step of its own resets every source, reference clocks included
+  (s11.2.3); answers on their way are dropped.
+- When a poll goes by with nothing to steer by, the discipline counts
+  it: holdover at the third.
+- Steering the system clock, the state is offered again every 30 s for
+  up to three polls after the last update, its dispersion grown at PHI,
+  under the server's 90 s lease.
+- `refclock` samples and `grant` carry the maker's reading of the
+  clocks as offers do, count from it, and are refused when old, out of
+  order or from before a step or suspend. A grant is at most 90 s.
 
 `anyway-ntpd`:
 
 - `[client]` and `[[refclock]]` in the settings file. The client steers
   a virtual clock unless `steer = "system"`; only then is each update
-  offered to the server, as a lease of three polls, root dispersion
-  growing at PHI.
+  offered to the server. Names are looked up on threads of their own.
 - `discipline`: the update goes to Stream's `SysSync` with
   `SysConfig::ntp` as a reading of `Method::Ntp`; a step resets every
   source and the system (s11.2.3). A step to before 2026-12-01 is
   refused (RFC 8633 s5.2). The leap second is armed through
   `SystemClock::set_leap` when the system clock is steered.
-- `anyway-clock-discipline` comes from Stream's repository at a pinned
+- `anyway-clock-discipline` comes from Anyway Base at a pinned
   commit (`deny.toml` allows that one repository) until it is published.
 - Control socket: `sources`, `tracking`, `refclock` (a sample: offset,
   stated error, leap), `grant` (seconds, 0 revokes). `offer` is refused
@@ -387,9 +443,15 @@ Proofs:
 | A pool member says DENY | same | dropped, not taken back, replaced at the next resolution |
 | A RATE kiss | same | that server at poll 13, the other unchanged |
 | A 3 ms path asymmetry | same | the offset error stays inside the root distance |
-| Closed loop, 4 LAN servers (100 µs, PDV 20 µs), Pi crystal model, 0.4 s off at start, 2 days, 3 seeds | `anyway-ntpd/tests/closed_loop.rs` | 1 step at start, none after; RMS 187 to 245 µs, peak 0.63 to 1.1 ms; served root distance never under the true error; polls reach 1024 s |
-| Closed loop, 4 internet servers (10 ms, 200 µs asymmetry, PDV 1 ms, 1 % lost) | same | 1 step; RMS 455 to 828 µs, peak 1.4 to 4.0 ms; never understated |
+| Closed loop, 4 LAN servers (100 µs, PDV 20 µs), Pi crystal model, 0.4 s off at start, 2 days, 3 seeds | `anyway-ntpd/tests/closed_loop.rs` | 1 step at start, none after; RMS 0.34 to 0.49 ms, peak under 3 ms; the root distance served covers the true error in every second; polls reach 1024 s |
+| Closed loop, 4 internet servers (10 ms, 200 µs asymmetry, PDV 1 ms, 1 % lost) | same | 1 step; RMS 0.58 to 0.88 ms, peak under 2.5 ms; never understated |
 | Two loopback servers, a client steering a virtual clock 0.3 s off | `anyway-ntpd/tests/client.rs` | one step of -0.3 s (within 5 ms), stratum 2, both sources reachable; nothing offered |
+| Network namespaces and `tc netem`, real sockets, 16 s polls, a virtual clock 0.3 s off and 10 ppm fast (`tests/netns.rs`, CI job "NTP client over impaired paths") | | in every case one step, and the root distance covers the true error at every look |
+| - 10 ms ± 2 ms and 10 % lost, each way | 2 to 5 min after the start | peak 12 ms, still settling (simulation: 0.6 ms RMS or better after 20 min) |
+| - 2 ms there, 8 ms back | same | -3.0 ms, half the difference, as no NTP client can see |
+| - one of four 100 ms ahead | same | cast off; peak 1.5 ms |
+| - one server gone, then all, then back | same | unreachable after eight polls; holdover at the third poll with nobody; followed again with no step |
+| - the only server restarts, first not synchronised (INIT) | same | nothing taken from it meanwhile; holdover; followed again with no step |
 | A gated reference clock fed over the control socket | same | no update before the grant, stratum 1 GNSS after, none after revoking |
 
 Not done yet, and why:
@@ -400,8 +462,6 @@ Not done yet, and why:
   unsafe code. Until it moves, samples come in over the control socket
   (`refclock`), as chrony's SOCK refclock takes them. Owner question
   below.
-- Network namespaces with `tc netem`: the simulation covers delay,
-  jitter, asymmetry and loss; loopback covers the sockets.
 - Drift saved across restarts, systemd notify and watchdog: phase 5.
 
 ## Owner questions (phase 3 and 4)

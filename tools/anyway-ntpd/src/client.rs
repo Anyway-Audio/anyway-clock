@@ -41,7 +41,7 @@ use crate::discipline::{Applied, Discipline, SteeredClock};
 use crate::socket::StampedSocket;
 
 /// How long an answer is waited for, s.
-pub const ANSWER_TIMEOUT_S: f64 = 2.0;
+pub const ANSWER_TIMEOUT_S: f64 = anyway_ntp::source::ANSWER_WAIT_S;
 /// How often a name that did not resolve is tried again, s.
 pub const RETRY_RESOLVE_S: f64 = 60.0;
 /// Steps to before this time are refused (RFC 8633 section 5.2: not
@@ -216,6 +216,7 @@ impl ClientCore {
                     ..SystemConfig::default()
                 },
                 pool_port: PORT,
+                steer_on: cfg.steer_on,
             },
             precision,
         )?;
@@ -347,8 +348,7 @@ impl ClientCore {
         }
     }
 
-    fn receive(&mut self, now_s: f64) -> bool {
-        let mut got_sample = false;
+    fn receive(&mut self, now_s: f64) {
         let mut buf = [0u8; 1024];
         let mut keep = Vec::new();
         for o in std::mem::take(&mut self.outstanding) {
@@ -364,11 +364,6 @@ impl ClientCore {
                 let t4 = Timestamp::from_unix_ns(self.clock.at_system(r.at.to_unix_ns_near(pivot)));
                 match self.peers.receive(o.id, &packet, t4, now_s) {
                     Received::Ignored(_) => {}
-                    Received::Sample(_) => {
-                        got_sample = true;
-                        done = true;
-                        break;
-                    }
                     _ => {
                         done = true;
                         break;
@@ -385,7 +380,6 @@ impl ClientCore {
             keep.push(o);
         }
         self.outstanding = keep;
-        got_sample
     }
 
     /// One pass at `now`: names, requests, answers, an update. Returns
@@ -400,7 +394,8 @@ impl ClientCore {
         self.seen = now;
         self.resolve_names(now_s);
         self.send_due(now_s);
-        if self.receive(now_s)
+        self.receive(now_s);
+        if self.peers.ready(now_s)
             && let Some(said) = self.update(now)
         {
             return Some(said);

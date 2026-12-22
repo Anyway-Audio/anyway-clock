@@ -23,9 +23,9 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use anyway_clock_discipline::ServoKind;
 use anyway_ntp::packet::{Leap, ReferenceId};
-use anyway_ntp::peers::{Peers, PeersConfig};
+use anyway_ntp::peers::{Peers, PeersConfig, SteerOn};
 use anyway_ntp::server::{ServerState, reply};
-use anyway_ntp::source::Received;
+use anyway_ntp::source::ANSWER_WAIT_S;
 use anyway_ntp::system::effective_leap;
 use anyway_ntp::time::Timestamp;
 use anyway_ntpd::discipline::{Discipline, SteeredClock};
@@ -126,6 +126,11 @@ struct Scenario {
     rms_max_s: f64,
     peak_max_s: f64,
     expect_maxpoll: bool,
+    /// The poll range, log2 s.
+    polls: (i8, i8),
+    /// The last server's clock is this far ahead, s.
+    last_skew_s: f64,
+    start_s: f64,
 }
 
 struct Figures {
@@ -138,9 +143,11 @@ struct Figures {
     final_polls: Vec<i8>,
 }
 
-fn run(sc: &Scenario, seed: u64) -> Figures {
+fn run(sc: &Scenario, seed: u64, config: PeersConfig) -> Figures {
     let mut rng = Rng(seed);
-    let mut peers = Peers::new(PeersConfig::default(), -20).unwrap();
+    let mut cfg = config;
+    (cfg.source.minpoll, cfg.source.maxpoll) = sc.polls;
+    let mut peers = Peers::new(cfg, -20).unwrap();
     for i in 0..sc.servers {
         peers.add_server(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, i as u8 + 1)), 123),
@@ -151,12 +158,16 @@ fn run(sc: &Scenario, seed: u64) -> Figures {
     // (Stream's measured crystal model), 0.4 s off at the start.
     let mut clock = SimClock {
         t: 0.0,
-        err_s: 0.4,
+        err_s: sc.start_s,
         natural: 15e-6,
         set_ppb: 0.0,
         steps: Vec::new(),
     };
-    let mut disc = Discipline::new(ServoKind::Kalman, 64.0, 0.0);
+    let mut disc = Discipline::new(
+        ServoKind::Kalman,
+        anyway_ntp::time::log2_seconds(sc.polls.0),
+        0.0,
+    );
     let state = ServerState {
         leap: Leap::None,
         stratum: 1,
@@ -168,6 +179,7 @@ fn run(sc: &Scenario, seed: u64) -> Figures {
     };
     let (mut sq, mut n, mut peak) = (0.0, 0usize, 0.0f64);
     let (mut untruthful, mut updates) = (0, 0);
+    let mut served: Option<(f64, f64)> = None;
     let mut nonce = 1u64;
     let mut t = 0.0;
     while t < sc.duration_s {
@@ -193,31 +205,37 @@ fn run(sc: &Scenario, seed: u64) -> Figures {
             let at = t + down;
             let mut st = state;
             st.reference_time = ntp(at - 1.0);
-            let answer = reply(&req, ntp(at), &st, ntp(at + 0.00002)).unwrap();
+            let skew = if id + 1 == sc.servers {
+                sc.last_skew_s
+            } else {
+                0.0
+            };
+            let answer = reply(&req, ntp(at + skew), &st, ntp(at + skew + 0.00002)).unwrap();
             let back = at + 0.00002 + up;
             clock.advance(back, &mut rng, 3e-9);
-            let r = peers.receive(id, &answer, ntp(clock.local_s()), back);
-            if !matches!(r, Received::Sample(_)) {
-                continue;
+            peers.receive(id, &answer, ntp(clock.local_s()), back);
+        }
+        // The round's answers are in, or the last wait for one is over.
+        if !peers.ready(clock.t) && peers.ready(clock.t + ANSWER_WAIT_S) {
+            clock.advance(clock.t + ANSWER_WAIT_S, &mut rng, 3e-9);
+        }
+        let back = clock.t;
+        if peers.ready(back)
+            && let Ok(u) = peers.update(back, false)
+        {
+            updates += 1;
+            let poll_s = peers
+                .report(back)
+                .iter()
+                .find(|r| r.id == u.system_peer)
+                .map(|r| anyway_ntp::time::log2_seconds(r.poll))
+                .unwrap_or(64.0);
+            let leap = effective_leap(u.leap, (clock.unix_ns() / 1_000_000_000) as i64);
+            let a = disc.apply(&u, poll_s, leap, &mut clock).unwrap();
+            if a.step_ns.is_some() {
+                peers.after_step();
             }
-            if let Ok(u) = peers.update(back, false) {
-                updates += 1;
-                let poll_s = peers
-                    .report(back)
-                    .iter()
-                    .find(|r| r.id == u.system_peer)
-                    .map(|r| anyway_ntp::time::log2_seconds(r.poll))
-                    .unwrap_or(64.0);
-                // The served root distance must cover the true error.
-                if back > sc.warmup_s && clock.err_s.abs() > u.root_distance_s() {
-                    untruthful += 1;
-                }
-                let leap = effective_leap(u.leap, (clock.unix_ns() / 1_000_000_000) as i64);
-                let a = disc.apply(&u, poll_s, leap, &mut clock).unwrap();
-                if a.step_ns.is_some() {
-                    peers.after_step();
-                }
-            }
+            served = Some((back, u.root_distance_s()));
         }
         let next = peers.next_due_s().unwrap_or(t + 1.0).max(t + 0.001);
         // Sample the true error once a second between polls.
@@ -228,6 +246,11 @@ fn run(sc: &Scenario, seed: u64) -> Figures {
                 sq += clock.err_s * clock.err_s;
                 n += 1;
                 peak = peak.max(clock.err_s.abs());
+                // The root distance served, grown at PHI since the update,
+                // must cover the true error at every moment.
+                let covers = served
+                    .is_some_and(|(at, d)| clock.err_s.abs() <= d + anyway_ntp::PHI * (s - at));
+                untruthful += usize::from(!covers);
             }
             s += 1.0;
         }
@@ -250,7 +273,7 @@ fn run(sc: &Scenario, seed: u64) -> Figures {
 
 fn check(sc: &Scenario) {
     for seed in [1, 2, 3] {
-        let f = run(sc, seed);
+        let f = run(sc, seed, PeersConfig::default());
         eprintln!(
             "{} seed {seed}: RMS {:.1} µs, peak {:.1} µs, {} steps ({} late), {} updates, {} untruthful, polls {:?}",
             sc.name,
@@ -281,9 +304,8 @@ fn check(sc: &Scenario) {
     }
 }
 
-#[test]
-fn four_lan_servers() {
-    check(&Scenario {
+fn lan() -> Scenario {
+    Scenario {
         name: "LAN, 4 servers",
         servers: 4,
         path: Path {
@@ -294,15 +316,22 @@ fn four_lan_servers() {
         },
         duration_s: 2.0 * 86_400.0,
         warmup_s: 6.0 * 3600.0,
-        rms_max_s: 250e-6,
-        peak_max_s: 1.5e-3,
+        rms_max_s: 600e-6,
+        peak_max_s: 4e-3,
         expect_maxpoll: true,
-    });
+        polls: (6, 10),
+        last_skew_s: 0.0,
+        start_s: 0.4,
+    }
 }
 
 #[test]
-fn four_internet_servers() {
-    check(&Scenario {
+fn four_lan_servers() {
+    check(&lan());
+}
+
+fn internet() -> Scenario {
+    Scenario {
         name: "internet, 4 servers",
         servers: 4,
         path: Path {
@@ -313,8 +342,85 @@ fn four_internet_servers() {
         },
         duration_s: 2.0 * 86_400.0,
         warmup_s: 6.0 * 3600.0,
-        rms_max_s: 2e-3,
-        peak_max_s: 10e-3,
+        rms_max_s: 1.5e-3,
+        peak_max_s: 6e-3,
         expect_maxpoll: false,
-    });
+        polls: (6, 10),
+        last_skew_s: 0.0,
+        start_s: 0.4,
+    }
+}
+
+#[test]
+fn four_internet_servers() {
+    check(&internet());
+}
+
+fn one_false() -> Scenario {
+    Scenario {
+        name: "one of four 100 ms ahead, 16 s polls",
+        servers: 4,
+        path: Path {
+            base_s: 0.005,
+            asym_s: 0.0,
+            pdv_s: 0.0005,
+            loss: 0.0,
+        },
+        duration_s: 3600.0,
+        warmup_s: 900.0,
+        rms_max_s: 300e-6,
+        peak_max_s: 1e-3,
+        expect_maxpoll: false,
+        polls: (4, 4),
+        last_skew_s: 0.100,
+        start_s: 0.3,
+    }
+}
+
+#[test]
+fn one_of_four_false_at_short_polls() {
+    check(&one_false());
+}
+
+/// The daemon's two departures from RFC 5905 against its own rules
+/// (docs/design/ntp-daemon.md, "Departures"): what the clock is steered
+/// on (section 11.2.3) and when the filter's dispersion moves (section
+/// 10). Ten seeds each; run with `-- --ignored --nocapture` for the table.
+#[test]
+#[ignore = "a table for the design document"]
+fn the_departures_from_rfc_5905_compared() {
+    for sc in [lan(), internet(), one_false()] {
+        for (steer_on, refresh) in [
+            (SteerOn::Newest, true),
+            (SteerOn::Newest, false),
+            (SteerOn::Filter, true),
+            (SteerOn::Filter, false),
+        ] {
+            let mut rms = Vec::new();
+            let (mut peak, mut steps, mut untruthful, mut updates) = (0.0f64, 0, 0, 0);
+            for seed in 1..=10 {
+                let mut cfg = PeersConfig {
+                    steer_on,
+                    ..PeersConfig::default()
+                };
+                cfg.source.refresh_dispersion = refresh;
+                let f = run(&sc, seed, cfg);
+                rms.push(f.rms_s * 1e6);
+                peak = peak.max(f.peak_s);
+                steps = steps.max(f.steps);
+                untruthful += f.untruthful;
+                updates += f.updates;
+            }
+            rms.sort_by(f64::total_cmp);
+            eprintln!(
+                "{:<38} {steer_on:?}, refresh {refresh}: RMS median {:.0} (best {:.0}, worst {:.0}) us, peak {:.2} ms, steps {steps}, updates {}, untruthful s {untruthful}",
+                sc.name,
+                (rms[4] + rms[5]) / 2.0,
+                rms[0],
+                rms[9],
+                peak * 1e3,
+                updates / 10
+            );
+        }
+    }
 }

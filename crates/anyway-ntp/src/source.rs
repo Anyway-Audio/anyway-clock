@@ -51,6 +51,9 @@ pub const MINDISP: f64 = 0.005;
 /// The distance threshold MAXDIST, s (RFC 5905 section 7.2).
 pub const MAXDIST: f64 = 1.0;
 
+/// How long an answer is waited for before the round goes on without it, s.
+pub const ANSWER_WAIT_S: f64 = 2.0;
+
 /// A source's settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SourceConfig {
@@ -60,6 +63,9 @@ pub struct SourceConfig {
     pub maxpoll: i8,
     /// Send a burst while unreachable (default on).
     pub iburst: bool,
+    /// The filter's dispersion and jitter follow every sample (default),
+    /// a departure from section 10: see [`crate::filter`].
+    pub refresh_dispersion: bool,
 }
 
 impl Default for SourceConfig {
@@ -68,6 +74,7 @@ impl Default for SourceConfig {
             minpoll: 6,
             maxpoll: 10,
             iburst: true,
+            refresh_dispersion: true,
         }
     }
 }
@@ -157,6 +164,7 @@ pub struct Source {
     burst_left: u8,
     filter: ClockFilter,
     outstanding: Option<Request>,
+    asked_s: f64,
     vars: Option<ServerVars>,
     precision: i8,
     stats: SourceStats,
@@ -175,8 +183,13 @@ impl Source {
             poll: cfg.minpoll,
             next_s: now_s,
             burst_left: 0,
-            filter: ClockFilter::new(log2_seconds(precision)),
+            filter: {
+                let mut f = ClockFilter::new(log2_seconds(precision));
+                f.set_refresh(cfg.refresh_dispersion);
+                f
+            },
             outstanding: None,
+            asked_s: f64::NEG_INFINITY,
             vars: None,
             precision,
             stats: SourceStats::default(),
@@ -239,6 +252,7 @@ impl Source {
         }
         let (request, packet) = Request::new(nonce, sent, self.poll);
         self.outstanding = Some(request);
+        self.asked_s = now_s;
         self.stats.sent += 1;
         Some(packet)
     }
@@ -343,10 +357,15 @@ impl Source {
     }
 
     /// Forgets every sample (after the clock was stepped: section 11.2.3,
-    /// "all associations MUST be reset").
+    /// "all associations MUST be reset"), and that the server was
+    /// reachable, so that the next poll starts a burst.
     pub fn reset(&mut self) {
         self.filter.clear();
         self.outstanding = None;
+        self.reach = 0;
+        self.unreach = 0;
+        self.burst_left = 0;
+        self.vars = None;
         self.poll = self.cfg.minpoll;
     }
 
@@ -354,6 +373,12 @@ impl Source {
     /// to [`UNREACH`]).
     pub fn unreachable_polls(&self) -> u32 {
         self.unreach
+    }
+
+    /// Whether an answer may still come at `now_s`: a request went out less
+    /// than [`ANSWER_WAIT_S`] ago.
+    pub fn waiting(&self, now_s: f64) -> bool {
+        self.outstanding.is_some() && now_s - self.asked_s < ANSWER_WAIT_S
     }
 
     /// True while a burst's requests are still to go: its answers fill
@@ -621,6 +646,7 @@ mod tests {
                 minpoll: a,
                 maxpoll: b,
                 iburst: true,
+                ..SourceConfig::default()
             };
             assert!(Source::new(cfg, -20, 0.0).is_err());
         }

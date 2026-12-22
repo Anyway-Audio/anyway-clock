@@ -180,6 +180,7 @@ impl Refclock {
             dispersion_s: e.dispersion_at(now_s),
             jitter_s: e.jitter_s,
             at_s: e.at_s,
+            sample_at_s: e.sample_at_s,
             reference_id: self.cfg.reference_id,
             reference_time,
         })

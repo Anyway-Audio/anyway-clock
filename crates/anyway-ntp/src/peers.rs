@@ -21,12 +21,11 @@
 //! the discipline this crate does not have.
 //!
 //! The offset to steer by. RFC 5905's combine works on each filter's
-//! least-delay sample, which can be up to eight polls old; RFC 5905's own
-//! discipline copes, but a servo that takes each offset as of now would
-//! correct again what it already corrected since: in `anyway-ntpd`'s
-//! closed-loop simulation, steering by those offsets swung the clock by
-//! seconds (RMS 0.67 s on a LAN), against 0.19 to 0.25 ms with the
-//! newest samples. So the update also carries
+//! least-delay sample, which can be up to eight polls old. A servo that
+//! takes each offset as of now corrects again what it has corrected
+//! since: in `anyway-ntpd`'s closed-loop simulation the LAN's median RMS
+//! error is 12 ms that way and 0.4 ms with the newest samples. So, a
+//! departure ([`SteerOn`]), the update also carries
 //! [`Update::steer_offset_s`]: the survivors' newest samples, each taken
 //! only if it arrived within its last poll interval and its delay exceeds
 //! the filter's least delay by no more than [`STEER_DELAY_GATE`] jitters
@@ -99,6 +98,8 @@ pub struct PeersConfig {
     pub system: SystemConfig,
     /// The port pool members are asked on.
     pub pool_port: u16,
+    /// What the clock is steered on.
+    pub steer_on: SteerOn,
 }
 
 impl Default for PeersConfig {
@@ -107,8 +108,22 @@ impl Default for PeersConfig {
             source: SourceConfig::default(),
             system: SystemConfig::default(),
             pool_port: crate::PORT,
+            steer_on: SteerOn::default(),
         }
     }
+}
+
+/// What the clock is steered on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SteerOn {
+    /// The survivors' newest samples, one update per new sample of the
+    /// system peer (the default; a departure from RFC 5905 section 11.2.3).
+    #[default]
+    Newest,
+    /// The combined offset of the clock filters, one update per sample of
+    /// the system peer the filter passes for the first time: section
+    /// 11.2.3 as written.
+    Filter,
 }
 
 /// One source as a status line shows it.
@@ -163,6 +178,12 @@ pub struct Peers {
     last: Option<(Update, f64)>,
     candidates: Vec<usize>,
     last_peer_sample: Option<f64>,
+    /// A sample came since the last [`Peers::update`]; from a reference
+    /// clock.
+    fresh: bool,
+    fresh_ref: bool,
+    /// When the last update was given.
+    last_update_s: Option<f64>,
 }
 
 impl Peers {
@@ -180,6 +201,9 @@ impl Peers {
             last: None,
             candidates: Vec::new(),
             last_peer_sample: None,
+            fresh: false,
+            fresh_ref: false,
+            last_update_s: None,
         })
     }
 
@@ -316,6 +340,7 @@ impl Peers {
             return Received::Unexpected;
         };
         let r = s.receive(packet, received, now_s);
+        self.fresh |= matches!(r, Received::Sample(_));
         if matches!(r, Received::Stopped(_)) {
             self.drop_pool_member(id, now_s);
         }
@@ -348,6 +373,7 @@ impl Peers {
         })) = self.entries.get_mut(id)
         {
             r.add(offset_s, error_s, leap, now_s);
+            self.fresh_ref = true;
         }
     }
 
@@ -419,6 +445,7 @@ impl Peers {
                     dispersion_s: est.dispersion_at(now_s),
                     jitter_s: est.jitter_s,
                     at_s: est.at_s,
+                    sample_at_s: est.sample_at_s,
                     reference_id: reference_id_of(a.ip()),
                     reference_time: v.reference_time,
                 }
@@ -439,8 +466,17 @@ impl Peers {
             .filter_map(|(id, e)| self.candidate(id, e.as_ref()?, now_s).ok())
             .collect();
         self.candidates = cands.iter().map(|c| c.id).collect();
+        (self.fresh, self.fresh_ref) = (false, false);
+        let newest_only = self.cfg.steer_on == SteerOn::Newest;
+        let before = self.system.clone();
         let mut system = std::mem::take(&mut self.system);
-        let r = system.update_with(&cands, |id| self.vars(id, now_s), now_s, allow_panic, false);
+        let r = system.update_with(
+            &cands,
+            |id| self.vars(id, now_s),
+            now_s,
+            allow_panic,
+            !newest_only,
+        );
         self.system = system;
         // One update per new sample of the system peer (not per new
         // filter estimate, which may not come for several polls).
@@ -452,13 +488,41 @@ impl Peers {
             }) = self.entries.get(u.system_peer).and_then(Option::as_ref)
                 && s.in_burst()
             {
+                // Not used, so still new when the burst ends.
+                self.system = before;
                 return Err(NoUpdate::Stale);
+            }
+            // At most one update in half a poll. The answers of a round are
+            // milliseconds apart: when the system peer changes between two
+            // of them, the servo would take their difference for a huge
+            // frequency error.
+            let interval_s = match self.entries.get(u.system_peer).and_then(Option::as_ref) {
+                Some(Entry {
+                    kind: Kind::Net(s), ..
+                }) => s.interval_s(),
+                Some(Entry {
+                    kind: Kind::Ref(r), ..
+                }) => r.config().interval_s,
+                None => 0.0,
+            };
+            if self
+                .last_update_s
+                .is_some_and(|t| now_s - t < interval_s / 2.0)
+            {
+                self.system = before;
+                return Err(NoUpdate::Stale);
+            }
+            if !newest_only {
+                self.last_update_s = Some(now_s);
+                u.steer_offset_s = Some(u.offset_s);
+                return Ok(u);
             }
             let newest = self.newest_at(u.system_peer);
             if newest.is_none_or(|t| self.last_peer_sample.is_some_and(|l| t <= l)) {
                 return Err(NoUpdate::Stale);
             }
             self.last_peer_sample = newest;
+            self.last_update_s = Some(now_s);
             u.steer_offset_s = self.steer_offset(&u, now_s);
             Ok(u)
         });
@@ -480,6 +544,19 @@ impl Peers {
             self.last = Some((u.clone(), now_s));
         }
         r
+    }
+
+    /// Whether it is time for [`Peers::update`]: a sample came in, and no
+    /// answer of its round is still to come (or a reference clock's did,
+    /// which waits for nobody).
+    pub fn ready(&self, now_s: f64) -> bool {
+        self.fresh_ref
+            || (self.fresh
+                && !self
+                    .entries
+                    .iter()
+                    .flatten()
+                    .any(|e| matches!(&e.kind, Kind::Net(s) if s.waiting(now_s))))
     }
 
     fn newest_at(&self, id: usize) -> Option<f64> {
@@ -569,6 +646,8 @@ impl Peers {
         self.steady = 0;
         self.last = None;
         self.last_peer_sample = None;
+        self.last_update_s = None;
+        (self.fresh, self.fresh_ref) = (false, false);
     }
 
     /// The last update and its time.

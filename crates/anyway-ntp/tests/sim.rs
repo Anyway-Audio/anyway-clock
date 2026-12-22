@@ -15,7 +15,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use anyway_ntp::packet::{Leap, ReferenceId};
 use anyway_ntp::peers::{Origin, Peers, PeersConfig, Role};
 use anyway_ntp::server::{ServerState, kiss, reply};
-use anyway_ntp::source::Received;
+use anyway_ntp::source::ANSWER_WAIT_S;
 use anyway_ntp::time::{Interval, Timestamp};
 
 const T0: u64 = 0xEC00_0000_0000_0000;
@@ -115,6 +115,7 @@ fn run(
     let mut t = 0.0;
     let mut nonce = 1u64;
     while t < duration_s {
+        let mut last = t;
         for (id, _) in peers.due(t) {
             let s = servers(id);
             nonce += 1;
@@ -141,12 +142,17 @@ fn run(
                 }
             };
             let back = at_server + 0.00001 + up;
-            let r = peers.receive(id, &answer, ts(world.local(back)), back);
-            if matches!(r, Received::Sample(_))
-                && let Ok(u) = peers.update(back, false)
-            {
-                each(back, &u, peers);
-            }
+            peers.receive(id, &answer, ts(world.local(back)), back);
+            last = last.max(back);
+        }
+        // The round's answers are in, or the last wait for one is over.
+        if !peers.ready(last) {
+            last += ANSWER_WAIT_S;
+        }
+        if peers.ready(last)
+            && let Ok(u) = peers.update(last, false)
+        {
+            each(last, &u, peers);
         }
         t = peers.next_due_s().unwrap_or(t + 1.0).max(t + 0.001);
     }
