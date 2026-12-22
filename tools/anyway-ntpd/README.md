@@ -8,10 +8,9 @@ Anyway's NTP daemon (`docs/design/ntp-daemon.md`).
   runs out and the server says it is not synchronised.
 - Client (phases 3 and 4, `[client]`): servers, pools and reference
   clocks; RFC 5905's filter, selection, cluster and combine; the clock
-  steered through Anyway Stream's shared discipline
-  (`anyway-clock-discipline`). It steers a virtual clock unless the
-  settings say `steer = "system"`. Steering the system clock makes each
-  update the server's offer.
+  steered through Anyway Base's shared discipline
+  (`anyway-clock-discipline`). It steers a virtual clock only:
+  `steer = "system"` is refused for now.
 
 Nothing installs it yet: chrony still does the clock work on Anyway
 Clock.

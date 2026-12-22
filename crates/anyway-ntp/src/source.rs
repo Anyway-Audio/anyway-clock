@@ -51,6 +51,13 @@ pub const MINDISP: f64 = 0.005;
 /// The distance threshold MAXDIST, s (RFC 5905 section 7.2).
 pub const MAXDIST: f64 = 1.0;
 
+/// The least time from the start of a burst to the next one, s: what a
+/// server that allows eight at once and one every 8 s (chrony's
+/// documented `ratelimit` defaults, and ours) needs to have eight again.
+pub const BURST_REST_S: f64 = 64.0;
+/// Polls in a row without an answer after which a source is silent.
+pub const SILENT_POLLS: u32 = 3;
+
 /// How long an answer is waited for before the round goes on without it, s.
 pub const ANSWER_WAIT_S: f64 = 2.0;
 
@@ -165,6 +172,10 @@ pub struct Source {
     filter: ClockFilter,
     outstanding: Option<Request>,
     asked_s: f64,
+    /// When the last burst started.
+    burst_s: f64,
+    /// Polls (a burst is one) since the last good answer.
+    silent: u32,
     vars: Option<ServerVars>,
     precision: i8,
     stats: SourceStats,
@@ -190,6 +201,8 @@ impl Source {
             },
             outstanding: None,
             asked_s: f64::NEG_INFINITY,
+            burst_s: f64::NEG_INFINITY,
+            silent: 0,
             vars: None,
             precision,
             stats: SourceStats::default(),
@@ -222,6 +235,7 @@ impl Source {
                     self.interval_s()
                 };
         } else {
+            self.silent = self.silent.saturating_add(1);
             self.reach <<= 1;
             if self.reach & 0b111 == 0 {
                 // Nothing for the last three polls.
@@ -230,6 +244,9 @@ impl Source {
                 }
             }
             if self.reach == 0 {
+                // The first request to a server that is not reachable
+                // starts a burst (section 13.2); the next ones do not.
+                let first = self.unreach == 0;
                 if self.unreach < UNREACH {
                     self.unreach += 1;
                 } else {
@@ -239,8 +256,9 @@ impl Source {
                 if self.filter.estimate().is_some() || self.filter.valid() > 0 {
                     self.filter.clear();
                 }
-                if self.cfg.iburst {
+                if self.cfg.iburst && first {
                     self.burst_left = BCOUNT - 1;
+                    self.burst_s = now_s;
                 }
             }
             self.next_s = now_s
@@ -311,8 +329,20 @@ impl Source {
     fn good(&mut self, r: &Response, now_s: f64) -> Received {
         self.stats.good += 1;
         self.reach |= 1;
+        self.silent = 0;
         if self.unreach > 0 {
             self.unreach = 0;
+            // It answers again after all: a burst fills its empty filter,
+            // which would take hours at long polls.
+            if self.cfg.iburst
+                && self.burst_left == 0
+                && self.filter.valid() == 0
+                && now_s - self.burst_s >= BURST_REST_S
+            {
+                self.burst_left = BCOUNT - 1;
+                self.burst_s = now_s;
+                self.next_s = now_s + BURST_SPACING_S;
+            }
             // Back to the configured range after a back-off.
             self.poll = self.poll.clamp(self.cfg.minpoll, self.cfg.maxpoll);
         }
@@ -358,8 +388,13 @@ impl Source {
 
     /// Forgets every sample (after the clock was stepped: section 11.2.3,
     /// "all associations MUST be reset"), and that the server was
-    /// reachable, so that the next poll starts a burst.
-    pub fn reset(&mut self) {
+    /// reachable, so that the next poll starts a burst. That poll is due at
+    /// `now_s`, or, not to be rate-limited, [`BURST_REST_S`] after the last
+    /// burst started, but in one shortest poll at the latest.
+    pub fn reset(&mut self, now_s: f64) {
+        let rested = self.burst_s + BURST_REST_S;
+        self.next_s = now_s.max(rested.min(now_s + log2_seconds(self.cfg.minpoll)));
+        self.silent = 0;
         self.filter.clear();
         self.outstanding = None;
         self.reach = 0;
@@ -373,6 +408,12 @@ impl Source {
     /// to [`UNREACH`]).
     pub fn unreachable_polls(&self) -> u32 {
         self.unreach
+    }
+
+    /// Whether it is silent: [`SILENT_POLLS`] polls and the wait for the
+    /// last have gone by with no answer.
+    pub fn silent(&self) -> bool {
+        self.silent > SILENT_POLLS
     }
 
     /// Whether an answer may still come at `now_s`: a request went out less
@@ -650,5 +691,57 @@ mod tests {
             };
             assert!(Source::new(cfg, -20, 0.0).is_err());
         }
+    }
+
+    fn ask(s: &mut Source, now: f64) -> Option<Packet> {
+        s.poll(now, Timestamp::from_bits(now.to_bits() | 1), ts(now))
+    }
+
+    #[test]
+    fn a_reset_at_a_long_poll_bursts_soon() {
+        let mut s = Source::new(SourceConfig::default(), -20, 0.0).unwrap();
+        for _ in 0..40 {
+            let t = s.next_s();
+            exchange(&mut s, t, 0.0, 0.001, &state());
+            s.poll_up();
+        }
+        assert_eq!(s.poll_exponent(), 10);
+        let now = s.next_s() - 1000.0;
+        s.reset(now);
+        let first = s.next_s();
+        assert!(first - now <= 64.0, "{} s", first - now);
+        let mut t = first;
+        for _ in 0..8 {
+            assert!(s.due(t));
+            ask(&mut s, t).unwrap();
+            t = s.next_s();
+        }
+        assert!(t - first < 14.0 + 64.0 + 1.0, "a burst of eight");
+    }
+
+    #[test]
+    fn an_unreachable_server_gets_one_burst_then_single_requests() {
+        let mut s = Source::new(SourceConfig::default(), -20, 0.0).unwrap();
+        let (mut t, mut sent) = (0.0, 0);
+        while t < 20.0 * 64.0 {
+            ask(&mut s, t).unwrap();
+            sent += 1;
+            t = s.next_s();
+        }
+        // Eight in the burst, then one a poll.
+        assert!((8 + 18..=8 + 20).contains(&sent), "{sent}");
+        // It answers again: one burst fills the filter.
+        exchange(&mut s, t, 0.0, 0.001, &state());
+        let back = t;
+        for _ in 0..7 {
+            let t = s.next_s();
+            exchange(&mut s, t, 0.0, 0.001, &state());
+        }
+        assert!(
+            s.next_s() - back < 14.0 + 64.0 + 1.0,
+            "{}",
+            s.next_s() - back
+        );
+        assert!(s.root_distance_s(s.next_s()).unwrap() < 1.0);
     }
 }

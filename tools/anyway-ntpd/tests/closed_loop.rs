@@ -217,7 +217,7 @@ fn run(sc: &Scenario, seed: u64, how: Loop) -> Figures {
                 let leap = effective_leap(u.leap, (clock.unix_ns() / 1_000_000_000) as i64);
                 let a = disc.apply(&u, poll_s * how.told, leap, &mut clock).unwrap();
                 if a.step_ns.is_some() {
-                    peers.after_step();
+                    peers.after_step(back);
                 }
                 served = Some((back, u.root_distance_s()));
             }

@@ -316,7 +316,11 @@ chrony on a device before phase 5's A-B-A.
   departure (below).
 - `source`: one server (s9, s13): reach register, a dummy tuple after
   three silent polls, the filter cleared after eight, back-off after
-  UNREACH (24) polls, iburst (8 requests 2 s apart), the accept rules
+  UNREACH (24) polls, iburst (8 requests 2 s apart, on the first request
+  to a server that is not reachable, s13.2, and once more when it answers
+  again, which the RFC does not have: an empty filter would take hours
+  to fill at long polls; bursts start at least 64 s apart, or one
+  shortest poll after a step), the accept rules
   of s11.2.1 (reachable, synchronised, root distance under MAXDIST plus
   PHI times the poll, not synchronised to this machine). Kisses are
   taken only with the right origin timestamp (RFC 8633 s5.4): DENY and
@@ -332,10 +336,12 @@ chrony on a device before phase 5's A-B-A.
   indicator a majority of survivors give, acted on and served only on
   the last day of a UTC month (RFC 8633 s3.7), IPv6 reference IDs as the
   first four octets of the MD5 of the address (s7.3; the `md-5` crate).
-- `pool`: up to 4 sources per name (RFC 8633 s3.2); a member stopped by
-  a kiss, unreachable for 24 polls, or a falseticker in 8 updates in a
-  row is dropped, set aside for a day, and replaced at the next
-  resolution (at most every 300 s).
+- `pool`: up to 4 sources per name (RFC 8633 s3.2). A member stopped by
+  a kiss, or a falseticker in 8 updates in a row, is dropped, set aside
+  for a day and replaced. When a member has been silent for three polls
+  the name is looked up again, at most every 300 s, and a new address
+  takes its place; if there is none, it stays, so a network that was
+  down finds its servers again.
 - `refclock`: a reference clock as a stratum 0 source with its own
   filter; a gated one counts only while a grant is live (the gate of
   "How Clock's serve and holdover map onto it"); a pulse per second is
@@ -385,27 +391,28 @@ the whole loop with a simulated Pi crystal, 10 seeds, two days at 64 to
 
 | Steered on | Servo, and the interval it is told | LAN | Internet |
 |---|---|---|---|
-| newest | Kalman, the poll (the daemon) | 0.40 (0.49) | 0.82 (1.0) |
-| newest | PI, the poll | 0.23 (0.27) | 0.54 (0.65) |
-| filter, paced as the daemon does | PI, 4 polls | 2.6 (11) | 3.1 (6.4) |
-| filter, paced | PI, 8 polls | 1.7 (2.1) | 2.6 (4.6) |
-| filter, paced | Kalman, 4 polls | 8.2 (61) | 13 (22) |
-| filter, paced | Kalman, 8 polls | 4.7 (9.5) | 5.9 (24) |
-| filter, the clause alone | PI, 4 polls | 2.5 (3.6) | 4.5 (71) |
-| filter, the clause alone | Kalman, 4 polls | 3.6 (25) | 11 (135) |
-| filter, the clause alone | Kalman, the poll | 8.3 (12) | 28 (40 243) |
+| newest | Kalman, the poll (the daemon) | 0.44 (0.54) | 0.88 (1.4) |
+| newest | PI, the poll | 0.23 (0.28) | 0.61 (0.78) |
+| filter, paced as the daemon does | PI, 4 polls | 2.2 (3.9) | 2.8 (35) |
+| filter, paced | PI, 8 polls | 1.6 (3.5) | 2.7 (5.7) |
+| filter, paced | Kalman, 4 polls | 10 (33) | 12 (35) |
+| filter, paced | Kalman, 8 polls | 3.6 (15) | 4.9 (14) |
+| filter, the clause alone | PI, 4 polls | 2.4 (6.6) | 3.7 (37) |
+| filter, the clause alone | Kalman, 4 polls | 3.3 (8.7) | 12 (61) |
+| filter, the clause alone | Kalman, the poll | 3.8 (55) | 12 (1 115) |
 | filter, the clause alone | PI, the poll | unstable | unstable |
 
 So with the same servo, told an interval that suits it, newest samples
-do about 5 to 11 times better than the clause (PI, best of the rows
-above), and 7 to 13 times with Kalman. That is the figure for the first
+do about 4 to 10 times better than the clause (PI), and 6 to 13 times
+with Kalman (each against the best row for its path, paced or not;
+medians of ten seeds, so the range is rough). That is the figure for the first
 departure. The rows told one poll show the mistuning, not the clause.
 At 16 s polls with one of four servers 100 ms ahead, newest samples
-give 0.06 ms with Kalman and 0.18 with PI; the filters' best is 1.5.
+give 0.06 ms with Kalman and 0.18 with PI; the filters' best is 1.7.
 
 The second departure shows at short polls and at the start: with that
-falseticker, Kalman on newest samples, the worst seed is 0.10 ms with it
-and 2.5 ms without. At long polls ten seeds show no difference.
+falseticker, Kalman on newest samples, the worst seed is 0.18 ms with it
+and 3.1 ms without. At long polls ten seeds show no difference.
 
 These are simulations; the bench has measured neither. They say nothing
 against RFC 5905's rule with RFC 5905's own discipline, which was not
@@ -422,11 +429,11 @@ fixed, newest samples, 10 seeds, median RMS in ms):
 | Poll | LAN, Kalman | LAN, PI | Internet, Kalman | Internet, PI |
 |---|---|---|---|---|
 | 16 s | 0.004 | 0.007 | 0.12 | 0.35 |
-| 64 s | 0.010 | 0.019 | 0.16 | 0.99 |
-| 128 s | 0.023 | 0.024 | 0.19 | 1.0 |
-| 256 s | 0.062 | 0.044 | 0.27 | 0.95 |
-| 512 s | 0.16 | 0.11 | 0.37 | 0.92 |
-| 1024 s | 7.0 | 0.37 | 8.4 | 0.92 |
+| 64 s | 0.010 | 0.021 | 0.16 | 0.98 |
+| 128 s | 0.023 | 0.024 | 0.20 | 0.94 |
+| 256 s | 0.062 | 0.044 | 0.27 | 0.92 |
+| 512 s | 0.18 | 0.14 | 0.39 | 0.94 |
+| 1024 s | 6.5 | 0.47 | 6.4 | 1.2 |
 
 The interval alone does not decide it. On a quiet LAN PI is better from
 256 s; on an internet path Kalman is, by 2.5 to 6 times, up to 512 s.
@@ -441,12 +448,34 @@ same test; polls from 64 s up to maxpoll, as the daemon adapts them):
 
 | maxpoll | LAN, Kalman | LAN, PI | Internet, Kalman | Internet, PI |
 |---|---|---|---|---|
-| 10 (1024 s, the default) | 0.40 | 0.23 | 0.82 | 0.54 |
-| 9 (512 s) | 0.12 | 0.08 | 0.45 | 0.54 |
-| 8 (256 s) | 0.045 | 0.029 | 0.28 | 0.55 |
+| 10 (1024 s, the default) | 0.44 | 0.23 | 0.88 | 0.61 |
+| 9 (512 s) | 0.13 | 0.080 | 0.46 | 0.51 |
+| 8 (256 s) | 0.043 | 0.029 | 0.31 | 0.57 |
 
 So the servo stays Kalman everywhere, with `servo = "pi"` for a LAN,
 and maxpoll 8 is what the bench should compare with 10 (question 4).
+
+### Before the system clock is steered
+
+The daemon refuses `steer = "system"` for now. A review of the whole
+client found what has to be right first:
+
+1. A granted reference clock is trusted for the time (the project
+   manager's ruling). NTP sources only check it: past a stated limit
+   (100 ms, as Clock's sanity check) it is doubted and withdrawn. It is
+   never averaged with them, nor outvoted by servers that share one
+   asymmetry.
+2. A first step of more than PANICT needs three agreeing sources, or an
+   explicit setting.
+3. A survivor's newest sample counts only inside the interval selection
+   agreed on.
+4. A grant that ends or is revoked withdraws the state served at once.
+5. The clock is taken over only when every socket is bound and no other
+   program steers it, and is left at a sane frequency.
+6. A loop is noticed on a wildcard address too, and a server listed twice
+   counts once.
+7. A RATE kiss holds, a clock that cannot be read does not spin, an
+   answer has a size limit, and leap seconds come from the leap table.
 
 ### Time and trust in the client
 
@@ -473,8 +502,8 @@ and maxpoll 8 is what the bench should compare with 10 (question 4).
 `anyway-ntpd`:
 
 - `[client]` and `[[refclock]]` in the settings file. The client steers
-  a virtual clock unless `steer = "system"`; only then is each update
-  offered to the server. Names are looked up on threads of their own.
+  a virtual clock. With `steer = "system"`, refused for now, each update
+  is offered to the server. Names are looked up on threads of their own.
 - `discipline`: the update goes to Stream's `SysSync` with
   `SysConfig::ntp` as a reading of `Method::Ntp`; a step resets every
   source and the system (s11.2.3). A step to before 2026-12-01 is
@@ -497,8 +526,8 @@ Proofs:
 | A pool member says DENY | same | dropped, not taken back, replaced at the next resolution |
 | A RATE kiss | same | that server at poll 13, the other unchanged |
 | A 3 ms path asymmetry | same | the offset error stays inside the root distance |
-| Closed loop, 4 LAN servers (100 µs, PDV 20 µs), Pi crystal model, 0.4 s off at start, 2 days, 3 seeds | `anyway-ntpd/tests/closed_loop.rs` | 1 step at start, none after; RMS 0.34 to 0.49 ms, peak under 3 ms; the root distance served covers the true error in every second; polls reach 1024 s |
-| Closed loop, 4 internet servers (10 ms, 200 µs asymmetry, PDV 1 ms, 1 % lost) | same | 1 step; RMS 0.58 to 0.88 ms, peak under 2.5 ms; never understated |
+| Closed loop, 4 LAN servers (100 µs, PDV 20 µs), Pi crystal model, 0.4 s off at start, 2 days, 3 seeds | `anyway-ntpd/tests/closed_loop.rs` | 1 step at start, none after; RMS 0.39 to 0.54 ms, peak under 2 ms; the root distance served covers the true error in every second; polls reach 1024 s |
+| Closed loop, 4 internet servers (10 ms, 200 µs asymmetry, PDV 1 ms, 1 % lost) | same | 1 step; RMS 0.62 to 1.1 ms, peak under 3 ms; never understated |
 | Two loopback servers, a client steering a virtual clock 0.3 s off | `anyway-ntpd/tests/client.rs` | one step of -0.3 s (within 5 ms), stratum 2, both sources reachable; nothing offered |
 | Network namespaces and `tc netem`, real sockets, 16 s polls, a virtual clock 0.3 s off and 10 ppm fast (`tests/netns.rs`, CI job "NTP client over impaired paths") | | in every case one step, and the root distance covers the true error at every look |
 | - 10 ms ± 2 ms and 10 % lost, each way | 2 to 5 min after the start | peak 12 ms, still settling (simulation: 0.6 ms RMS or better after 20 min) |

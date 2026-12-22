@@ -152,7 +152,6 @@ pub struct ClientCore {
     pub last_miss: Option<NoUpdate>,
     /// Counters.
     pub stats: ClientStats,
-    started: bool,
     lookups: Lookups,
     /// The clocks at the last pass, less this client's own steps.
     seen: ClockReading,
@@ -254,7 +253,6 @@ impl ClientCore {
             last: None,
             last_miss: None,
             stats: ClientStats::default(),
-            started: false,
         })
     }
 
@@ -387,7 +385,7 @@ impl ClientCore {
     pub fn pass(&mut self, now: ClockReading) -> Option<Serve> {
         let now_s = now.boot_s;
         if self.seen.broken_by(&now).is_some() {
-            self.clock_broke();
+            self.clock_broke(now_s);
             self.seen = now;
             return (self.cfg.steer == Steer::System).then_some(Serve::Withdraw);
         }
@@ -411,16 +409,15 @@ impl ClientCore {
     }
 
     /// Someone else stepped the system clock, or the machine slept.
-    fn clock_broke(&mut self) {
+    fn clock_broke(&mut self, now_s: f64) {
         self.stats.breaks += 1;
         self.outstanding.clear();
-        self.peers.after_step();
+        self.peers.after_step(now_s);
         self.peers.revoke_all();
         self.discipline.restart();
         self.next_miss_s = None;
         self.serving = None;
         self.last = None;
-        self.started = false;
     }
 
     /// The state served, offered again while the updates behind it are
@@ -522,7 +519,9 @@ impl ClientCore {
         if near_month_end(unix_s, LEAP_MARGIN_S) {
             return None;
         }
-        let allow_panic = !self.started && self.cfg.first_step_any;
+        // Until the first decision, not the first reading: the servo steps
+        // on its second.
+        let allow_panic = !self.discipline.decided() && self.cfg.first_step_any;
         let u = match self.peers.update(now_s, allow_panic) {
             Ok(u) => u,
             Err(e) => {
@@ -565,13 +564,12 @@ impl ClientCore {
         if u.steer_offset_s.is_some() {
             self.next_miss_s = Some(now_s + self.poll_s + ANSWER_TIMEOUT_S);
         }
-        self.started = true;
         let mut made = now;
         if applied.step_ns.is_some() {
             self.stats.steps += 1;
             self.stepped_s = now_s;
             self.outstanding.clear();
-            self.peers.after_step();
+            self.peers.after_step(now_s);
             // This client's own step is not one to notice.
             if self.cfg.steer == Steer::System {
                 match crate::clocks::read() {
@@ -671,6 +669,35 @@ mod tests {
             let r = c.refclock_sample(GNSS, 1e-6, 1e-7, Leap::None, now, now);
             assert!(matches!(r, Ok(None)), "{r:?}");
             assert_eq!(c.last_miss, Some(NoUpdate::NoCandidates));
+        }
+    }
+
+    /// A Pi without an RTC: the clock is hours off at the start.
+    #[test]
+    fn a_cold_start_more_than_1000_s_off_sets_the_clock_once() {
+        for servo in ["kalman", "pi"] {
+            let cfg = Config::parse(&format!(
+                "[client]\nservo = \"{servo}\"\n[[refclock]]\nreference_id = \"GNSS\"\ninterval_s = 1\ngated = false\n"
+            ))
+            .unwrap();
+            let clock = VirtualClock::new(-50_000.0);
+            let handle = clock.clone();
+            let mut c =
+                ClientCore::new(cfg.client.unwrap(), Box::new(clock), &[], -20, at(0.0)).unwrap();
+            for k in 1..=20 {
+                let t = f64::from(k);
+                c.pass(at(t));
+                let off = -handle.offset_ns() * 1e-9;
+                let _ = c.refclock_sample(GNSS, off, 1e-7, Leap::None, at(t), at(t));
+            }
+            assert_eq!(c.stats.steps, 1, "{servo}: {:?}", c.last_miss);
+            assert!(handle.offset_ns().abs() < 1e6, "{} ns", handle.offset_ns());
+            // Once it is set, such an offset is refused.
+            for k in 21..=25 {
+                let t = f64::from(k);
+                let _ = c.refclock_sample(GNSS, 5000.0, 1e-7, Leap::None, at(t), at(t));
+            }
+            assert_eq!(c.stats.steps, 1, "{servo}");
         }
     }
 

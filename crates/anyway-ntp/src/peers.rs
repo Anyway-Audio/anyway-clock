@@ -24,7 +24,7 @@
 //! least-delay sample, which can be up to eight polls old. A servo that
 //! takes each offset as of now corrects again what it has corrected
 //! since: in `anyway-ntpd`'s closed-loop simulation the newest samples do
-//! 5 times better or more with the same servo, tuned for each. So, a
+//! 4 times better or more with the same servo, tuned for each. So, a
 //! departure ([`SteerOn`]), the update also carries
 //! [`Update::steer_offset_s`]: the survivors' newest samples, each taken
 //! only if it arrived within its last poll interval and its delay exceeds
@@ -33,9 +33,10 @@
 //! delayed in a queue is left out), combined with the same weights. The
 //! selection still runs on the filters.
 //!
-//! Pool members are dropped and replaced when a kiss stops them, when
-//! they stay unreachable for [`source::UNREACH`] polls, or when they are
-//! falsetickers in [`FALSE_LIMIT`] updates in a row.
+//! Pool members are dropped and replaced when a kiss stops them or when
+//! they are falsetickers in [`FALSE_LIMIT`] updates in a row. One that
+//! has gone silent ([`Source::silent`]) makes its pool's name be looked up
+//! again, and gives way to a new address if there is one.
 
 use std::net::{IpAddr, SocketAddr};
 
@@ -43,7 +44,7 @@ use crate::packet::{Packet, ReferenceId};
 use crate::pool::Pool;
 use crate::refclock::{PPS_LOCK_S, Refclock, RefclockConfig};
 use crate::select::Candidate;
-use crate::source::{self, Received, Source, SourceConfig, SourceState, Unfit};
+use crate::source::{Received, Source, SourceConfig, SourceState, Unfit};
 use crate::system::{NoUpdate, PeerVars, System, SystemConfig, Update, reference_id_of};
 use crate::time::Timestamp;
 
@@ -256,17 +257,45 @@ impl Peers {
         self.pools
             .iter()
             .enumerate()
-            .filter(|(_, p)| p.wants_resolving(now_s))
+            .filter(|(i, p)| p.wants_resolving(now_s, self.silent_members(*i).len()))
             .map(|(i, p)| (i, p.name().to_owned()))
+            .collect()
+    }
+
+    /// The ids of pool `pool`'s members that have gone silent.
+    fn silent_members(&self, pool: usize) -> Vec<usize> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                matches!(e, Some(Entry { origin: Origin::Pool(p, _), kind: Kind::Net(s), .. })
+                    if *p == pool && s.silent())
+            })
+            .map(|(id, _)| id)
             .collect()
     }
 
     /// Pool `pool` resolved to `addresses`: returns the ids of the
     /// sources added.
     pub fn resolved(&mut self, pool: usize, addresses: &[IpAddr], now_s: f64) -> Vec<usize> {
+        let silent = self.silent_members(pool);
         let Some(p) = self.pools.get_mut(pool) else {
             return Vec::new();
         };
+        // A silent member makes room for a new address, and only for one:
+        // when the network is down, all of them are silent, and they are
+        // what there is to go back to.
+        let mut room = p.new_addresses(addresses, now_s);
+        room = room.saturating_sub(p.missing());
+        for id in silent.into_iter().take(room) {
+            if let Some(Entry {
+                origin: Origin::Pool(_, a),
+                ..
+            }) = self.entries[id].take()
+            {
+                p.remove(a.ip());
+            }
+        }
         let added = p.resolved(addresses, now_s);
         added
             .into_iter()
@@ -558,7 +587,7 @@ impl Peers {
     }
 
     /// Whether it is time for [`Peers::update`]: a sample came in, and no
-    /// answer of its round is still to come (or a reference clock's did,
+    /// answer of its round is still to come from a reachable server (or a reference clock's did,
     /// which waits for nobody).
     /// Under the RFC's rule alone, as soon as a sample came in.
     pub fn ready(&self, now_s: f64) -> bool {
@@ -569,7 +598,7 @@ impl Peers {
                     .entries
                     .iter()
                     .flatten()
-                    .any(|e| matches!(&e.kind, Kind::Net(s) if s.waiting(now_s))))
+                    .any(|e| matches!(&e.kind, Kind::Net(s) if s.reach() != 0 && s.waiting(now_s))))
     }
 
     fn paced(&self) -> bool {
@@ -639,8 +668,8 @@ impl Peers {
                     e.false_in_a_row = 0;
                 }
             }
-            if let (Origin::Pool(..), Kind::Net(s)) = (&e.origin, &e.kind)
-                && (e.false_in_a_row >= FALSE_LIMIT || s.unreachable_polls() >= source::UNREACH)
+            if let (Origin::Pool(..), Kind::Net(_)) = (&e.origin, &e.kind)
+                && e.false_in_a_row >= FALSE_LIMIT
             {
                 drop.push(id);
             }
@@ -652,11 +681,11 @@ impl Peers {
 
     /// The clock was stepped: every source and the system start afresh
     /// (RFC 5905 section 11.2.3).
-    pub fn after_step(&mut self) {
-        self.each_net(Source::reset);
+    pub fn after_step(&mut self, now_s: f64) {
         for e in self.entries.iter_mut().flatten() {
-            if let Kind::Ref(r) = &mut e.kind {
-                r.reset();
+            match &mut e.kind {
+                Kind::Net(s) => s.reset(now_s),
+                Kind::Ref(r) => r.reset(),
             }
         }
         self.system.reset();

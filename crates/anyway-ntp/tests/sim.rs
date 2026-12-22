@@ -346,3 +346,88 @@ fn an_asymmetric_path_stays_inside_the_stated_distance() {
         assert!(u.offset_s.abs() <= u.root_distance_s(), "t {t}: {u:?}");
     });
 }
+
+/// Four good servers, and four that never answer, a quarter of a burst and
+/// its poll apart, so that a request to one of them is always open if each
+/// poll of them is a burst.
+/// Looked at as the daemon does: every 10 ms.
+#[test]
+fn dead_servers_do_not_hold_up_the_others() {
+    let mut cfg = PeersConfig::default();
+    (cfg.source.minpoll, cfg.source.maxpoll) = (4, 4);
+    let mut peers = Peers::new(cfg, -20).unwrap();
+    for i in 0..8 {
+        peers.add_server(
+            addr(i + 1),
+            if i < 4 { 0.0 } else { f64::from(i - 4) * 7.5 },
+        );
+    }
+    let (mut last, mut gap, mut nonce) = (0.0, 0.0f64, 1u64);
+    for tick in 0..(1800 * 100) {
+        let t = f64::from(tick) * 0.01;
+        for (id, _) in peers.due(t) {
+            nonce += 1;
+            let Some(req) = peers.poll(id, t, Timestamp::from_bits(nonce * 0x9E37_79B9), ts(t))
+            else {
+                continue;
+            };
+            if id < 4 {
+                let answer = reply(&req, ts(t + 0.001), &state(1, t), ts(t + 0.001)).unwrap();
+                peers.receive(id, &answer, ts(t + 0.002), t + 0.002);
+            }
+        }
+        if peers.ready(t) && peers.update(t, false).is_ok() {
+            gap = gap.max(t - last);
+            last = t;
+        }
+    }
+    gap = gap.max(1800.0 - last);
+    assert!(gap < 40.0, "{gap} s without an update");
+}
+
+/// Every member of a pool goes silent after four hours, at 1024 s polls;
+/// the name then resolves to other addresses.
+#[test]
+fn a_pool_wholly_dead_is_resolved_again() {
+    let mut peers = Peers::new(PeersConfig::default(), -20).unwrap();
+    peers.add_pool("pool.example.com", 4);
+    let died = 4.0 * 3600.0;
+    let (mut t, mut nonce) = (0.0, 1u64);
+    let mut lookups = Vec::new();
+    let mut recovered = None;
+    while t < died + 12.0 * 3600.0 && recovered.is_none() {
+        for (pool, _) in peers.pools_to_resolve(t) {
+            lookups.push(t);
+            let first = if t < died { 1 } else { 11 };
+            // For the first hour after, the resolver is down as well.
+            let found: Vec<_> = (first..first + 4).map(|i| addr(i).ip()).collect();
+            let down = (died..died + 3600.0).contains(&t);
+            peers.resolved(pool, if down { &[] } else { &found }, t);
+        }
+        for (id, to) in peers.due(t) {
+            nonce += 1;
+            let Some(req) = peers.poll(id, t, Timestamp::from_bits(nonce * 0x9E37_79B9), ts(t))
+            else {
+                continue;
+            };
+            let old = to.ip() < addr(10).ip();
+            if old && t >= died {
+                continue;
+            }
+            let at = t + 0.001;
+            let answer = reply(&req, ts(at), &state(1, at), ts(at)).unwrap();
+            peers.receive(id, &answer, ts(at + 0.001), at + 0.001);
+            if !old {
+                recovered.get_or_insert(t);
+            }
+        }
+        if peers.ready(t + ANSWER_WAIT_S) {
+            let _ = peers.update(t + ANSWER_WAIT_S, false);
+        }
+        t = (t + 10.0).min(peers.next_due_s().unwrap_or(t + 10.0).max(t + 0.001));
+    }
+    let after = recovered.expect("never recovered") - died;
+    assert!(after < 2.0 * 3600.0, "{after} s");
+    let tries = lookups.iter().filter(|l| **l > died).count();
+    assert!(tries < 30, "{tries} lookups");
+}

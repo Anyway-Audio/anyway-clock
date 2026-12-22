@@ -143,15 +143,15 @@ impl Daemon {
     pub fn bind(cfg: &Config) -> io::Result<Daemon> {
         let clock: Option<Box<dyn SteeredClock>> = match &cfg.client {
             None => None,
+            // Not yet: `crate::discipline::SystemClock` is there, but an
+            // independent review found what has to be right first
+            // (docs/design/ntp-daemon.md, "Before the system clock is
+            // steered"). Nothing is touched before this.
             Some(c) if c.steer == Steer::System => {
-                #[cfg(target_os = "linux")]
-                {
-                    Some(Box::new(crate::discipline::SystemClock::take_over()?))
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    return Err(io::Error::other("steer = \"system\": Linux only"));
-                }
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "steer = \"system\" is not offered yet; use \"virtual\"",
+                ));
             }
             Some(_) => Some(Box::new(VirtualClock::new(0.0))),
         };

@@ -353,3 +353,16 @@ fn stopping_leaves_another_daemons_socket() {
     drop(theirs);
     std::fs::remove_file(&up.control).unwrap();
 }
+
+/// Refused before anything is opened or any clock is touched.
+#[test]
+fn steering_the_system_clock_is_not_offered_yet() {
+    let control = control_path();
+    let cfg = Config::parse(&format!(
+        "control = {control:?}\n[client]\nservers = [\"127.0.0.1:9\"]\nsteer = \"system\"\n"
+    ))
+    .unwrap();
+    let e = Daemon::bind(&cfg).err().expect("refused");
+    assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{e}");
+    assert!(!control.exists());
+}

@@ -188,6 +188,8 @@ pub struct Applied {
 /// The discipline. See the module documentation.
 pub struct Discipline {
     sync: SysSync,
+    /// Readings the servo has taken since it started or was restarted.
+    readings: u32,
     leap: Leap,
 }
 
@@ -205,7 +207,14 @@ impl Discipline {
                 freq_ppb,
             ),
             leap: Leap::None,
+            readings: 0,
         }
+    }
+
+    /// Whether the servo has made its first decision, to step or not: on
+    /// its second reading.
+    pub fn decided(&self) -> bool {
+        self.readings >= 2
     }
 
     /// Steers `clock` from `update`, the system peer polled every
@@ -238,6 +247,7 @@ impl Discipline {
             step_ns: None,
             freq_ppb: 0.0,
         };
+        self.readings = self.readings.saturating_add(1);
         for a in self.sync.reading(reading) {
             match a {
                 Action::Step(by) => {
@@ -264,6 +274,7 @@ impl Discipline {
     /// decision is a first one again; the frequency learnt is kept.
     pub fn restart(&mut self) {
         self.sync.restart();
+        self.readings = 0;
     }
 
     /// No update could be made at `now_s` (seconds counter): holdover

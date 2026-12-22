@@ -27,7 +27,7 @@
 //! maxpoll = 10
 //! min_sources = 1
 //! servo = "kalman"        # or "pi"
-//! steer = "virtual"       # or "system" (needs CAP_SYS_TIME)
+//! steer = "virtual"       # "system" is refused for now
 //! first_step_any = true   # the first step may pass 1000 s (no RTC)
 //! # Two departures from RFC 5905, on by default; the other value is the
 //! # RFC's own rule (docs/design/ntp-daemon.md, "Departures").
