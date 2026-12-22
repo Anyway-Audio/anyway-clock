@@ -65,7 +65,7 @@ jobs:
       - name: Build
         run: cargo build --release --locked -p anyway-clock-cli
       - name: The units, the guard and serve under systemd
-        run: ANYWAY_TEST_ENGINE="sudo podman" scripts/test-units.sh
+        run: ANYWAY_TEST_ENGINE="sudo podman" ANYWAY_TEST_RUN_OPTS="--privileged" scripts/test-units.sh
 
   # The library and the program for a Raspberry Pi (64-bit ARM): checked,
   # not run.

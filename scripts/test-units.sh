@@ -12,10 +12,14 @@
 #   ANYWAY_TEST_ENGINE   the container command. Default: podman. CI uses
 #                        "sudo podman" (its runner refuses unprivileged
 #                        user namespaces).
+#   ANYWAY_TEST_RUN_OPTS more options for `run`. CI gives --privileged:
+#                        its runner's AppArmor profile for containers
+#                        stops systemd as init otherwise.
 set -euo pipefail
 top="$(cd "$(dirname "$0")/.." && pwd)"
 bin="${ANYWAY_CLOCK_BIN:-$top/target/release/anyway-clock}"
 read -r -a engine <<< "${ANYWAY_TEST_ENGINE:-podman}"
+read -r -a more <<< "${ANYWAY_TEST_RUN_OPTS:-}"
 [ -x "$bin" ] || { echo "test-units: no program at $bin (cargo build --release, or set ANYWAY_CLOCK_BIN)" >&2; exit 2; }
 name="anyway-clock-units-$$"
 cleanup() { "${engine[@]}" rm -f "$name" >/dev/null 2>&1 || true; }
@@ -25,11 +29,14 @@ trap cleanup EXIT
 # confinement: SYS_ADMIN, and no label, mask or seccomp profile in its way.
 "${engine[@]}" run -d --name "$name" --systemd=always --cap-add SYS_ADMIN \
     --security-opt label=disable --security-opt unmask=ALL --security-opt seccomp=unconfined \
+    "${more[@]}" \
     -v "$top":/src:ro -v "$(dirname "$bin")":/bin-src:ro \
     docker.io/library/debian:13 sh -c '
-        apt-get update -qq >/dev/null 2>&1
+        apt-get update -qq 2>&1 | tail -n 5
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-            systemd systemd-sysv dbus linuxptp chrony procps util-linux >/tmp/apt.log 2>&1
+            systemd systemd-sysv dbus linuxptp chrony procps util-linux >/var/log/apt-test.log 2>&1 ||
+            { echo "apt-get install failed:"; tail -n 20 /var/log/apt-test.log; }
+        ls -l /sbin/init
         exec /sbin/init' >/dev/null
 # Up: the packages are in, init is systemd and the system bus answers
 # (serve asks systemd over it). Not "is-system-running": one unit of the
@@ -46,8 +53,9 @@ if [ "$up" -ne 1 ]; then
     echo "test-units: systemd did not come up in the container" >&2
     {
         "${engine[@]}" ps -a --filter "name=$name"
-        "${engine[@]}" logs "$name" 2>&1 | tail -n 30
-        "${engine[@]}" exec "$name" sh -c 'tail -n 20 /tmp/apt.log; ps -e -o pid,args | head -n 30; systemctl is-system-running; systemctl list-jobs --no-pager | head -n 20; systemctl --failed --no-pager | head -n 20' 2>&1
+        "${engine[@]}" logs "$name" 2>&1 | tail -n 40
+        "${engine[@]}" inspect --format 'exit {{.State.ExitCode}} oom {{.State.OOMKilled}} error "{{.State.Error}}"' "$name" 2>&1
+        "${engine[@]}" exec "$name" sh -c 'ps -e -o pid,args | head -n 30; systemctl is-system-running; systemctl list-jobs --no-pager | head -n 20; systemctl --failed --no-pager | head -n 20' 2>&1
     } >&2 || true
     exit 2
 fi
