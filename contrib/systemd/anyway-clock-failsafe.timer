@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+#
+# The fail-safe's check every 10 seconds. serve's heartbeat stands for
+# the time to its next one (the pass interval, at most 5 s) plus 30 s, so
+# a good class outlives a dead or hung serve by about 43 s at most at the
+# default interval, 47 s at a long one (31 to 35 s of lease, 10 s to the
+# next check, 1 s of timer accuracy, the check itself) when the stop hook of anyway-clock.service did not already
+# lower it at once; a ptp4l that has to be restarted adds pmc's time
+# limits (6 s) and its stop time (5 s at most).
+[Unit]
+Description=Anyway Clock fail-safe check every 10 seconds
+
+[Timer]
+OnBootSec=20
+OnUnitActiveSec=10
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

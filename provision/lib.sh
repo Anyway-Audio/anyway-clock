@@ -34,6 +34,16 @@ load_site_env() {
     . "$SITE_ENV"
 }
 
+# A host name label: lower-case letters, digits and hyphens, 1 to 63, not
+# starting or ending with a hyphen (RFC 1123 2.1). Anything else is
+# refused before it reaches hostnamectl, /etc/hosts or a sed expression.
+valid_hostname() {
+    case "$1" in
+        '' | -* | *- | *[!a-z0-9-]*) return 1 ;;
+    esac
+    [ "${#1}" -le 63 ]
+}
+
 # True when a value is unset, empty or still the CHANGEME placeholder.
 is_placeholder() { [ -z "${1:-}" ] || [ "${1:-}" = "CHANGEME" ]; }
 

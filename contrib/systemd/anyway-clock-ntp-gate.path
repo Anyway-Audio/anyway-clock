@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+#
+# Runs anyway-clock-ntp-gate.service whenever serve writes what it asks
+# of chrony. A change this unit misses is made good by the fail-safe
+# timer within 10 s: its check applies the same rule.
+[Unit]
+Description=Anyway Clock: watch what serve asks of chrony
+[Path]
+PathChanged=/run/anyway-clock/ntp-gate
+Unit=anyway-clock-ntp-gate.service
+[Install]
+WantedBy=paths.target
