@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
+
+//! The client's updates steer a clock through the discipline shared with
+//! Anyway Stream (`anyway-clock-discipline`'s `SysSync`, with the NTP
+//! settings `SysConfig::ntp`): nothing here is a second discipline.
+//!
+//! An [`Update`]'s offset to steer by (`steer_offset_s`, the survivors'
+//! newest samples combined; server less local) becomes a
+//! reading of `Method::Ntp` whose reference time is the local time plus
+//! theta; `SysSync` answers with a step (only on its first decision, only
+//! past 125 ms) and a frequency, which go to the [`SteeredClock`].
+//!
+//! Two clocks: [`VirtualClock`], the system clock's reading plus an offset
+//! and a frequency of its own, which touches nothing (the default, and
+//! what every test uses); and, on Linux, the system clock itself
+//! ([`SystemClock`]), only when the settings say `steer = "system"`.
+
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use anyway_clock_discipline::Action;
+use anyway_clock_discipline::ServoKind;
+use anyway_clock_discipline::sys::{Method, Reading, SysConfig, SysStatus, SysSync};
+use anyway_ntp::packet::Leap;
+use anyway_ntp::system::Update;
+use anyway_ntp::time::Timestamp;
+
+/// A clock the discipline steers.
+pub trait SteeredClock: Send {
+    /// Its time now, ns since 1970.
+    fn unix_ns(&self) -> i128;
+    /// Its time at a system clock reading `system_unix_ns` taken just now
+    /// (a kernel receive timestamp), ns since 1970.
+    fn at_system(&self, system_unix_ns: i128) -> i128;
+    /// Adds `by_ns`.
+    fn step_ns(&mut self, by_ns: i64) -> io::Result<()>;
+    /// Sets its frequency adjustment, ppb.
+    fn set_frequency_ppb(&mut self, ppb: f64) -> io::Result<()>;
+    /// Its frequency adjustment, ppb.
+    fn frequency_ppb(&self) -> io::Result<f64>;
+    /// Arms (or disarms) a leap second at the end of the UTC day.
+    fn set_leap(&mut self, leap: Leap) -> io::Result<()>;
+
+    /// Its time now as an NTP timestamp.
+    fn now(&self) -> Timestamp {
+        Timestamp::from_unix_ns(self.unix_ns())
+    }
+}
+
+fn system_unix_ns() -> i128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(0)
+}
+
+/// The state of a [`VirtualClock`], shared so a test can read it.
+#[derive(Clone, Debug)]
+pub struct VirtualState {
+    /// Its offset from the system clock at `since`, ns.
+    pub offset_ns: f64,
+    /// Its frequency adjustment, ppb.
+    pub freq_ppb: f64,
+    /// When `offset_ns` was last brought up to date.
+    pub since: Instant,
+    /// Steps made, ns each.
+    pub steps: Vec<i64>,
+    /// The leap second armed.
+    pub leap: Leap,
+}
+
+/// The system clock's reading plus an offset that grows at a frequency
+/// of its own: steered as if it were the system clock, touching nothing.
+#[derive(Clone, Debug)]
+pub struct VirtualClock(pub Arc<Mutex<VirtualState>>);
+
+impl VirtualClock {
+    /// A virtual clock `offset_s` from the system clock.
+    pub fn new(offset_s: f64) -> Self {
+        VirtualClock(Arc::new(Mutex::new(VirtualState {
+            offset_ns: offset_s * 1e9,
+            freq_ppb: 0.0,
+            since: Instant::now(),
+            steps: Vec::new(),
+            leap: Leap::None,
+        })))
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, VirtualState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Its offset from the system clock now, ns.
+    pub fn offset_ns(&self) -> f64 {
+        let s = self.state();
+        s.offset_ns + s.freq_ppb * s.since.elapsed().as_secs_f64()
+    }
+
+    fn settle(s: &mut VirtualState) {
+        s.offset_ns += s.freq_ppb * s.since.elapsed().as_secs_f64();
+        s.since = Instant::now();
+    }
+}
+
+impl SteeredClock for VirtualClock {
+    fn unix_ns(&self) -> i128 {
+        system_unix_ns() + self.offset_ns() as i128
+    }
+    fn at_system(&self, system_unix_ns: i128) -> i128 {
+        system_unix_ns + self.offset_ns() as i128
+    }
+    fn step_ns(&mut self, by_ns: i64) -> io::Result<()> {
+        let mut s = self.state();
+        Self::settle(&mut s);
+        s.offset_ns += by_ns as f64;
+        s.steps.push(by_ns);
+        Ok(())
+    }
+    fn set_frequency_ppb(&mut self, ppb: f64) -> io::Result<()> {
+        let mut s = self.state();
+        Self::settle(&mut s);
+        s.freq_ppb = ppb;
+        Ok(())
+    }
+    fn frequency_ppb(&self) -> io::Result<f64> {
+        Ok(self.state().freq_ppb)
+    }
+    fn set_leap(&mut self, leap: Leap) -> io::Result<()> {
+        self.state().leap = leap;
+        Ok(())
+    }
+}
+
+/// The system clock (`CLOCK_REALTIME`) through `clock_adjtime`: needs
+/// `CAP_SYS_TIME`. Never used by a test.
+#[cfg(target_os = "linux")]
+pub struct SystemClock(anyway_clock_discipline::linux::SystemClock);
+
+#[cfg(target_os = "linux")]
+impl SystemClock {
+    /// Takes the clock over from the kernel's own discipline (and from a
+    /// slew another program left), keeping no stale leap second.
+    pub fn take_over() -> io::Result<SystemClock> {
+        let c = anyway_clock_discipline::linux::SystemClock;
+        c.take_over(false)?;
+        Ok(SystemClock(c))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl SteeredClock for SystemClock {
+    fn unix_ns(&self) -> i128 {
+        system_unix_ns()
+    }
+    fn at_system(&self, system_unix_ns: i128) -> i128 {
+        system_unix_ns
+    }
+    fn step_ns(&mut self, by_ns: i64) -> io::Result<()> {
+        self.0.step_ns(by_ns)
+    }
+    fn set_frequency_ppb(&mut self, ppb: f64) -> io::Result<()> {
+        self.0.set_frequency_ppb(ppb)
+    }
+    fn frequency_ppb(&self) -> io::Result<f64> {
+        self.0.frequency_ppb()
+    }
+    fn set_leap(&mut self, leap: Leap) -> io::Result<()> {
+        use anyway_clock_discipline::utc_offset::Leap as KLeap;
+        self.0.set_leap(match leap {
+            Leap::Insert => KLeap::Insert,
+            Leap::Delete => KLeap::Delete,
+            Leap::None | Leap::Unknown => KLeap::None,
+        })
+    }
+}
+
+/// What one update did to the clock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Applied {
+    /// A step, ns.
+    pub step_ns: Option<i64>,
+    /// The frequency set, ppb.
+    pub freq_ppb: f64,
+}
+
+/// The discipline. See the module documentation.
+pub struct Discipline {
+    sync: SysSync,
+    leap: Leap,
+}
+
+impl Discipline {
+    /// A discipline with `servo`, first at a poll of `poll_s`, starting from
+    /// the clock's frequency adjustment `freq_ppb`.
+    pub fn new(servo: ServoKind, poll_s: f64, freq_ppb: f64) -> Self {
+        Discipline {
+            sync: SysSync::new(
+                SysConfig {
+                    servo,
+                    ..SysConfig::ntp(poll_s)
+                },
+                freq_ppb,
+            ),
+            leap: Leap::None,
+        }
+    }
+
+    /// Steers `clock` from `update`, the system peer polled every
+    /// `poll_s`; `leap` is the leap second to arm (already limited to the
+    /// last day of the month).
+    pub fn apply(
+        &mut self,
+        update: &Update,
+        poll_s: f64,
+        leap: Leap,
+        clock: &mut dyn SteeredClock,
+    ) -> io::Result<Applied> {
+        if (self.sync.interval_s() - poll_s).abs() > 1e-9 {
+            self.sync.set_interval(poll_s);
+        }
+        let Some(offset_s) = update.steer_offset_s else {
+            return Ok(Applied {
+                step_ns: None,
+                freq_ppb: clock.frequency_ppb()?,
+            });
+        };
+        let sys_ns = clock.unix_ns() as i64;
+        let reading = Reading {
+            sys_ns,
+            phc_ns: sys_ns + (offset_s * 1e9).round() as i64,
+            window_ns: (update.root_delay_s * 1e9).round() as i64,
+            method: Method::Ntp,
+        };
+        let mut applied = Applied {
+            step_ns: None,
+            freq_ppb: 0.0,
+        };
+        for a in self.sync.reading(reading) {
+            match a {
+                Action::Step(by) => {
+                    clock.step_ns(by)?;
+                    applied.step_ns = Some(by);
+                }
+                Action::SetFrequency(f) => {
+                    clock.set_frequency_ppb(f)?;
+                    applied.freq_ppb = f;
+                }
+            }
+        }
+        if leap != self.leap {
+            clock.set_leap(leap)?;
+            self.leap = leap;
+        }
+        Ok(applied)
+    }
+
+    /// No update could be made at `now_s` (seconds counter): holdover
+    /// when it lasts.
+    pub fn failed(&mut self, now_s: f64, clock: &mut dyn SteeredClock) -> io::Result<()> {
+        for a in self.sync.failed(now_s) {
+            if let Action::SetFrequency(f) = a {
+                clock.set_frequency_ppb(f)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The discipline's status.
+    pub fn status(&self) -> SysStatus {
+        self.sync.status()
+    }
+}

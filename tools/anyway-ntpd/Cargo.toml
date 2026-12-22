@@ -15,6 +15,10 @@ path = "src/main.rs"
 
 [dependencies]
 anyway-ntp = { path = "../../crates/anyway-ntp" }
+# The system-clock discipline shared with Anyway Stream (SysSync, the
+# Kalman servo, clock_adjtime). From Stream's repository at a fixed commit
+# until it is on crates.io (the owner's OK to publish first).
+anyway-clock-discipline = { git = "https://github.com/Anyway-Audio/anyway-stream", rev = "d3ee471300836508364317648526f41a78fe4fff" }
 getrandom = "0.4.4"
 nix = { version = "0.32.0", features = ["socket", "uio", "net", "time"] }
 serde = { version = "1.0.230", features = ["derive"] }

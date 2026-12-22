@@ -11,7 +11,9 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod client;
 pub mod config;
 pub mod control;
 pub mod daemon;
+pub mod discipline;
 pub mod socket;

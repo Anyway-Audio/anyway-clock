@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-//! The running server: one thread per UDP socket, one for the control
-//! socket, and the [`Service`] they share.
+//! The running daemon: one thread per UDP socket, one for the control
+//! socket, one for the client when there is a `[client]`, and the
+//! [`Service`] they share.
 //!
 //! Each answer's transmit timestamp (T3) is read from the system clock
 //! just before it is encoded and sent; its receive timestamp (T2) is the
@@ -23,8 +24,10 @@ use anyway_ntp::service::{Outcome, Service};
 use anyway_ntp::time::Timestamp;
 use serde_json::{Value, json};
 
-use crate::config::Config;
+use crate::client::ClientCore;
+use crate::config::{Config, Steer};
 use crate::control::{self, Request};
+use crate::discipline::{SteeredClock, VirtualClock};
 use crate::socket::StampedSocket;
 
 /// How long a thread waits before looking at the stop flag.
@@ -32,6 +35,7 @@ const POLL: Duration = Duration::from_millis(200);
 
 struct Shared {
     service: Mutex<Service>,
+    client: Option<Mutex<ClientCore>>,
     start: Instant,
     stop: AtomicBool,
     kernel_stamps: AtomicU64,
@@ -42,6 +46,12 @@ struct Shared {
 impl Shared {
     fn now_s(&self) -> f64 {
         self.start.elapsed().as_secs_f64()
+    }
+
+    fn client(&self) -> Option<std::sync::MutexGuard<'_, ClientCore>> {
+        self.client
+            .as_ref()
+            .map(|c| c.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     fn service(&self) -> std::sync::MutexGuard<'_, Service> {
@@ -83,8 +93,32 @@ fn bind_control(path: &Path, mode: u32) -> io::Result<UnixListener> {
 }
 
 impl Daemon {
-    /// Binds every listen address and the control socket.
+    /// Binds every listen address and the control socket. A `[client]`
+    /// steers a virtual clock unless it says `steer = "system"`.
     pub fn bind(cfg: &Config) -> io::Result<Daemon> {
+        let clock: Option<Box<dyn SteeredClock>> = match &cfg.client {
+            None => None,
+            Some(c) if c.steer == Steer::System => {
+                #[cfg(target_os = "linux")]
+                {
+                    Some(Box::new(crate::discipline::SystemClock::take_over()?))
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    return Err(io::Error::other("steer = \"system\": Linux only"));
+                }
+            }
+            Some(_) => Some(Box::new(VirtualClock::new(0.0))),
+        };
+        Self::bind_with_clock(cfg, clock)
+    }
+
+    /// [`Daemon::bind`], the client steering `clock` (tests pass a
+    /// [`VirtualClock`] they keep a handle to).
+    pub fn bind_with_clock(
+        cfg: &Config,
+        clock: Option<Box<dyn SteeredClock>>,
+    ) -> io::Result<Daemon> {
         let sockets = cfg
             .listen
             .iter()
@@ -94,9 +128,25 @@ impl Daemon {
             })
             .collect::<io::Result<Vec<_>>>()?;
         let control = bind_control(&cfg.control, cfg.control_mode)?;
+        let own: Vec<std::net::IpAddr> = cfg.listen.iter().map(|a| a.ip()).collect();
+        let client = match (&cfg.client, clock) {
+            (Some(c), Some(clock)) => Some(Mutex::new(
+                ClientCore::new(
+                    c.clone(),
+                    clock,
+                    &own,
+                    anyway_ntp::net::measure_precision(),
+                    0.0,
+                )
+                .map_err(io::Error::other)?,
+            )),
+            (Some(_), None) => return Err(io::Error::other("a [client] needs a clock")),
+            _ => None,
+        };
         Ok(Daemon {
             shared: Arc::new(Shared {
                 service: Mutex::new(Service::new(cfg.allow.clone(), cfg.ratelimit, cfg.clients)),
+                client,
                 start: Instant::now(),
                 stop: AtomicBool::new(false),
                 kernel_stamps: AtomicU64::new(0),
@@ -123,6 +173,10 @@ impl Daemon {
         for socket in self.sockets {
             let shared = Arc::clone(&self.shared);
             threads.push(thread::spawn(move || serve_udp(&shared, &socket)));
+        }
+        if self.shared.client.is_some() {
+            let shared = Arc::clone(&self.shared);
+            threads.push(thread::spawn(move || run_client(&shared)));
         }
         let shared = Arc::clone(&self.shared);
         let control = self.control;
@@ -195,6 +249,27 @@ fn serve_udp(shared: &Shared, socket: &StampedSocket) {
         if sent.is_err() {
             shared.send_errors.fetch_add(1, Ordering::Relaxed);
         }
+    }
+}
+
+fn run_client(shared: &Shared) {
+    while !shared.stop.load(Ordering::Relaxed) {
+        let now = shared.now_s();
+        let offer = shared.client().and_then(|mut c| c.pass(now));
+        apply_offer(shared, offer);
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn apply_offer(shared: &Shared, offer: Option<Result<anyway_ntp::service::Offer, ()>>) {
+    match offer {
+        Some(Ok(o)) => {
+            if let Err(e) = shared.service().set_offer(o) {
+                eprintln!("anyway-ntpd: client offer: {e}");
+            }
+        }
+        Some(Err(())) => eprintln!("anyway-ntpd: the clock could not be steered"),
+        None => {}
     }
 }
 
@@ -286,6 +361,9 @@ fn handle(shared: &Shared, request: Request) -> Value {
                 "offer_left_s": left,
             })
         }
+        Request::Offer(_) if shared.client().is_some_and(|c| c.steer() == Steer::System) => {
+            control::error("the client sets the state served")
+        }
         Request::Offer(o) => match o.to_offer(now, Timestamp::now()) {
             Ok(offer) => match shared.service().set_offer(offer) {
                 Ok(()) => json!({"ok": true}),
@@ -296,6 +374,102 @@ fn handle(shared: &Shared, request: Request) -> Value {
         Request::Withdraw => {
             shared.service().withdraw();
             json!({"ok": true})
+        }
+        Request::Sources => match shared.client() {
+            None => control::error("no [client]"),
+            Some(c) => {
+                let list: Vec<Value> = c
+                    .peers
+                    .report(now)
+                    .iter()
+                    .map(|r| {
+                        let (kind, name) = match &r.origin {
+                            anyway_ntp::peers::Origin::Server(a) => ("server", a.to_string()),
+                            anyway_ntp::peers::Origin::Pool(_, a) => ("pool", a.to_string()),
+                            anyway_ntp::peers::Origin::Refclock(id) => ("refclock", id.to_string()),
+                        };
+                        json!({
+                            "id": r.id,
+                            "kind": kind,
+                            "name": name,
+                            "reach": r.reach,
+                            "poll": r.poll,
+                            "offset_s": r.offset_s,
+                            "jitter_s": r.jitter_s,
+                            "root_distance_s": r.root_distance_s,
+                            "unfit": r.unfit.map(|u| format!("{u:?}")),
+                            "role": format!("{:?}", r.role),
+                        })
+                    })
+                    .collect();
+                json!({"ok": true, "sources": list})
+            }
+        },
+        Request::Tracking => match shared.client() {
+            None => control::error("no [client]"),
+            Some(c) => {
+                let d = c.discipline();
+                let last = c.last.as_ref().map(|(u, at, a)| {
+                    json!({
+                        "ago_s": now - at,
+                        "offset_s": u.offset_s,
+                        "steer_offset_s": u.steer_offset_s,
+                        "jitter_s": u.jitter_s,
+                        "stratum": u.stratum,
+                        "root_delay_s": u.root_delay_s,
+                        "root_dispersion_s": u.root_dispersion_s,
+                        "reference_id": u.reference_id.to_string(),
+                        "leap": control::leap_name(u.leap),
+                        "system_peer": u.system_peer,
+                        "survivors": u.survivors,
+                        "falsetickers": u.falsetickers,
+                        "step_ns": a.step_ns,
+                        "freq_ppb": a.freq_ppb,
+                    })
+                });
+                json!({
+                    "ok": true,
+                    "steer": format!("{:?}", c.steer()).to_lowercase(),
+                    "state": d.state.name(),
+                    "freq_ppb": d.freq_ppb,
+                    "updates": c.stats.updates,
+                    "steps": c.stats.steps,
+                    "refused_steps": c.stats.refused_steps,
+                    "sent": c.stats.sent,
+                    "timeouts": c.stats.timeouts,
+                    "last": last,
+                    "last_miss": c.last_miss.map(|m| format!("{m:?}")),
+                })
+            }
+        },
+        Request::Refclock(r) => {
+            let parsed = anyway_ntp::packet::ReferenceId::from_ascii(&r.reference_id)
+                .ok_or_else(|| format!("reference_id {:?}", r.reference_id))
+                .and_then(|id| control::parse_leap(&r.leap).map(|l| (id, l)));
+            let offer = match (parsed, shared.client()) {
+                (_, None) => return control::error("no [client]"),
+                (Err(e), _) => return control::error(e),
+                (Ok((id, leap)), Some(mut c)) => {
+                    match c.refclock_sample(id, r.offset_s, r.error_s, leap, now) {
+                        Ok(o) => o,
+                        Err(e) => return control::error(e),
+                    }
+                }
+            };
+            apply_offer(shared, offer);
+            json!({"ok": true})
+        }
+        Request::Grant(g) => {
+            let Some(id) = anyway_ntp::packet::ReferenceId::from_ascii(&g.reference_id) else {
+                return control::error(format!("reference_id {:?}", g.reference_id));
+            };
+            match shared.client() {
+                None => control::error("no [client]"),
+                Some(mut c) => match c.grant(id, g.for_s, now) {
+                    Ok(()) => json!({"ok": true}),
+                    Err(e) => control::error(e),
+                },
+            }
         }
     }
 }

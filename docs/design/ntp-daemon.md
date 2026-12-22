@@ -218,14 +218,9 @@ chrony on a device before phase 5's A-B-A.
    over loopback.
 2. **Server (in review).** See "Phase 2 as built" below. Interop with
    chronyd as a client is a bench run on the Pis.
-3. **Client.** Associations with randomised ports (RFC 9109), the reach
-   register, the clock filter, selection, cluster, combine, poll process,
-   KoD handling (DENY/RSTR stop, RATE slows), pool name resolution, IPv6
-   refids (MD5 of the address, s7.3) for loop detection. Steers a virtual
-   clock only.
-4. **Discipline and refclocks.** The shared discipline crate; the PHC and
-   PPS refclocks; the gate with its lease; leap seconds; drift saved;
-   steering the real system clock, on the bench only.
+3. **Client (in review).** See "Phases 3 and 4 as built" below.
+4. **Discipline and refclocks (in review, except as noted there).** The
+   real system clock is steered on the bench only.
 5. **Replace chrony in Clock.** The query CLI; `render.rs`, `status.rs`,
    `serve.rs` and provisioning switch over; the A-B-A run above; then
    chrony and `chrony.rs` go.
@@ -275,6 +270,119 @@ chrony on a device before phase 5's A-B-A.
   socket (phase 4 with the refclock), reading the drift budget in
   `serve` (phase 5).
 
+## Phases 3 and 4 as built
+
+`anyway-ntp`, all with no I/O:
+
+- `filter`: the 8-stage clock filter (RFC 5905 s10): least-delay
+  sample, peer dispersion weighted 1/2 to 1/256, jitter as an RMS (the
+  text's sqrt(sum / (n - 1))), no new estimate from a stage already
+  used.
+- `source`: one server (s9, s13): reach register, a dummy tuple after
+  three silent polls, the filter cleared after eight, back-off after
+  UNREACH (24) polls, iburst (8 requests 2 s apart), the accept rules
+  of s11.2.1 (reachable, synchronised, root distance under MAXDIST plus
+  PHI times the poll, not synchronised to this machine). Kisses are
+  taken only with the right origin timestamp (RFC 8633 s5.4): DENY and
+  RSTR stop the source, RATE raises the poll by one or to the server's,
+  never past 13 (two hours, RFC 8633 s5.4). Default polls 64 s to
+  1024 s, the range the shared servo was simulated at.
+- `select`: selection (s11.2.1, with "d <= f" where the text says
+  "d = f"), cluster (s11.2.2, NMIN 3, merit stratum × MAXDIST plus root
+  distance), combine (s11.2.3, weights 1/root distance).
+- `system`: the system variables of Figure 25 (root dispersion
+  increment at least MINDISP), PANICT 1000 s unless the caller allows a
+  cold-start step, CMIN as a setting (RFC 8633 s5.2), the leap
+  indicator a majority of survivors give, acted on and served only on
+  the last day of a UTC month (RFC 8633 s3.7), IPv6 reference IDs as the
+  first four octets of the MD5 of the address (s7.3; the `md-5` crate).
+- `pool`: up to 4 sources per name (RFC 8633 s3.2); a member stopped by
+  a kiss, unreachable for 24 polls, or a falseticker in 8 updates in a
+  row is dropped, set aside for a day, and replaced at the next
+  resolution (at most every 300 s).
+- `refclock`: a reference clock as a stratum 0 source with its own
+  filter; a gated one counts only while a grant is live (the gate of
+  "How Clock's serve and holdover map onto it"); a pulse per second is
+  numbered to the nearest second only while the last update is within
+  0.4 s.
+- `peers`: all of these together; the poll lengthens after 8 updates in
+  a row within 4 system jitters and shortens after one outside.
+
+One departure from the RFC, found in simulation. The combine algorithm
+works on each filter's least-delay sample, which can be up to eight
+polls old. RFC 5905's own discipline copes; the shared servo takes each
+offset as of now and so corrected again what it had already corrected:
+in the closed-loop simulation the clock swung by seconds (RMS 0.67 s on
+a LAN). The update now also carries the offset to steer by: the
+survivors' newest samples, each only if it arrived within its last poll
+and its delay is within 3 jitters of its filter's least delay, combined
+with the same weights. Selection and the served variables still come
+from the filters. One update goes to the servo per new sample of the
+system peer.
+
+`anyway-ntpd`:
+
+- `[client]` and `[[refclock]]` in the settings file. The client steers
+  a virtual clock unless `steer = "system"`; only then is each update
+  offered to the server, as a lease of three polls, root dispersion
+  growing at PHI.
+- `discipline`: the update goes to Stream's `SysSync` with
+  `SysConfig::ntp` as a reading of `Method::Ntp`; a step resets every
+  source and the system (s11.2.3). A step to before 2026-12-01 is
+  refused (RFC 8633 s5.2). The leap second is armed through
+  `SystemClock::set_leap` when the system clock is steered.
+- `anyway-clock-discipline` comes from Stream's repository at a pinned
+  commit (`deny.toml` allows that one repository) until it is published.
+- Control socket: `sources`, `tracking`, `refclock` (a sample: offset,
+  stated error, leap), `grant` (seconds, 0 revokes). `offer` is refused
+  while the client steers the system clock.
+
+Proofs:
+
+| What | Where | Result |
+|---|---|---|
+| Filter, selection, cluster, combine, source, pool, refclock rules | unit tests in `anyway-ntp` | pass |
+| Four servers, the local clock 20 ms and 10 ppm off, free-running: the truth always inside the root distance | `anyway-ntp/tests/sim.rs` | pass; worst error after 10 min under 6 ms |
+| A falseticker 50 ms off among four | same | after 300 s never a survivor: a falseticker to selection, and at 1024 s polls (root distances near 60 ms, so the intervals overlap) the cluster's outlier |
+| A steady clock | same | every poll reaches 1024 s |
+| A pool member says DENY | same | dropped, not taken back, replaced at the next resolution |
+| A RATE kiss | same | that server at poll 13, the other unchanged |
+| A 3 ms path asymmetry | same | the offset error stays inside the root distance |
+| Closed loop, 4 LAN servers (100 µs, PDV 20 µs), Pi crystal model, 0.4 s off at start, 2 days, 3 seeds | `anyway-ntpd/tests/closed_loop.rs` | 1 step at start, none after; RMS 111 to 139 µs, peak 388 to 701 µs; served root distance never under the true error; polls reach 1024 s |
+| Closed loop, 4 internet servers (10 ms, 200 µs asymmetry, PDV 1 ms, 1 % lost) | same | 1 step; RMS 472 to 901 µs, peak 2.1 to 6.7 ms; never understated |
+| Two loopback servers, a client steering a virtual clock 0.3 s off | `anyway-ntpd/tests/client.rs` | one step of -0.3 s (within 5 ms), stratum 2, both sources reachable; nothing offered |
+| A gated reference clock fed over the control socket | same | no update before the grant, stratum 1 GNSS after, none after revoking |
+
+Not done yet, and why:
+
+- Reading the card's clock and a PPS on the device. Stream's PHC
+  reader (`PTP_SYS_OFFSET_*`, ioctls with `unsafe`) is in
+  `anyway-stream`, not in the shared crate, and `anyway-ntpd` forbids
+  unsafe code. Until it moves, samples come in over the control socket
+  (`refclock`), as chrony's SOCK refclock takes them. Owner question
+  below.
+- Network namespaces with `tc netem`: the simulation covers delay,
+  jitter, asymmetry and loss; loopback covers the sockets.
+- Drift saved across restarts, systemd notify and watchdog: phase 5.
+
+## Owner questions (phase 3 and 4)
+
+1. RFC 8633 s5.2 asks implementers not to put INIT in the reference ID
+   when the daemon starts, so an attacker cannot tell it restarted. The
+   owner chose LI 3, stratum 0, INIT (answer 4). (a) keep INIT; (b) send
+   LI 3, stratum 0 with a reference ID of zeros (still a valid
+   unsynchronised answer); (c) send nothing until synchronised.
+   Recommended: (a) for now. Clock's status and the tests read INIT, and
+   an appliance restarting is not secret on a LAN.
+2. Where the card's clock and the PPS are read for the daemon:
+   (a) move Stream's PHC reader (and a PPS reader) into
+   `anyway-clock-discipline`'s `linux` module, so `anyway-ntpd` reads
+   them in-process; (b) keep feeding samples over the control socket
+   from a Stream tool; (c) both. Recommended: (a).
+3. Publishing `anyway-clock-discipline` so the git pin can go:
+   (a) with the next Stream release; (b) now as a beta; (c) keep the pin
+   until 1.0. Recommended: (a).
+
 ## Standards
 
 Clauses cited, no text copied.
@@ -282,7 +390,7 @@ Clauses cited, no text copied.
 | RFC | What we use | Phase |
 |---|---|---|
 | 5905 | s6 formats and eras; s7.2 parameters; s7.3 header, Figures 8 to 12; s7.4 kiss codes, Figure 13; s8 on-wire; s9.1 and 9.2 peer process, Figure 20 dispatch, Figure 21, Figure 22 checks; s14 Figure 31 (the answer) | 1 |
-| 5905 | s10 clock filter; s11.2.1 selection; s11.2.2 cluster; s11.2.3 combine; s13 poll | 3 |
+| 5905 | s7.3 reference IDs (IPv6 by MD5); s10 clock filter; s11.1 system variables; s11.2.1 selection; s11.2.2 cluster; s11.2.3 combine, PANICT, STEPT, Figure 25; s13 poll | 3 |
 | 5905 | s11.3 and s12 discipline and clock-adjust: replaced by the shared servo | 4 |
 | 7822 | s3: the new s7.5 (extension field format, unknown types ignored, at most 65 532 octets), 7.5.1.3 (MAC at most 24 octets alone), 7.5.1.4 (least lengths 16 and 28); s4 (no echo of request fields, many fields flagged) | 1 |
 | 9748 | s3 (refids and kiss codes: uppercase letters and digits; X for experiments); s4.3 (extension field type registry; 0xF000 to 0xFFFF experimental) | 1 |

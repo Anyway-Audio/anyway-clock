@@ -9,6 +9,16 @@
   the stateless server answer and Kiss-o'-Death, and one query over UDP
   on a fresh port. Written from the RFCs; nothing uses it yet, and chrony
   still does all the clock work.
+- `anyway-ntpd`, its client (phases 3 and 4; not installed): servers,
+  pools and reference clocks under `[client]`, RFC 5905's clock filter,
+  selection, cluster and combine, iburst, back-off and Kiss-o'-Death
+  handling (RFC 8633 section 5.4), pool members replaced when they stop,
+  go silent or keep being falsetickers, leap seconds only on the last
+  day of a month, and the clock steered through Anyway Stream's shared
+  discipline (`anyway-clock-discipline`, pinned from Stream's repository
+  until published). It steers a virtual clock unless `steer = "system"`.
+  `sources` and `tracking` queries; reference clock samples and grants
+  over the control socket.
 - `anyway-ntpd`, its server (phase 2; not installed, chrony still serves):
   answers the allowed networks within a per-address rate limit
   (chrony's documented `ratelimit` options), with kernel receive

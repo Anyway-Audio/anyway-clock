@@ -12,7 +12,12 @@
 //! * `clients`: the clients heard, most recent first;
 //! * `state`: what an answer would carry now, and the offer's time left;
 //! * `offer`: a new [`OfferRequest`], which runs for its `valid_for_s`;
-//! * `withdraw`: not synchronised from now.
+//! * `withdraw`: not synchronised from now;
+//! * `sources`: the client's sources (with a `[client]`);
+//! * `tracking`: the client's last update and the discipline's state;
+//! * `refclock`: a reference clock sample ([`RefclockSample`]);
+//! * `grant`: a gated reference clock may be used for `for_s` seconds
+//!   ([`Grant`]; 0 takes the grant away).
 //!
 //! Every answer has `"ok"`; a refused request has `"error"` too.
 
@@ -41,6 +46,38 @@ pub enum Request {
     Offer(OfferRequest),
     /// Withdraw the offer.
     Withdraw,
+    /// The client's sources.
+    Sources,
+    /// The client's last update.
+    Tracking,
+    /// A reference clock sample.
+    Refclock(RefclockSample),
+    /// A grant for a gated reference clock.
+    Grant(Grant),
+}
+
+/// A reference clock sample, taken as of when the daemon reads it.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RefclockSample {
+    /// The reference clock's ID, as configured ("GNSS").
+    pub reference_id: String,
+    /// The reference less the steered clock, s.
+    pub offset_s: f64,
+    /// The reference's own stated error, s (served as root dispersion).
+    pub error_s: f64,
+    /// The leap second it announces: "none", "insert" or "delete".
+    pub leap: String,
+}
+
+/// A grant.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Grant {
+    /// The reference clock's ID.
+    pub reference_id: String,
+    /// How long, s (0 to 3600; 0 revokes).
+    pub for_s: f64,
 }
 
 /// An offer as the maker sends it. Times are relative, so the maker and
@@ -70,7 +107,8 @@ pub struct OfferRequest {
     pub valid_for_s: f64,
 }
 
-fn parse_leap(s: &str) -> Result<Leap, String> {
+/// Reads a leap indicator's name.
+pub fn parse_leap(s: &str) -> Result<Leap, String> {
     match s {
         "none" => Ok(Leap::None),
         "insert" => Ok(Leap::Insert),
