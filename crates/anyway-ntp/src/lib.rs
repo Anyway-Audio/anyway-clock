@@ -33,11 +33,14 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod access;
 pub mod client;
 pub mod net;
 pub mod onwire;
 pub mod packet;
+pub mod ratelimit;
 pub mod server;
+pub mod service;
 pub mod time;
 
 pub use client::{Reject, Request, Response};

@@ -84,23 +84,47 @@ as today), smoothing and leap smearing.
   `getrandom` (MIT OR Apache-2.0), for request nonces.
 - **`anyway-ntpd`, the daemon** (this repo, `tools/anyway-ntpd`, phase 2
   on): sockets, kernel timestamps, the control socket, the config file,
-  systemd notify and watchdog. Linux first.
+  systemd notify and watchdog. Linux first. Not published.
+- `anyway-ntp` stays here and is published later, with the owner's OK
+  (owner answer 2); nothing is published yet.
 - **The system-clock discipline is not copied here.** Stream's
   `phc_tools::sys` (`SysSync`, with `UtcOffset`/`LeapTable`, `Oscillator`,
   `make_servo`) and `phc_tools::linux::SystemClock` are pure or thin and
   already steer `CLOCK_REALTIME` for `anyway ptp sys`. They move into a
-  shared, published crate (owner question 1) and both `anyway ptp sys`
-  and `anyway-ntpd` use them. Changes that move needs, all small:
-  1. `SysSync` takes the stamp source from its config (today it is
-     always `Hardware`; NTP is `Software`);
-  2. the interval can change per sample (`Servo::set_interval` exists;
-     `SysSync` fixes it at construction), since the poll interval moves
-     between 16 s and 1024 s;
-  3. a `Method` for NTP and one for a PPS refclock;
-  4. "step only within the first N updates" next to the step thresholds;
-  5. a check in the simulator (`anyway-ptp-servo::sim`) that the Kalman
-     servo holds at poll intervals of 64 s to 1024 s with NTP-like noise:
-     UNVERIFIED today, it was tuned at 1 s.
+  new crate in Stream's repo, `anyway-clock-discipline` (owner answer 1),
+  published later like the rest, and both `anyway ptp sys` and
+  `anyway-ntpd` use it. Stream's draft PR does the move (`phc_tools`
+  re-exports everything under the old paths) and adds what NTP needs:
+  1. `SysConfig::source`: the stamp source (NTP is `Software`);
+  2. `SysSync::set_interval`: the poll moves between 16 s and 1024 s;
+  3. `Method::Ntp` and `Method::Pps`;
+  4. `SysConfig::ntp(poll_s)`: UTC, software stamps, one step on the first
+     decision only past 128 ms (RFC 5905 s11.3 `STEPT`), never later
+     (the step policy's later threshold 0; this covers "step only within
+     the first N updates" with N = 1);
+  5. `Tuning::Ntp`: the Kalman servo steers an offset out over two polls,
+     not four.
+
+  The Kalman servo at NTP's polls, in simulation (`anyway-ptp-servo`'s
+  new `sim::Mode::Ntp`, all four stamps of an exchange inside one tick,
+  software stamp noise, a Pi system clock model; `tests/ntp_polls.rs`):
+  400 polls a run, 60 of warm-up, 3 seeds. RMS time error, mean over the
+  seeds, Kalman (`Tuning::Ntp`) against the PI servo:
+
+  | Path | 64 s | 256 s | 1024 s |
+  |---|---|---|---|
+  | LAN (100 µs each way, exponential PDV 20 µs) | 14.7 µs / 16.1 µs | 36.8 µs / 38.0 µs | 209 µs / 277 µs |
+  | Internet (10 ms, 200 µs asymmetry, PDV 1 ms with 2 % bursts of 20 ms, 1 % lost) | 289 µs / 2 975 µs | 430 µs / 3 126 µs | 821 µs / 3 138 µs |
+
+  No step after warm-up in any run, and the servo's stated 3-sigma
+  uncertainty held for 91.9 % to 100 % of samples (the test's bar is
+  90 %). With PTP's setting (four polls) the Kalman servo was 7 % worse than
+  PI on the LAN at 64 s and 23 % worse at 256 s, hence `Tuning::Ntp`. The
+  oscillator model past 128 s is an extrapolation of Stream's Pi 5
+  measurement: UNVERIFIED until the bench runs (a) and (b) below. What
+  the simulation leaves out: the clock filter (phase 3) in front of the
+  servo, which picks the least-delay sample of eight and should help
+  the internet case; temperature steps.
 
 ## How Clock's serve and holdover map onto it
 
@@ -116,10 +140,21 @@ What steers the system clock and what is served become two decisions:
 | Clock state (status.rs) | System clock follows | Served |
 |---|---|---|
 | `locked` (class 6), gate granted | the card's clock (PHC refclock) | stratum 1, refid GNSS, root dispersion from the lock limit and the receiver's stated error |
-| `holdover` (class 7) | the card's clock, still within the drift budget | owner question 3: upstream stratum + 1 (today's rule), or stratum 1 with root dispersion grown from the drift budget |
+| `holdover` (class 7) | the card's clock, still within the drift budget | stratum 1, root dispersion grown from the drift budget so that it never understates the error (owner answer 3); upstream stratum + 1 once the budget is spent |
 | `doubted` (GNSS sanity alarm) | the NTP sources: the card followed a doubted GNSS | upstream stratum + 1 |
 | free / never locked | the NTP sources | upstream stratum + 1, or unsynchronised with none |
-| no usable source | holds the last frequency | LI 3, stratum 0, kiss code INIT (phase 1's `ServerState::UNSYNCHRONISED`; owner question 4) |
+| no usable source | holds the last frequency | LI 3, stratum 0, kiss code INIT (`ServerState::UNSYNCHRONISED`; owner answer 4) |
+
+Holdover in the server, as built in phase 2. `serve` offers a state
+with a `dispersion_rate` (s/s) and a lease (`valid_for_s`). The daemon
+adds `dispersion_rate × age` to the root dispersion on every answer, so
+the served root distance grows from the moment of the offer, not from
+the next refresh. Planned for phase 5: in holdover `serve` sets the rate
+from the drift budget's bound (the oscillator's frequency bound, never
+less than PHI = 15 ppm, RFC 5905 s7.2) and keeps the lease short; once
+the budget is spent it offers the upstream state instead. A lease that runs out
+(serve stopped, crashed or hung) turns the answers into LI 3, stratum 0,
+INIT on the next request.
 
 The gate. `serve` already computes the state each pass and calls the gate
 before the pmc SETs. It will send `gate GNSS 90` over the control socket
@@ -166,8 +201,11 @@ loss, run in an unprivileged user namespace where the host allows it
 (GitHub's runners need `sudo` for that, as `test-firewall.sh` does);
 the client steering a *virtual* clock (Stream's `ptp_sys::VirtualClock`)
 so no test touches a real clock; and fuzzing of `Packet::decode`
-(cargo-fuzz). chronyd can join the namespace harness as a black box with
-`-x` (chronyd(8): do not control the clock): owner question 6.
+(cargo-fuzz). chronyd runs as a black-box reference only on the bench
+Pis, and only the project manager runs it there; never on the
+development machine (owner answer 6). Interop (h) with chronyd is a
+bench run too; sntp and the loopback tests cover the development
+machine.
 
 ## Phases
 
@@ -178,11 +216,8 @@ chrony on a device before phase 5's A-B-A.
    kiss codes, extension fields and MAC by RFC 7822's length rules, offset,
    delay and dispersion, client checks, the stateless answer, one query
    over loopback.
-2. **Server.** `anyway-ntpd` answering on UDP 123 from a `ServerState` the
-   process sets; kernel receive timestamps (`SO_TIMESTAMPNS`), transmit
-   time read last; the allow list; the rate limiter; counters for
-   `serverstats` and `clients`. Interop in a namespace with chronyd and
-   sntp as clients.
+2. **Server (in review).** See "Phase 2 as built" below. Interop with
+   chronyd as a client is a bench run on the Pis.
 3. **Client.** Associations with randomised ports (RFC 9109), the reach
    register, the clock filter, selection, cluster, combine, poll process,
    KoD handling (DENY/RSTR stop, RATE slows), pool name resolution, IPv6
@@ -196,6 +231,49 @@ chrony on a device before phase 5's A-B-A.
    chrony and `chrony.rs` go.
 6. **Later.** NTS client and server (RFC 8915), interleaved mode (RFC
    9769), hardware timestamps, NTPv5 when it is an RFC.
+
+## Phase 2 as built
+
+- `anyway-ntp`:
+  - `access`: `Network` and `AllowList`, IPv4 and IPv6 prefixes, a
+    v4-mapped IPv6 source matched as IPv4. `anyway-clock-core`'s
+    `[ntp] allow` check now uses the same parser, so the settings check
+    and the server agree on what a network is.
+  - `ratelimit`: a token bucket per address with chrony's documented
+    `ratelimit` options and ranges (chrony.conf(5): `interval` -19 to
+    12, `burst` 1 to 255, `leak` 1 to 4, `kod` 0 to 4; defaults 3, 8,
+    2, 0). Out of tokens: one in 2^leak requests is still answered, and
+    with `kod` set, one in 2^kod of the rest gets a RATE kiss; the
+    others are dropped. The table holds a set number of addresses and
+    forgets the one heard least recently.
+  - `service`: the server with no I/O. Allow list, decode, mode 3 only,
+    rate limiter, then the answer from the current offer. A request
+    with a MAC gets the crypto-NAK (key 0, no digest), since no keys are
+    configured. Counters for `serverstats`.
+  - `Offer`: the state with `as_of_s`, `dispersion_rate` and
+    `valid_for_s` (at most a day), as above.
+- `anyway-ntpd` (`tools/anyway-ntpd`):
+  - a TOML config (`listen`, `allow`, `control`, `control_mode`,
+    `clients`, `[ratelimit]`; unknown keys refused);
+  - one socket per `listen` address, receive time from the kernel
+    (`SO_TIMESTAMPNS`, read through `recvmsg`, `forbid(unsafe_code)`
+    kept); the transmit timestamp read just before the answer is
+    encoded;
+  - a Unix control socket (mode 0660 by default, never readable by
+    others), one JSON line per connection: `serverstats`, `clients`,
+    `state`, `offer`, `withdraw`. A second daemon on the same control
+    path is refused; a stale socket file is replaced;
+  - the command line: `anyway-ntpd run --config FILE`, and `serverstats`,
+    `clients`, `state` to query a running daemon.
+- Tests: the codec and service units; seven daemon tests on loopback
+  (the lease from INIT to stratum 1 and back after it runs out, withdraw,
+  bad offers and garbage on the control socket, the allow list, a
+  rate-limited flood, IPv4 and IPv6, the control socket's mode and
+  refusal of a second daemon). Nothing touches the system clock; nothing
+  listens beyond loopback.
+- Not yet: systemd notify and watchdog, the gate over the control
+  socket (phase 4 with the refclock), reading the drift budget in
+  `serve` (phase 5).
 
 ## Standards
 
@@ -218,24 +296,15 @@ Clauses cited, no text copied.
 The leap-second file is the IETF/NIST `leap-seconds.list` format, read by
 Stream's `utc_offset` today.
 
-## Owner questions before phase 2
+## Owner answers (2026-12-22)
 
-1. Where does the shared system-clock discipline go? (a) a new published
-   crate in Stream's repo, `anyway-clock-discipline` (SysSync, leap
-   table, SystemClock behind a `linux` feature); (b) a module of
-   `anyway-ptp-servo`; (c) wait for the planned `anyway-stream-core`.
-   Recommended: (a).
-2. Where does `anyway-ntp` live for good? (a) here, published, Stream
-   depends on it from crates.io; (b) moved into Stream's workspace before
-   the first publish; (c) a new repo. Recommended: (a).
-3. What does an appliance in holdover (class 7) serve? (a) as today:
-   upstream stratum + 1, stratum 1 only while locked; (b) stratum 1 with
-   root dispersion grown from the drift budget, upstream stratum + 1 once
-   the budget is spent; (c) unsynchronised.
-4. What does a server with no usable source answer? (a) LI 3, stratum 0,
-   INIT (built); (b) nothing; (c) LI 3 with stratum 16.
-5. When does NTS come? (a) after chrony is gone (phase 6); (b) before
-   chrony is replaced; (c) client only, for the engines.
-6. May chronyd run as a black-box reference? (a) on the bench Pis only;
-   (b) also here in a user and network namespace with `-x` (never the
-   real clock); (c) no, compare against recorded chrony figures only.
+1. The shared system-clock discipline: (a) a new crate in Stream,
+   `anyway-clock-discipline`, in a Stream PR of its own.
+2. `anyway-ntp`: (a) stays here, published later with the owner's OK.
+3. Holdover (class 7): (b) stratum 1 with root dispersion grown honestly
+   from the drift budget, never understating the error; upstream once
+   the budget is spent.
+4. No usable source: (a) LI 3, stratum 0, INIT.
+5. NTS: (a) after chrony is gone (phase 6).
+6. chronyd as a black-box reference: (a) on the bench Pis only, run by
+   the project manager, never on the development machine.
