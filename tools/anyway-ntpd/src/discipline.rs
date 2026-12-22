@@ -22,7 +22,9 @@ use std::time::Instant;
 
 use anyway_clock_discipline::Action;
 use anyway_clock_discipline::ServoKind;
-use anyway_clock_discipline::sys::{Method, Reading, SysConfig, SysStatus, SysSync};
+#[cfg(target_os = "linux")]
+pub use anyway_clock_discipline::linux::ClockErrors;
+use anyway_clock_discipline::sys::{Method, Reading, SysConfig, SysState, SysStatus, SysSync};
 use anyway_ntp::packet::Leap;
 use anyway_ntp::system::Update;
 use anyway_ntp::time::Timestamp;
@@ -42,6 +44,12 @@ pub trait SteeredClock: Send {
     fn frequency_ppb(&self) -> io::Result<f64>;
     /// Arms (or disarms) a leap second at the end of the UTC day.
     fn set_leap(&mut self, leap: Leap) -> io::Result<()>;
+
+    /// Says how far off it may be to whoever else reads it, or that it has
+    /// no time. A virtual clock has no reader.
+    fn set_errors(&mut self, _errors: Option<ClockErrors>) -> io::Result<()> {
+        Ok(())
+    }
 
     /// Its time now as an NTP timestamp.
     fn now(&self) -> Timestamp {
@@ -133,6 +141,16 @@ impl SteeredClock for VirtualClock {
     }
 }
 
+/// How far off the clock is, as Anyway Base has it for Linux.
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClockErrors {
+    /// The estimated error, ns.
+    pub estimated_ns: f64,
+    /// The largest it can be, ns.
+    pub max_ns: f64,
+}
+
 /// The system clock (`CLOCK_REALTIME`) through `clock_adjtime`: needs
 /// `CAP_SYS_TIME`. Never used by a test.
 #[cfg(target_os = "linux")]
@@ -145,6 +163,8 @@ impl SystemClock {
     pub fn take_over() -> io::Result<SystemClock> {
         let c = anyway_clock_discipline::linux::SystemClock;
         c.take_over(false)?;
+        // Another program's "synchronized" is not this one's.
+        c.set_errors(None)?;
         Ok(SystemClock(c))
     }
 }
@@ -174,6 +194,9 @@ impl SteeredClock for SystemClock {
             Leap::None | Leap::Unknown => KLeap::None,
         })
     }
+    fn set_errors(&mut self, errors: Option<ClockErrors>) -> io::Result<()> {
+        self.0.set_errors(errors)
+    }
 }
 
 /// What one update did to the clock.
@@ -183,6 +206,41 @@ pub struct Applied {
     pub step_ns: Option<i64>,
     /// The frequency set, ppb.
     pub freq_ppb: f64,
+}
+
+/// The state in words, never without its error: "locked: readings within
+/// 5.0 ms; estimated error 2.1 ms, at most 48.0 ms". "Locked" is said of
+/// the readings, which all fell inside `window_s`, not of the true error.
+/// `estimated_s` is what the servo makes of that, and `max_s` the root
+/// distance, which also covers what the readings share and cannot show.
+pub fn in_words(
+    state: SysState,
+    window_s: f64,
+    estimated_s: Option<f64>,
+    max_s: Option<f64>,
+) -> String {
+    let time = |s: f64| match s.abs() {
+        a if a < 1e-3 => format!("{:.1} µs", s * 1e6),
+        a if a < 1.0 => format!("{:.1} ms", s * 1e3),
+        _ => format!("{s:.1} s"),
+    };
+    let mut words = format!("{}: ", state.name());
+    if state == SysState::Locked {
+        words += &format!("readings within {}; ", time(window_s));
+    }
+    // An estimate past the bound is worth no more than the bound.
+    let estimated_s = match (estimated_s, max_s) {
+        (Some(e), Some(m)) => Some(e.min(m)),
+        (e, _) => e,
+    };
+    words += &match estimated_s {
+        Some(e) => format!("estimated error {}", time(e)),
+        None => "estimated error not known".into(),
+    };
+    if let Some(m) = max_s {
+        words += &format!(", at most {}", time(m));
+    }
+    words
 }
 
 /// Readings after which the frequency learnt is better than none.
@@ -309,8 +367,39 @@ impl Discipline {
         Ok(())
     }
 
-    /// The discipline's status.
-    pub fn status(&self) -> SysStatus {
-        self.sync.status()
+    /// The discipline's status, `elapsed_s` seconds after the last update:
+    /// the estimated error grows, and "locked" ends with it.
+    pub fn status(&self, elapsed_s: f64) -> SysStatus {
+        self.sync.status_after(elapsed_s)
+    }
+
+    /// The window the last readings have to be within for "locked", s.
+    pub fn lock_window_s(&self) -> f64 {
+        self.sync.lock_window_ns() * 1e-9
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_state_is_never_said_without_its_error() {
+        assert_eq!(
+            in_words(SysState::Locked, 0.005, Some(0.0042), Some(0.048)),
+            "locked: readings within 5.0 ms; estimated error 4.2 ms, at most 48.0 ms"
+        );
+        assert_eq!(
+            in_words(SysState::Holdover, 0.001, Some(83e-6), Some(1.5)),
+            "holdover: estimated error 83.0 µs, at most 1.5 s"
+        );
+        assert_eq!(
+            in_words(SysState::Locking, 0.001, Some(0.09), Some(0.048)),
+            "locking: estimated error 48.0 ms, at most 48.0 ms"
+        );
+        assert_eq!(
+            in_words(SysState::Starting, 0.001, None, None),
+            "starting: estimated error not known"
+        );
     }
 }

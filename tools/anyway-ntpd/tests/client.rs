@@ -186,6 +186,12 @@ fn a_gated_reference_clock_counts_only_while_granted() {
     let t = c.ask(&Request::Tracking);
     assert_eq!(t["last"]["stratum"], 1, "{t}");
     assert_eq!(t["last"]["reference_id"], "GNSS");
+    // The state is never without its error.
+    let said = t["summary"].as_str().unwrap();
+    assert!(said.starts_with(t["state"].as_str().unwrap()), "{said}");
+    // After one reading it is not known; the largest it can be is.
+    assert!(t["estimated_error_s"].is_null() && t["max_error_s"].as_f64() > Some(0.0));
+    assert!(said.contains("estimated error not known, at most"), "{t}");
     // Revoked: no further update.
     let n = t["updates"].as_u64().unwrap();
     c.ask(&Request::Grant(Grant {

@@ -39,7 +39,7 @@ use anyway_ntp::time::{Timestamp, log2_seconds};
 use anyway_ntp::{PHI, PORT};
 
 use crate::config::{ClientConfig, Steer};
-use crate::discipline::{Applied, Discipline, SteeredClock};
+use crate::discipline::{Applied, ClockErrors, Discipline, SteeredClock};
 use crate::socket::StampedSocket;
 
 /// How long an answer is waited for, s.
@@ -215,6 +215,8 @@ pub struct ClientCore {
     nonce_errors: u64,
     /// The last update, its time, and what it did.
     pub last: Option<(Update, f64, Applied)>,
+    /// When the servo last took a reading.
+    last_reading_s: Option<f64>,
     /// The last reason there was no update.
     pub last_miss: Option<NoUpdate>,
     /// Counters.
@@ -394,6 +396,7 @@ impl ClientCore {
             outstanding: Vec::new(),
             nonce_errors: 0,
             last: None,
+            last_reading_s: None,
             last_miss: None,
             stats: ClientStats::default(),
         })
@@ -404,9 +407,38 @@ impl ClientCore {
         self.cfg.steer
     }
 
-    /// The discipline's status.
-    pub fn discipline(&self) -> anyway_clock_discipline::sys::SysStatus {
-        self.discipline.status()
+    /// The discipline's status at `now_s`.
+    pub fn discipline(&self, now_s: f64) -> anyway_clock_discipline::sys::SysStatus {
+        let since = self.last_reading_s.map_or(0.0, |at| now_s - at);
+        self.discipline.status(since.max(0.0))
+    }
+
+    /// The window the last readings have to be within for "locked", s.
+    pub fn lock_window_s(&self) -> f64 {
+        self.discipline.lock_window_s()
+    }
+
+    /// The root distance now, s: what the steered clock is off by at most.
+    pub fn root_distance_s(&self, now_s: f64) -> Option<f64> {
+        let (u, at, _) = self.last.as_ref()?;
+        Some(u.root_distance_s() + PHI * (now_s - at).max(0.0))
+    }
+
+    /// Tells the kernel, if it is the system clock that is steered, how
+    /// good it is, or that it has no time (not `synchronised`).
+    pub fn state_errors(&mut self, synchronised: bool, now_s: f64) -> io::Result<()> {
+        let ns = |s: f64| s * 1e9;
+        let errors = self
+            .root_distance_s(now_s)
+            .filter(|_| synchronised)
+            .map(|max_s| ClockErrors {
+                estimated_ns: self
+                    .discipline(now_s)
+                    .estimated_error_ns
+                    .unwrap_or(ns(max_s)),
+                max_ns: ns(max_s),
+            });
+        self.clock.set_errors(errors)
     }
 
     /// The steered clock's time now.
@@ -594,6 +626,8 @@ impl ClientCore {
 
     /// The client stops: the clock is left on a frequency it can run on.
     pub fn leave(&mut self) -> io::Result<f64> {
+        // Nobody keeps it from now on.
+        let _ = self.clock.set_errors(None);
         self.discipline.leave(self.freq_before, self.clock.as_mut())
     }
 
@@ -607,6 +641,7 @@ impl ClientCore {
         self.next_miss_s = None;
         self.serving = None;
         self.last = None;
+        self.last_reading_s = None;
         (self.led_by, self.set_by, self.undo) = (None, None, None);
     }
 
@@ -847,6 +882,7 @@ impl ClientCore {
             }
         };
         if u.steer_offset_s.is_some() {
+            self.last_reading_s = Some(now_s);
             self.next_miss_s = Some(now_s + self.poll_s + ANSWER_TIMEOUT_S);
         }
         let mut made = now;
@@ -1007,7 +1043,7 @@ mod tests {
                 withdrawn_at.get_or_insert(k);
             }
         }
-        assert_eq!(c.discipline().state.name(), "holdover");
+        assert_eq!(c.discipline(60.0).state.name(), "holdover");
         assert_eq!(withdrawn_at, Some(17), "silent for eight intervals");
     }
 
@@ -1415,6 +1451,58 @@ mod tests {
             w.second(t);
         }
         assert!(w.lost <= 20, "not synchronised for {} s", w.lost);
+    }
+
+    /// A virtual clock that keeps what it is told of its errors.
+    struct Told(
+        VirtualClock,
+        std::sync::Arc<std::sync::Mutex<Vec<Option<ClockErrors>>>>,
+    );
+
+    impl SteeredClock for Told {
+        fn unix_ns(&self) -> i128 {
+            self.0.unix_ns()
+        }
+        fn at_system(&self, ns: i128) -> i128 {
+            self.0.at_system(ns)
+        }
+        fn step_ns(&mut self, by_ns: i64) -> io::Result<()> {
+            self.0.step_ns(by_ns)
+        }
+        fn set_frequency_ppb(&mut self, ppb: f64) -> io::Result<()> {
+            self.0.set_frequency_ppb(ppb)
+        }
+        fn frequency_ppb(&self) -> io::Result<f64> {
+            self.0.frequency_ppb()
+        }
+        fn set_leap(&mut self, leap: Leap) -> io::Result<()> {
+            self.0.set_leap(leap)
+        }
+        fn set_errors(&mut self, errors: Option<ClockErrors>) -> io::Result<()> {
+            self.1.lock().unwrap().push(errors);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_kernel_hears_the_errors_while_synchronised_and_no_longer() {
+        let told = std::sync::Arc::default();
+        let clock = Told(VirtualClock::new(0.0), std::sync::Arc::clone(&told));
+        let cfg = core().cfg.clone();
+        let mut c = ClientCore::new(cfg, Box::new(clock), &[], -20, at(0.0)).unwrap();
+        c.state_errors(true, 1000.0).unwrap();
+        assert_eq!(told.lock().unwrap().pop(), Some(None), "nothing to go by");
+        assert!(served(&mut c));
+        c.state_errors(true, 1008.0).unwrap();
+        let first = told.lock().unwrap().pop().unwrap().unwrap();
+        assert!(first.estimated_ns > 0.0 && first.max_ns >= 1e3 * 0.1);
+        c.state_errors(true, 1108.0).unwrap();
+        let later = told.lock().unwrap().pop().unwrap().unwrap();
+        assert!((later.max_ns - first.max_ns - 1.5e6).abs() < 1.0, "PHI");
+        c.state_errors(false, 1108.0).unwrap();
+        assert_eq!(told.lock().unwrap().pop(), Some(None));
+        c.leave().unwrap();
+        assert_eq!(told.lock().unwrap().pop(), Some(None));
     }
 
     #[test]

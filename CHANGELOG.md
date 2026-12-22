@@ -72,6 +72,8 @@
   can undo that step. When its grant ends the servers are asked at once.
   All sources are asked on one grid of time, and only samples of the
   round itself steer.
+  Its state is given with the estimated error and the largest possible
+  (`summary` in `tracking`), and stated to the kernel.
   `sources` and `tracking` queries; reference clock samples and grants
   over the control socket. Two departures from RFC 5905 are on by
   default, each with a setting for the RFC's rule (`steer_on`,
