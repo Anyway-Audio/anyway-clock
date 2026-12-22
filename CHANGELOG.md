@@ -16,7 +16,8 @@
   go silent or keep being falsetickers, leap seconds only on the last
   day of a month, and the clock steered through Anyway Base's
   `anyway-clock-discipline` (pinned to a commit until it is released). It steers a
-  virtual clock unless `steer = "system"` (bench only for now), where it
+  virtual clock unless `steer = "system"` (bench only for now: it
+  needs `bench_steer_system = true` too), where it
   takes the clock over only if no other program steers it. A reference
   clock is followed alone and the servers check it; a first step of more
   than 1000 s needs it or three servers.

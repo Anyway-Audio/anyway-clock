@@ -27,8 +27,12 @@
 //! maxpoll = 10
 //! min_sources = 1
 //! servo = "kalman"        # or "pi"
-//! steer = "virtual"       # or "system" (bench only for now; needs
-//!                         # CAP_SYS_TIME and no other steerer)
+//! # Which clock is steered. "system" is for the bench only, until a bench
+//! # run has passed (B2 in docs/design/ntp-daemon.md): it is refused
+//! # unless bench_steer_system = true stands beside it. It needs
+//! # CAP_SYS_TIME, and that no other program steers the clock.
+//! steer = "virtual"
+//! bench_steer_system = false
 //! # A first step of more than 1000 s needs three servers that agree, or
 //! # a reference clock. True: any source may ask for it (no RTC, and
 //! # fewer than three servers).
@@ -98,6 +102,7 @@ struct ClientFile {
     min_sources: Option<usize>,
     servo: Option<String>,
     steer: Option<String>,
+    bench_steer_system: Option<bool>,
     first_step_any: Option<bool>,
     leap_file: Option<PathBuf>,
     steer_on: Option<String>,
@@ -264,6 +269,13 @@ fn client_config(c: ClientFile, refclocks: &[RefclockFile]) -> Result<ClientConf
         "system" => Steer::System,
         o => return Err(format!("client: steer {o:?}: virtual or system")),
     };
+    if steer == Steer::System && c.bench_steer_system != Some(true) {
+        return Err(
+            "client: steer = \"system\" is for the bench only: no bench run has passed yet. On a \
+             machine whose clock may go wrong, add bench_steer_system = true"
+                .into(),
+        );
+    }
     let steer_on = match c.steer_on.as_deref().unwrap_or("newest") {
         "newest" => SteerOn::Newest,
         "filter" => SteerOn::Filter { paced: false },
@@ -410,6 +422,8 @@ mod tests {
             "[client]\nservers = [\"x\"]\nminpoll = 3\n",
             "[client]\nservers = [\"x\"]\nmaxpoll = 18\n",
             "[client]\nservers = [\"x\"]\nsteer = \"wall\"\n",
+            "[client]\nservers = [\"x\"]\nsteer = \"system\"\n",
+            "[client]\nservers = [\"x\"]\nsteer = \"system\"\nbench_steer_system = false\n",
             "[client]\nservers = [\"x\"]\nsteer_on = \"oldest\"\n",
             "[client]\nservers = [\"x\"]\nserver = [\"y\"]\n",
             "[client]\nservers = [\"x\"]\n[[refclock]]\nreference_id = \"gnss\"\n",

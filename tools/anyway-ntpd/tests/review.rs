@@ -362,7 +362,7 @@ fn the_clock_is_taken_over_only_once_everything_is_bound() {
     let control = control_path();
     let text = |listen: &str| {
         format!(
-            "listen = [\"{listen}\"]\ncontrol = {control:?}\n[client]\nservers = [\"127.0.0.1:9\"]\nsteer = \"system\"\n"
+            "listen = [\"{listen}\"]\ncontrol = {control:?}\n[client]\nservers = [\"127.0.0.1:9\"]\nsteer = \"system\"\nbench_steer_system = true\n"
         )
     };
     // The port is another's: never asked for the clock.

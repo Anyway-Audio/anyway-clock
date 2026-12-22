@@ -28,13 +28,13 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use anyway_clock_discipline::utc_offset::{self, LeapTable};
-use anyway_ntp::leap::{effective_leap, near_month_end};
+use anyway_ntp::leap::{civil_date, effective_leap, near_month_end};
 use anyway_ntp::packet::{Leap, Packet, ReferenceId};
-use anyway_ntp::peers::{LargeStep, Peers, PeersConfig};
+use anyway_ntp::peers::{LargeStep, Origin, Peers, PeersConfig};
 use anyway_ntp::server::ServerState;
 use anyway_ntp::service::{ClockReading, MAX_OFFER_S, Offer};
 use anyway_ntp::source::Received;
-use anyway_ntp::system::{NoUpdate, SystemConfig, Update, reference_id_of};
+use anyway_ntp::system::{NoUpdate, PANICT, SystemConfig, Update, reference_id_of};
 use anyway_ntp::time::{Timestamp, log2_seconds};
 use anyway_ntp::{PHI, PORT};
 
@@ -46,9 +46,52 @@ use crate::socket::StampedSocket;
 pub const ANSWER_TIMEOUT_S: f64 = anyway_ntp::source::ANSWER_WAIT_S;
 /// How often a name that did not resolve is tried again, s.
 pub const RETRY_RESOLVE_S: f64 = 60.0;
-/// Steps to before this time are refused (RFC 8633 section 5.2: not
-/// before the daemon was built): 2026-12-01 00:00:00 UTC.
-pub const NOT_BEFORE_UNIX_S: i64 = 1_796_083_200;
+/// When this program was built, Unix seconds (`build.rs`). A reference
+/// that says it is earlier than that is wrong, whoever it is.
+pub const BUILT_UNIX_S: i64 = built_unix_s(env!("ANYWAY_NTPD_BUILT_UNIX_S"));
+/// Allowed for a build machine whose clock was a little ahead, s.
+const BUILT_SLACK_S: i64 = 86_400;
+
+const fn built_unix_s(digits: &str) -> i64 {
+    let (b, mut i, mut n) = (digits.as_bytes(), 0, 0i64);
+    while i < b.len() {
+        assert!(b[i].is_ascii_digit());
+        n = n * 10 + (b[i] - b'0') as i64;
+        i += 1;
+    }
+    n
+}
+
+/// A Unix time as a date and time of day, UTC.
+fn date(unix_s: i64) -> String {
+    let (y, m, d) = civil_date(unix_s.div_euclid(86_400));
+    let t = unix_s.rem_euclid(86_400);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC",
+        t / 3600,
+        t / 60 % 60,
+        t % 60
+    )
+}
+
+/// What the log says of a step of `by_ns` that left the clock at
+/// `after_unix_s`, by `who`. One past PANICT cannot be overlooked.
+fn step_line(by_ns: i64, after_unix_s: i64, who: &str) -> String {
+    let by_s = by_ns as f64 * 1e-9;
+    if by_s.abs() > PANICT {
+        format!(
+            "*** THE CLOCK WAS SET, NOT ADJUSTED: {by_s:+.3} s ({:.1} days), from {} to {}, by {who} ***",
+            by_s / 86_400.0,
+            date(after_unix_s - by_s.round() as i64),
+            date(after_unix_s),
+        )
+    } else {
+        format!(
+            "the clock was stepped by {by_s:+.6} s, to {}, by {who}",
+            date(after_unix_s)
+        )
+    }
+}
 
 /// Servers that must agree on a first step past PANICT (1000 s).
 pub const LARGE_STEP_SERVERS: usize = 3;
@@ -622,6 +665,21 @@ impl ClientCore {
         Ok(None)
     }
 
+    /// Source `id`, for the log.
+    fn name_of(&self, id: usize) -> String {
+        self.peers
+            .report(self.seen.boot_s)
+            .iter()
+            .find(|r| r.id == id)
+            .map_or_else(
+                || "an unknown source".into(),
+                |r| match &r.origin {
+                    Origin::Server(a) | Origin::Pool(_, a) => a.to_string(),
+                    Origin::Refclock(id) => format!("reference clock {id}"),
+                },
+            )
+    }
+
     fn update(&mut self, now: ClockReading) -> Option<Serve> {
         let now_s = now.boot_s;
         let unix_s = (self.clock.unix_ns() / 1_000_000_000) as i64;
@@ -643,10 +701,18 @@ impl ClientCore {
             }
         };
         self.stats.updates += 1;
-        // Never step to before the build date.
+        // Nobody's word counts for a time before this program was built.
         if let Some(o) = u.steer_offset_s
-            && (unix_s as f64 + o) < NOT_BEFORE_UNIX_S as f64
+            && (unix_s as f64 + o) < (BUILT_UNIX_S - BUILT_SLACK_S) as f64
         {
+            if self.stats.refused_steps == 0 {
+                eprintln!(
+                    "anyway-ntpd: refused: {} says it is {}, and this program was built on {}",
+                    self.name_of(u.system_peer),
+                    date((unix_s as f64 + o) as i64),
+                    date(BUILT_UNIX_S)
+                );
+            }
             self.stats.refused_steps += 1;
             return None;
         }
@@ -682,7 +748,14 @@ impl ClientCore {
             self.next_miss_s = Some(now_s + self.poll_s + ANSWER_TIMEOUT_S);
         }
         let mut made = now;
-        if applied.step_ns.is_some() {
+        if let Some(by) = applied.step_ns {
+            let after = (self.clock.unix_ns() / 1_000_000_000) as i64;
+            let who = self.name_of(u.system_peer);
+            let which = match self.cfg.steer {
+                Steer::System => "the system clock",
+                Steer::Virtual => "a virtual clock",
+            };
+            eprintln!("anyway-ntpd: {which}: {}", step_line(by, after, &who));
             self.stats.steps += 1;
             self.stepped_s = now_s;
             self.outstanding.clear();
@@ -744,7 +817,7 @@ mod tests {
     /// virtual one.
     fn core() -> ClientCore {
         let cfg = Config::parse(
-            "[client]\nsteer = \"system\"\n[[refclock]]\nreference_id = \"GNSS\"\ninterval_s = 1\n",
+            "[client]\nsteer = \"system\"\nbench_steer_system = true\n[[refclock]]\nreference_id = \"GNSS\"\ninterval_s = 1\n",
         )
         .unwrap();
         let clock = Box::new(VirtualClock::new(0.0));
@@ -1019,5 +1092,45 @@ mod tests {
         let next = c.peers.next_due_s().unwrap();
         c.peers.postpone(0, next);
         assert!(c.peers.next_due_s().unwrap() - next >= 32.0);
+    }
+
+    #[test]
+    fn a_time_before_the_build_is_refused_even_from_a_granted_reference_clock() {
+        let clock = VirtualClock::new(0.0);
+        let handle = clock.clone();
+        let cfg = core().cfg.clone();
+        let mut c = ClientCore::new(cfg, Box::new(clock), &[], -20, at(0.0)).unwrap();
+        c.grant(GNSS, 90.0, at(0.0), at(0.0)).unwrap();
+        // A receiver 1024 weeks behind, as after a week-number rollover.
+        let rollover = -1024.0 * 7.0 * 86_400.0;
+        for k in 1..=5 {
+            let t = f64::from(k);
+            c.pass(at(t));
+            let r = c.refclock_sample(GNSS, rollover, 1e-7, Leap::None, at(t), at(t));
+            assert!(matches!(r, Ok(None)), "{r:?}");
+        }
+        assert_eq!((c.stats.steps, c.stats.refused_steps), (0, 5));
+        assert_eq!(handle.offset_ns(), 0.0);
+    }
+
+    #[test]
+    fn a_large_step_is_loud_in_the_log() {
+        // From 1970-01-01 00:01:00 to 2026-12-22 12:00:00.
+        let after = 1_797_940_800;
+        let l = step_line((after - 60) * 1_000_000_000, after, "reference clock GNSS");
+        for part in [
+            "*** THE CLOCK WAS SET",
+            "+1797940740.000 s",
+            "(20809.5 days)",
+            "from 1970-01-01 00:01:00 UTC to 2026-12-22 12:00:00 UTC",
+            "by reference clock GNSS",
+        ] {
+            assert!(l.contains(part), "{part}: {l}");
+        }
+        let small = step_line(-300_000_000, after, "192.0.2.1:123");
+        assert!(
+            small.contains("-0.300000 s") && !small.contains("***"),
+            "{small}"
+        );
     }
 }

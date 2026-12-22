@@ -488,7 +488,11 @@ tenths of it or less on the others (question 4; the bench decides).
 
 ### Steering the system clock
 
-`steer = "system"` is for the bench only until the A-B-A runs. A review
+`steer = "system"` is for the bench only until bench run B2 has passed,
+and is refused unless `bench_steer_system = true` stands beside it. (B2:
+24 hours on a Raspberry Pi that nothing else relies on, against a card's
+clock kept by PTP: one step, at the start; the root distance stated never
+under the error measured.) A review
 of the whole client listed what had to be right first; this is how each
 is done.
 
@@ -502,7 +506,12 @@ is done.
   share outvote the reference.
 - **A first step of more than 1000 s** needs a reference clock or three
   servers that agree; `first_step_any = true` lifts that. It was the
-  default before, so that one lying server could set any date.
+  default before, so that one lying server could set any date. A granted
+  GNSS clock may do it alone: a Pi without a battery clock must be able
+  to start. The log then says so in capitals, with the size of the step
+  and both dates. A time before the program's own build (less a day) is
+  refused from anyone, which also catches a receiver whose week number
+  has rolled over.
 - **Newest samples go through selection too**, each with the distance of
   the sample alone. A server that was good and starts to lie is left out
   at its first sample; in the test it would have moved the clock by
@@ -562,7 +571,7 @@ tests stand a virtual clock in for it.
   update is offered to the server. Names are looked up on threads of their own.
 - `discipline`: the update goes to Stream's `SysSync` with
   `SysConfig::ntp` as a reading of `Method::Ntp`; a step resets every
-  source and the system (s11.2.3). A step to before 2026-12-01 is
+  source and the system (s11.2.3). A step to before the program was built is
   refused (RFC 8633 s5.2). The leap second is armed through
   `SystemClock::set_leap` when the system clock is steered.
 - `anyway-clock-discipline` comes from Anyway Base at a pinned
