@@ -15,9 +15,25 @@ dependencies = [
 name = "anyway-clock-core"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "anyway-stream-proto",
  "serde",
  "serde_json",
  "toml",
+]
+
+[[package]]
+name = "anyway-dns"
+version = "0.1.0-beta.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6a43d9c280d40e2cc592bcce7a48e59203f5154e38f08ba17edf3ad45fffb40"
+
+[[package]]
+name = "anyway-stream-proto"
+version = "0.1.0-beta.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6d9489545bbb51ab644ff2030dcfc3ea4f08fab12c4eeb9ef08c7fbddeb4ced9"
+dependencies = [
+ "anyway-dns",
 ]
 
 [[package]]

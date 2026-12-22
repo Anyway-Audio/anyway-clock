@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- The clockAccuracy table (IEEE 1588-2019 Table 5), the "unknown" values
+  of clockAccuracy and offsetScaledLogVariance, and the wording of an
+  accuracy (`quality::ACCURACY_TABLE`, `ACCURACY_UNKNOWN`,
+  `VARIANCE_UNKNOWN`, `accuracy_bound_ns`, `accuracy_text`) now come from
+  `anyway-stream-proto`, a crate of Anyway Base
+  (https://github.com/Anyway-Audio/anyway-base), where Anyway Stream's
+  clock takes them too: one copy for every Anyway clock. The names in
+  `anyway_clock_core::quality` and what they return are unchanged. This
+  is Anyway Clock's first dependency on another Anyway crate.
 - NTP for other machines (`[ntp]`): with `serve = true`, chrony answers
   the networks in `[ntp] allow` (IPv4 or IPv6 addresses or prefixes,
   checked; no host names, no prefix 0), rate-limited per client
