@@ -95,7 +95,11 @@ expect "A locked: class 6" 30 is_class 6
 same() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: got '$2', want '$3'"; fi; }
 # said NAME SECONDS TEXT: serve's journal of the last SECONDS has TEXT.
 said() {
-    if journalctl -b -q --no-pager -o cat -u anyway-clock --since "-${2}s" | grep -q "$3"; then ok "$1"; else
+    local text
+    # (Read whole first: with pipefail, a grep that stops at its first
+    # match fails the pipe.)
+    text="$(journalctl -b -q --no-pager -o cat -u anyway-clock --since "-${2}s")"
+    if printf '%s\n' "$text" | grep "$3" >/dev/null; then ok "$1"; else
         bad "$1: no '$3' in"
         journalctl -b -q --no-pager -o cat -u anyway-clock -u anyway-clock-failsafe --since "-${2}s" | tail -n 15 | sed 's/^/     | /'
     fi
