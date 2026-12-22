@@ -17,6 +17,7 @@ use anyway_ntp::packet::{Leap, Packet, ReferenceId};
 use anyway_ntpd::config::Config;
 use anyway_ntpd::control::{self, Made, OfferRequest, Request};
 use anyway_ntpd::daemon::{Daemon, Running};
+use anyway_ntpd::discipline::{SteeredClock, VirtualClock};
 
 static N: AtomicU32 = AtomicU32::new(0);
 
@@ -391,6 +392,35 @@ fn another_steerer_or_not_knowing_refuses_the_system_clock() {
     assert!(why.contains("chronyd (pid 12)"), "{why}");
     assert!(steer_refusal(&[], Some("/proc hides processes")).is_some());
     assert_eq!(steer_refusal(&[], None), None);
+}
+
+/// One that starts later has the clock: this one stops, and does not
+/// write to the clock again.
+#[test]
+fn another_steerer_that_starts_later_gets_the_clock() {
+    let cfg = Config::parse(&format!(
+        "control = {:?}\n[client]\nservers = [\"127.0.0.1:9\"]\n",
+        control_path()
+    ))
+    .unwrap();
+    let clock = VirtualClock::new(1_000.0);
+    let mut theirs = clock.clone();
+    let mut looks = 0;
+    let daemon = Daemon::bind_with_clock(&cfg, Some(Box::new(clock.clone())))
+        .unwrap()
+        .watching(Duration::from_millis(50), move || {
+            looks += 1;
+            if looks < 3 {
+                return Ok(Vec::new());
+            }
+            theirs.set_frequency_ppb(77_000.0)?;
+            Ok(vec![(12, "chronyd".into())])
+        });
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let t = Instant::now();
+    daemon.spawn().wait(&never);
+    assert!(t.elapsed() < Duration::from_secs(10));
+    assert_eq!(clock.frequency_ppb().unwrap(), 77_000.0);
 }
 
 /// The program itself, stopped as systemd stops it.

@@ -11,7 +11,8 @@
 #           /run/fake-pulse exists, under the real unit's confinement
 #   chronyd the real one with no control of the clock (-x) and a card
 #           that needs no hardware (refclock SHM, refid GNSS, noselect)
-# /src is the repo, /bin-src/anyway-clock the program.
+# /src is the repo, /bin-src/anyway-clock and /bin-src/anyway-ntpd the
+# programs.
 set -uo pipefail
 
 fails=0
@@ -290,6 +291,48 @@ same "L /bin/sh here" "$(readlink -f /bin/sh)" /usr/bin/dash
 sleep 12
 same "L no line from the guard in 10 healthy seconds" "$(journalctl -b -q --no-pager -u anyway-clock-failsafe -u anyway-clock-ntp-gate --since -10s | wc -l)" 0
 same "L nothing failed" "$(systemctl --failed --no-legend --plain | grep -c anyway)" 0
+
+# --- O. anyway-ntpd under its own unit and the steering drop-in. It must
+# see other users' processes, or it can never take the clock over; and it
+# must not take it over here, in a container, where it sees only these.
+# (Last: the drop-in's Conflicts= stops chronyd.)
+install -m 0755 /bin-src/anyway-ntpd /usr/local/bin/anyway-ntpd
+install -m 0644 /src/contrib/sysusers.d/anyway-ntpd.conf /etc/sysusers.d/anyway-ntpd.conf
+systemd-sysusers /etc/sysusers.d/anyway-ntpd.conf
+install -d /etc/anyway-ntpd
+install -m 0644 /src/contrib/systemd/anyway-ntpd.service /etc/systemd/system/anyway-ntpd.service
+ntpd_said() { journalctl -b -q --no-pager -o cat -u anyway-ntpd _SYSTEMD_INVOCATION_ID="$(systemctl show -p InvocationID --value anyway-ntpd)" | grep -F "$1" >/dev/null; }
+ntpd_expect() {
+    if within 15 ntpd_said "$2"; then ok "$1"; else
+        bad "$1: no '$2' in"
+        journalctl -b -q --no-pager -o cat -n 10 -u anyway-ntpd | sed 's/^/     | /'
+    fi
+}
+systemctl stop chrony
+printf 'listen = ["127.0.0.1:123"]\nallow = ["127.0.0.0/8"]\n' > /etc/anyway-ntpd/ntpd.toml
+systemctl daemon-reload
+systemctl start anyway-ntpd
+ntpd_expect "O serving only, under its unit" "answering on [127.0.0.1:123]"
+systemctl stop anyway-ntpd
+install -D -m 0644 /src/contrib/systemd/anyway-ntpd-steer.conf /etc/systemd/system/anyway-ntpd.service.d/steer.conf
+printf '[client]\nservers = ["127.0.0.1:9"]\nsteer = "system"\nbench_steer_system = true\n' > /etc/anyway-ntpd/ntpd.toml
+systemctl daemon-reload
+systemctl start anyway-ntpd
+ntpd_expect "O steering is refused in a container" "this is a container"
+systemctl stop anyway-ntpd
+# A program of root's with an NTP daemon's name.
+install -m 0755 "$(readlink -f /usr/bin/sleep)" /usr/local/bin/ntpd
+systemd-run --quiet --unit other-ntpd /usr/local/bin/ntpd 600
+systemctl start anyway-ntpd
+ntpd_expect "O another user's ntpd is seen under the drop-in" "ntpd (pid "
+systemctl stop anyway-ntpd
+# The same with the processes hidden, as anyway-ntpd.service alone has it:
+# shows that the step before tests the drop-in.
+dropin anyway-ntpd.service '[Service]\nProtectProc=invisible\n'
+systemctl daemon-reload
+systemctl start anyway-ntpd
+ntpd_expect "O and is not with ProtectProc=invisible" "may be there unseen"
+systemctl stop anyway-ntpd other-ntpd
 
 if [ "$fails" -ne 0 ]; then
     echo "test-units: $fails failed"

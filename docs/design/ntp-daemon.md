@@ -543,8 +543,12 @@ is done.
 - **The clock is taken over last**, when every socket is bound, and only
   if no other program steers it: chronyd, ntpd, timesyncd, phc2sys,
   `ptp4l -S`, `anyway phc sys`, `anyway ptp sys` or another
-  `anyway-ntpd` (Anyway Base's `steerers`). If `/proc` hides processes it
-  cannot know, and refuses. On SIGTERM or SIGINT the clock is left at the
+  `anyway-ntpd` that may set the clock (Anyway Base's `steerers`). If
+  `/proc` hides processes, or in a container, it cannot know, and
+  refuses. It looks again right after and once a minute: when another
+  has started, the daemon stops and leaves the clock as the other has set
+  it. The look is by name, so a renamed program is missed; the drop-in's
+  `Conflicts=` keeps the usual ones away as well. On SIGTERM or SIGINT the clock is left at the
   frequency learnt, without the part that was steering an offset out,
   or, with fewer than eight readings, at the one it had. A crash or
   SIGKILL leaves the last one set.
