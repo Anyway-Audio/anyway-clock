@@ -431,3 +431,31 @@ fn a_pool_wholly_dead_is_resolved_again() {
     let tries = lookups.iter().filter(|l| **l > died).count();
     assert!(tries < 30, "{tries} lookups");
 }
+
+/// One server a switch away: 30 µs there and back at best, and now and
+/// then a thread that wakes 20 µs late at each end, which shows in the
+/// delay and not as jitter. No update is without an offset.
+#[test]
+fn a_late_wakeup_on_a_quiet_lan_still_steers() {
+    let mut peers = Peers::new(PeersConfig::default(), -20).unwrap();
+    peers.add_server(addr(1), 0.0);
+    let (mut nonce, mut updates) = (1u64, 0);
+    for k in 0..60 {
+        let t = peers.next_due_s().unwrap();
+        for (id, _) in peers.due(t) {
+            nonce += 1;
+            let req = peers
+                .poll(id, t, Timestamp::from_bits(nonce * 0x9E37_79B9), ts(t))
+                .unwrap();
+            let way = if k % 3 == 0 { 15e-6 } else { 35e-6 };
+            let at = t + way;
+            let answer = reply(&req, ts(at), &state(1, at), ts(at)).unwrap();
+            peers.receive(id, &answer, ts(at + way), at + way);
+        }
+        if let Ok(u) = peers.update(t + 0.001, false) {
+            updates += 1;
+            assert!(u.steer_offset_s.is_some(), "{u:?}");
+        }
+    }
+    assert!(updates > 40, "{updates}");
+}

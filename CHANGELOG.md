@@ -63,7 +63,8 @@
   go silent or keep being falsetickers, leap seconds only on the last
   day of a month, and the clock steered through Anyway Base's
   `anyway-clock-discipline` (pinned to a commit until it is released). It steers a
-  virtual clock only, for now.
+  virtual clock only, for now. All sources are asked on one grid of time,
+  and only samples of the round itself steer.
   `sources` and `tracking` queries; reference clock samples and grants
   over the control socket. Two departures from RFC 5905 are on by
   default, each with a setting for the RFC's rule (`steer_on`,

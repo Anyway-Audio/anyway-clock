@@ -132,8 +132,11 @@ struct Scenario {
     /// The last server's clock is this far ahead, s.
     last_skew_s: f64,
     start_s: f64,
+    /// The local clock's own frequency error.
+    natural: f64,
 }
 
+#[derive(Debug)]
 struct Figures {
     rms_s: f64,
     peak_s: f64,
@@ -180,7 +183,7 @@ fn run(sc: &Scenario, seed: u64, how: Loop) -> Figures {
     let mut clock = SimClock {
         t: 0.0,
         err_s: sc.start_s,
-        natural: 15e-6,
+        natural: sc.natural,
         set_ppb: 0.0,
         steps: Vec::new(),
     };
@@ -255,7 +258,9 @@ fn run(sc: &Scenario, seed: u64, how: Loop) -> Figures {
             let back = at + 0.00002 + up;
             clock.advance(back, &mut rng, 3e-9);
             peers.receive(id, &answer, ntp(clock.local_s()), back);
-            if peers.ready(back) {
+            // The daemon asks all of a round at once, so it has no update
+            // before the last answer, except under the RFC's rule alone.
+            if config.steer_on == (SteerOn::Filter { paced: false }) && peers.ready(back) {
                 take_update!();
             }
         }
@@ -277,8 +282,9 @@ fn run(sc: &Scenario, seed: u64, how: Loop) -> Figures {
                 peak = peak.max(clock.err_s.abs());
                 // The root distance served, grown at PHI since the update,
                 // must cover the true error at every moment.
+                // (Before the first update nothing is served.)
                 let covers = served
-                    .is_some_and(|(at, d)| clock.err_s.abs() <= d + anyway_ntp::PHI * (s - at));
+                    .is_none_or(|(at, d)| clock.err_s.abs() <= d + anyway_ntp::PHI * (s - at));
                 untruthful += usize::from(!covers);
             }
             s += 1.0;
@@ -314,7 +320,8 @@ fn check(sc: &Scenario) {
             f.untruthful,
             f.final_polls
         );
-        assert_eq!(f.steps, 1, "{}: one step at the start", sc.name);
+        let steps = usize::from(sc.start_s > 0.125);
+        assert_eq!(f.steps, steps, "{}: a step at the start only", sc.name);
         assert_eq!(f.late_steps, 0);
         assert_eq!(
             f.untruthful, 0,
@@ -345,12 +352,13 @@ fn lan() -> Scenario {
         },
         duration_s: 2.0 * 86_400.0,
         warmup_s: 6.0 * 3600.0,
-        rms_max_s: 600e-6,
-        peak_max_s: 4e-3,
+        rms_max_s: 0.15e-3,
+        peak_max_s: 1e-3,
         expect_maxpoll: true,
         polls: (6, 10),
         last_skew_s: 0.0,
         start_s: 0.4,
+        natural: 15e-6,
     }
 }
 
@@ -371,18 +379,44 @@ fn internet() -> Scenario {
         },
         duration_s: 2.0 * 86_400.0,
         warmup_s: 6.0 * 3600.0,
-        rms_max_s: 1.5e-3,
-        peak_max_s: 6e-3,
+        rms_max_s: 0.6e-3,
+        peak_max_s: 2.5e-3,
         expect_maxpoll: false,
         polls: (6, 10),
         last_skew_s: 0.0,
         start_s: 0.4,
+        natural: 15e-6,
     }
 }
 
 #[test]
 fn four_internet_servers() {
     check(&internet());
+}
+
+/// Public pool servers as two runs on a Raspberry Pi saw them (2026-12-22):
+/// root delays of 16 to 54 ms, and from one update to the next the
+/// survivors' newest samples scattered by milliseconds.
+fn pool() -> Scenario {
+    Scenario {
+        name: "public pool, 4 servers",
+        servers: 4,
+        path: Path {
+            base_s: 0.012,
+            asym_s: 0.0,
+            pdv_s: 0.005,
+            loss: 0.01,
+        },
+        duration_s: 2.0 * 86_400.0,
+        warmup_s: 6.0 * 3600.0,
+        rms_max_s: 1e-3,
+        peak_max_s: 4e-3,
+        expect_maxpoll: false,
+        polls: (6, 8),
+        last_skew_s: 0.0,
+        start_s: 0.004,
+        natural: 15e-6,
+    }
 }
 
 fn one_false() -> Scenario {
@@ -397,12 +431,13 @@ fn one_false() -> Scenario {
         },
         duration_s: 3600.0,
         warmup_s: 900.0,
-        rms_max_s: 300e-6,
-        peak_max_s: 1e-3,
+        rms_max_s: 0.15e-3,
+        peak_max_s: 0.6e-3,
         expect_maxpoll: false,
         polls: (4, 4),
         last_skew_s: 0.100,
         start_s: 0.3,
+        natural: 15e-6,
     }
 }
 
@@ -441,7 +476,7 @@ fn line(sc: &Scenario, how: Loop, label: &str) {
 #[test]
 #[ignore = "a table for the design document"]
 fn the_departures_from_rfc_5905_compared() {
-    for sc in [lan(), internet(), one_false()] {
+    for sc in [lan(), internet(), pool(), one_false()] {
         for servo in [ServoKind::Kalman, ServoKind::Pi] {
             for (steer_on, refresh, told) in [
                 (SteerOn::Newest, true, 1.0),
@@ -476,7 +511,7 @@ fn the_departures_from_rfc_5905_compared() {
 #[test]
 #[ignore = "a table for the design document"]
 fn the_servos_by_poll_interval() {
-    for base in [lan(), internet()] {
+    for base in [lan(), internet(), pool()] {
         for polls in (4..=10).map(|p| (p, p)).chain((8..=10).map(|p| (6, p))) {
             for servo in [ServoKind::Kalman, ServoKind::Pi] {
                 let sc = Scenario { polls, ..base };
@@ -488,4 +523,39 @@ fn the_servos_by_poll_interval() {
             }
         }
     }
+}
+
+/// The first hour, which the runs above leave out as warm-up, from the
+/// sixth minute on, with a crystal 15 ppm and one 100 ppm off. (On the
+/// bench a client on public servers went astray here: the servo threw
+/// their noisy readings out.)
+#[test]
+fn the_first_hour_on_every_path() {
+    for (base, rms_max_s, peak_max_s) in [
+        (lan(), 0.2e-3, 1.5e-3),
+        (internet(), 1e-3, 4e-3),
+        (pool(), 3e-3, 8e-3),
+        (one_false(), 0.2e-3, 1e-3),
+    ] {
+        for natural in [15e-6, -100e-6] {
+            let sc = Scenario {
+                natural,
+                start_s: 0.004,
+                warmup_s: 360.0,
+                duration_s: 3600.0,
+                ..base
+            };
+            for seed in 1..=10 {
+                let f = run(&sc, seed, Loop::default());
+                let what = format!("{} seed {seed}, {natural}: {f:?}", sc.name);
+                assert!(f.rms_s < rms_max_s && f.peak_s < peak_max_s, "{what}");
+                assert_eq!((f.untruthful, f.steps), (0, 0), "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn four_public_pool_servers() {
+    check(&pool());
 }
