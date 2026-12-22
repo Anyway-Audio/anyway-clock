@@ -197,9 +197,10 @@ impl Discipline {
     pub fn new(servo: ServoKind, poll_s: f64, freq_ppb: f64) -> Self {
         Discipline {
             sync: SysSync::new(
-                SysConfig {
-                    servo,
-                    ..SysConfig::ntp(poll_s)
+                {
+                    let mut c = SysConfig::ntp(poll_s);
+                    c.servo = servo;
+                    c
                 },
                 freq_ppb,
             ),
@@ -247,6 +248,9 @@ impl Discipline {
                     clock.set_frequency_ppb(f)?;
                     applied.freq_ppb = f;
                 }
+                other => {
+                    return Err(io::Error::other(format!("an unknown action: {other:?}")));
+                }
             }
         }
         if leap != self.leap {
@@ -254,6 +258,12 @@ impl Discipline {
             self.leap = leap;
         }
         Ok(applied)
+    }
+
+    /// The clock was set by someone else, or the machine slept: the next
+    /// decision is a first one again; the frequency learnt is kept.
+    pub fn restart(&mut self) {
+        self.sync.restart();
     }
 
     /// No update could be made at `now_s` (seconds counter): holdover

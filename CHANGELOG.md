@@ -24,7 +24,8 @@
   (chrony's documented `ratelimit` options), with kernel receive
   timestamps, from a state its maker offers over a local control socket
   as a lease that runs out to LI 3, stratum 0, INIT; root dispersion grows
-  with the offer's age. `serverstats`, `clients` and `state` queries as
+  with the offer's age. An offer ends at once when the system clock is
+  stepped or the machine suspended. `serverstats`, `clients` and `state` queries as
   JSON. The `[ntp] allow` check now uses `anyway-ntp`'s network parser
   (same rules and messages).
 - NTP for other machines (`[ntp]`): with `serve = true`, chrony answers

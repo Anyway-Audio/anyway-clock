@@ -8,19 +8,27 @@
 //!
 //! When the kernel gives no stamp for a datagram, the system clock is read
 //! instead, and the datagram is counted as stamped in user space.
+//!
+//! It also tells which of the machine's addresses each datagram was sent
+//! to (`IP_PKTINFO`, ip(7); `IPV6_RECVPKTINFO`, ipv6(7)), so that an
+//! answer from a wildcard socket leaves from the address asked: a client
+//! drops an answer from any other. An IPv6 socket is IPv6 only
+//! (`IPV6_V6ONLY`), so `0.0.0.0:123` and `[::]:123` can both be bound,
+//! whatever `net.ipv6.bindv6only` says.
 
 use std::io;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::time::Duration;
 
 use anyway_ntp::time::Timestamp;
 use nix::cmsg_space;
+use nix::libc::{in_pktinfo, in6_pktinfo};
 use nix::sys::socket::{
-    ControlMessageOwned, MsgFlags, SockaddrLike, SockaddrStorage, recvmsg, setsockopt, sockopt,
+    AddressFamily, ControlMessage, ControlMessageOwned, MsgFlags, SockFlag, SockType, SockaddrLike,
+    SockaddrStorage, bind, recvmsg, sendmsg, setsockopt, socket, sockopt,
 };
 use nix::sys::time::TimeSpec;
-
 /// One datagram received.
 #[derive(Clone, Copy, Debug)]
 pub struct Received {
@@ -28,6 +36,9 @@ pub struct Received {
     pub len: usize,
     /// Who sent it.
     pub from: SocketAddr,
+    /// Which of this machine's addresses it was sent to, when the kernel
+    /// says and it is one address (not a broadcast or multicast one).
+    pub to: Option<IpAddr>,
     /// When it arrived.
     pub at: Timestamp,
     /// True when `at` is the kernel's stamp.
@@ -47,8 +58,21 @@ impl StampedSocket {
     /// Binds `addr` and asks for kernel receive timestamps. `poll` bounds
     /// each wait, so the caller can look at a stop flag.
     pub fn bind(addr: SocketAddr, poll: Duration) -> io::Result<Self> {
-        let socket = UdpSocket::bind(addr)?;
-        setsockopt(&socket, sockopt::ReceiveTimestampns, &true).map_err(io::Error::from)?;
+        let family = if addr.is_ipv4() {
+            AddressFamily::Inet
+        } else {
+            AddressFamily::Inet6
+        };
+        let fd = socket(family, SockType::Datagram, SockFlag::SOCK_CLOEXEC, None)?;
+        if addr.is_ipv4() {
+            setsockopt(&fd, sockopt::Ipv4PacketInfo, &true)?;
+        } else {
+            setsockopt(&fd, sockopt::Ipv6V6Only, &true)?;
+            setsockopt(&fd, sockopt::Ipv6RecvPacketInfo, &true)?;
+        }
+        setsockopt(&fd, sockopt::ReceiveTimestampns, &true)?;
+        bind(fd.as_raw_fd(), &SockaddrStorage::from(addr))?;
+        let socket = UdpSocket::from(fd);
         socket.set_read_timeout(Some(poll))?;
         Ok(StampedSocket { socket })
     }
@@ -60,7 +84,7 @@ impl StampedSocket {
 
     /// Waits for one datagram; `Ok(None)` when the wait ran out.
     pub fn recv(&self, buf: &mut [u8]) -> io::Result<Option<Received>> {
-        let mut cmsg = cmsg_space!(TimeSpec);
+        let mut cmsg = cmsg_space!(TimeSpec, in_pktinfo, in6_pktinfo);
         let mut iov = [io::IoSliceMut::new(buf)];
         let msg = match recvmsg::<SockaddrStorage>(
             self.socket.as_raw_fd(),
@@ -73,10 +97,22 @@ impl StampedSocket {
             Err(e) => return Err(io::Error::from(e)),
         };
         let mut kernel = None;
+        let mut to = None;
         if let Ok(cmsgs) = msg.cmsgs() {
             for c in cmsgs {
-                if let ControlMessageOwned::ScmTimestampns(ts) = c {
-                    kernel = Some(Timestamp::from_unix_ns(timespec_ns(&ts)));
+                match c {
+                    ControlMessageOwned::ScmTimestampns(ts) => {
+                        kernel = Some(Timestamp::from_unix_ns(timespec_ns(&ts)));
+                    }
+                    // ipi_spec_dst: the local address, also for a
+                    // broadcast (ip(7)).
+                    ControlMessageOwned::Ipv4PacketInfo(i) => {
+                        to = Some(IpAddr::from(i.ipi_spec_dst.s_addr.to_ne_bytes()));
+                    }
+                    ControlMessageOwned::Ipv6PacketInfo(i) => {
+                        to = Some(IpAddr::from(i.ipi6_addr.s6_addr));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -95,9 +131,48 @@ impl StampedSocket {
         Ok(Some(Received {
             len: msg.bytes,
             from,
+            to: to.filter(|a| !a.is_multicast() && !a.is_unspecified()),
             at: kernel.unwrap_or_else(Timestamp::now),
             kernel: kernel.is_some(),
         }))
+    }
+
+    /// Answers `r` with `bytes`, from the address it was sent to.
+    pub fn reply(&self, bytes: &[u8], r: &Received) -> io::Result<usize> {
+        let iov = [io::IoSlice::new(bytes)];
+        let peer = SockaddrStorage::from(r.from);
+        // The interface is left to routing (0), except that a link-local
+        // peer's own address carries it (its scope).
+        let (v4, v6);
+        let control = match r.to {
+            Some(IpAddr::V4(a)) => {
+                v4 = in_pktinfo {
+                    ipi_ifindex: 0,
+                    ipi_spec_dst: nix::libc::in_addr {
+                        s_addr: u32::from_ne_bytes(a.octets()),
+                    },
+                    ipi_addr: nix::libc::in_addr { s_addr: 0 },
+                };
+                Some(ControlMessage::Ipv4PacketInfo(&v4))
+            }
+            Some(IpAddr::V6(a)) => {
+                v6 = in6_pktinfo {
+                    ipi6_addr: nix::libc::in6_addr {
+                        s6_addr: a.octets(),
+                    },
+                    ipi6_ifindex: 0,
+                };
+                Some(ControlMessage::Ipv6PacketInfo(&v6))
+            }
+            None => None,
+        };
+        Ok(sendmsg(
+            self.socket.as_raw_fd(),
+            &iov,
+            control.as_slice(),
+            MsgFlags::empty(),
+            Some(&peer),
+        )?)
     }
 
     /// Sends `bytes` to `to`.
@@ -122,6 +197,7 @@ mod tests {
         let after = Timestamp::now();
         assert_eq!(r.len, 4);
         assert_eq!(r.from, tx.local_addr().unwrap());
+        assert_eq!(r.to, Some(s.local_addr().unwrap().ip()));
         assert!(r.kernel, "Linux stamps loopback datagrams");
         assert!(r.at.since(before).0 >= 0 && after.since(r.at).0 >= 0);
     }

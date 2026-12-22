@@ -3,15 +3,15 @@
 
 //! The stateless answer to a client request (RFC 5905 section 9.2, FXMIT;
 //! the reply of section 14, Figure 31), and the Kiss-o'-Death answer
-//! (section 7.4). No I/O, no access control and no rate limit yet: those
-//! come with the daemon (the design's phase 2), in front of these.
+//! (section 7.4). No I/O; the access control and the rate limit in front
+//! of these are [`crate::service`]'s.
 //!
 //! Extension fields of a request are never copied into the answer (RFC
 //! 7822 section 4).
 
 use crate::packet::{Header, Leap, Mode, Packet, ReferenceId};
 use crate::time::{Short, Timestamp};
-use crate::{MAXSTRAT, VERSION};
+use crate::{MAXDISP, MAXSTRAT, VERSION};
 
 /// What the server says about its own clock in every answer (the system
 /// variables of RFC 5905 section 11.1 that go into Figure 31).
@@ -49,12 +49,35 @@ impl ServerState {
         reference_id: ReferenceId(*b"INIT"),
         reference_time: Timestamp::ZERO,
     };
+
+    /// This state, or [`ServerState::UNSYNCHRONISED`] (its precision kept)
+    /// when it is not one to be synchronised to: a stratum of 0 or of
+    /// MAXSTRAT or more, an unknown leap indicator, or a root distance
+    /// (half the root delay plus the root dispersion) of MAXDISP or more
+    /// (RFC 5905 sections 7.2 and 7.3) or not a number. So "not
+    /// synchronised" goes out in one form only, never as a good leap
+    /// indicator and reference ID beside stratum 0.
+    pub fn or_unsynchronised(self) -> ServerState {
+        let distance = self.root_delay_s / 2.0 + self.root_dispersion_s;
+        let good = (1..MAXSTRAT).contains(&self.stratum)
+            && self.leap != Leap::Unknown
+            && distance < MAXDISP;
+        if good {
+            self
+        } else {
+            ServerState {
+                precision: self.precision,
+                ..ServerState::UNSYNCHRONISED
+            }
+        }
+    }
 }
 
 /// The answer to `request`, which arrived at `received` (T2, the server's
 /// clock), to leave at `transmit` (T3). `None` unless the request is a
 /// client request (mode 3). The version is the request's (Figure 31), so
-/// an NTPv3 client gets a v3 answer.
+/// an NTPv3 client gets a v3 answer. The state goes through
+/// [`ServerState::or_unsynchronised`].
 pub fn reply(
     request: &Packet,
     received: Timestamp,
@@ -65,6 +88,7 @@ pub fn reply(
     if r.mode != Mode::Client {
         return None;
     }
+    let state = state.or_unsynchronised();
     let mut h = Header::new(r.version, Mode::Server);
     h.leap = state.leap;
     h.stratum = if state.stratum >= MAXSTRAT {
@@ -184,6 +208,28 @@ mod tests {
         assert_eq!(a.header.leap, Leap::Unknown);
         assert_eq!(a.header.stratum, 0);
         assert_eq!(a.header.kiss_code().unwrap().ascii(), Some("INIT"));
+    }
+
+    #[test]
+    fn every_unusable_state_goes_out_as_init() {
+        for edit in [
+            |s: &mut ServerState| s.stratum = 16,
+            |s: &mut ServerState| s.stratum = 255,
+            |s: &mut ServerState| s.stratum = 0,
+            |s: &mut ServerState| s.leap = Leap::Unknown,
+            |s: &mut ServerState| s.root_dispersion_s = 16.0,
+            |s: &mut ServerState| s.root_delay_s = 40.0,
+            |s: &mut ServerState| s.root_dispersion_s = f64::NAN,
+        ] {
+            let mut s = state();
+            edit(&mut s);
+            let h = reply(&request(4), Timestamp::ZERO, &s, Timestamp::ZERO)
+                .unwrap()
+                .header;
+            assert_eq!((h.leap, h.stratum), (Leap::Unknown, 0), "{s:?}");
+            assert_eq!(h.reference_id, ReferenceId(*b"INIT"));
+            assert!(h.reference_time.is_zero());
+        }
     }
 
     #[test]

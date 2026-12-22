@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyway_ntpd::config::{Config, DEFAULT_CONTROL};
-use anyway_ntpd::control::{self, Request};
+use anyway_ntpd::control::{self, Made, OfferRequest, Request};
 use anyway_ntpd::daemon::Daemon;
 
 const USAGE: &str = "\
@@ -23,6 +23,11 @@ Usage:
   anyway-ntpd serverstats|clients|state|sources|tracking [--control PATH]
       Ask the running daemon; prints JSON. Default control socket:
       /run/anyway-ntpd/control.
+  anyway-ntpd offer --refid ID --stratum N --root-dispersion S [--control PATH]
+      For the bench: offer the system clock's state once, as of now, for
+      90 s. The figures are the caller's to answer for.
+  anyway-ntpd withdraw [--control PATH]
+      Not synchronised from now.
   anyway-ntpd version
 ";
 
@@ -30,6 +35,26 @@ fn value(args: &[String], flag: &str) -> Option<String> {
     args.iter()
         .position(|a| a == flag)
         .and_then(|i| args.get(i + 1).cloned())
+}
+
+fn offer(args: &[String]) -> Result<OfferRequest, String> {
+    let need = |flag: &str| value(args, flag).ok_or(format!("{flag} is needed"));
+    Ok(OfferRequest {
+        made: Made::now().map_err(|e| e.to_string())?,
+        leap: "none".into(),
+        stratum: need("--stratum")?
+            .parse()
+            .map_err(|e| format!("--stratum: {e}"))?,
+        precision: anyway_ntp::net::measure_precision(),
+        root_delay_s: 0.0,
+        root_dispersion_s: need("--root-dispersion")?
+            .parse()
+            .map_err(|e| format!("--root-dispersion: {e}"))?,
+        reference_id: need("--refid")?,
+        reference_age_s: 0.0,
+        dispersion_rate: anyway_ntp::PHI,
+        valid_for_s: anyway_ntp::service::MAX_OFFER_S,
+    })
 }
 
 fn main() -> ExitCode {
@@ -60,7 +85,10 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Some(cmd @ ("serverstats" | "clients" | "state" | "sources" | "tracking")) => {
+        Some(
+            cmd @ ("serverstats" | "clients" | "state" | "sources" | "tracking" | "offer"
+            | "withdraw"),
+        ) => {
             let path =
                 PathBuf::from(value(&args, "--control").unwrap_or_else(|| DEFAULT_CONTROL.into()));
             let req = match cmd {
@@ -68,6 +96,14 @@ fn main() -> ExitCode {
                 "clients" => Request::Clients,
                 "sources" => Request::Sources,
                 "tracking" => Request::Tracking,
+                "withdraw" => Request::Withdraw,
+                "offer" => match offer(&args) {
+                    Ok(o) => Request::Offer(o),
+                    Err(e) => {
+                        eprintln!("anyway-ntpd: offer: {e}");
+                        return ExitCode::from(2);
+                    }
+                },
                 _ => Request::State,
             };
             match control::ask(&path, &req) {

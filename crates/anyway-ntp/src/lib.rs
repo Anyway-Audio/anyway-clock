@@ -56,6 +56,7 @@
 pub mod access;
 pub mod client;
 pub mod filter;
+pub mod leap;
 pub mod net;
 pub mod onwire;
 pub mod packet;

@@ -39,9 +39,16 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps
+      # Some of anyway-ntpd's tests need a network namespace of their own
+      # (wildcard addresses, never on the runner's network); the runner's
+      # AppArmor refuses unprivileged ones unless told.
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       # The tests read recorded pmc, chronyc, gpsd and journal output; gpsd
       # and the metrics listener are tried on loopback. No ptp4l runs.
       - name: Tests
+        env:
+          ANYWAY_NETNS: require
         run: cargo test --workspace --locked --no-fail-fast
 
   # The library and the program for a Raspberry Pi (64-bit ARM): checked,
@@ -222,3 +229,20 @@ jobs:
       - name: This workspace
         run: cargo deny --locked check
 
+  # cargo-fuzz targets for anyway-ntpd's parsers of outside input (fuzz/):
+  # built, and run 30 s each. No socket is opened.
+  fuzz:
+    name: Fuzz (NTP parsers)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Nightly toolchain and cargo-fuzz
+        run: |
+          rustup toolchain install nightly-2026-12-01 --profile minimal
+          cargo install cargo-fuzz --version 0.13.2 --locked
+      - name: Run each target
+        working-directory: fuzz
+        run: |
+          for t in ntp_packet control; do
+            cargo +nightly-2026-12-01 fuzz run "$t" -- -max_total_time=30
+          done

@@ -23,8 +23,8 @@ dependencies = [
 
 [[package]]
 name = "anyway-clock-discipline"
-version = "0.1.0-beta.7"
-source = "git+https://github.com/Anyway-Audio/anyway-stream?rev=d3ee471300836508364317648526f41a78fe4fff#d3ee471300836508364317648526f41a78fe4fff"
+version = "0.1.0-beta.8"
+source = "git+https://github.com/Anyway-Audio/anyway-base?rev=c91ce8a00cdbc508db8a8567a7a4d62d874dcab2#c91ce8a00cdbc508db8a8567a7a4d62d874dcab2"
 dependencies = [
  "anyway-ptp-servo",
  "libc",
@@ -53,8 +53,8 @@ dependencies = [
 
 [[package]]
 name = "anyway-ptp-servo"
-version = "0.1.0-beta.7"
-source = "git+https://github.com/Anyway-Audio/anyway-stream?rev=d3ee471300836508364317648526f41a78fe4fff#d3ee471300836508364317648526f41a78fe4fff"
+version = "0.1.0-beta.8"
+source = "git+https://github.com/Anyway-Audio/anyway-base?rev=c91ce8a00cdbc508db8a8567a7a4d62d874dcab2#c91ce8a00cdbc508db8a8567a7a4d62d874dcab2"
 
 [[package]]
 name = "autocfg"

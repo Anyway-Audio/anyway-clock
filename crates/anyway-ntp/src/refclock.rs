@@ -102,6 +102,12 @@ impl Refclock {
         self.filter.add(offset_s, 0.0, 0.0, now_s)
     }
 
+    /// The local clock was stepped: the samples say nothing any more.
+    pub fn reset(&mut self) {
+        self.filter.clear();
+        self.last_s = None;
+    }
+
     /// Lets it be a candidate until `until_s` (a gated clock).
     pub fn grant(&mut self, until_s: f64) {
         self.grant_until_s = Some(until_s);

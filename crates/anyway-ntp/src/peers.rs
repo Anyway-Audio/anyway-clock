@@ -364,6 +364,23 @@ impl Peers {
         }
     }
 
+    /// Revokes every grant (the machine was suspended, say).
+    pub fn revoke_all(&mut self) {
+        for e in self.entries.iter_mut().flatten() {
+            if let Kind::Ref(r) = &mut e.kind {
+                r.revoke();
+            }
+        }
+    }
+
+    /// The settings of reference clock `id`.
+    pub fn refclock_config(&self, id: usize) -> Option<RefclockConfig> {
+        match &self.entries.get(id)?.as_ref()?.kind {
+            Kind::Ref(r) => Some(r.config()),
+            Kind::Net(_) => None,
+        }
+    }
+
     /// The id of the reference clock serving as `reference_id`.
     pub fn refclock_id(&self, reference_id: ReferenceId) -> Option<usize> {
         self.entries.iter().position(|e| {
@@ -543,6 +560,11 @@ impl Peers {
     /// (RFC 5905 section 11.2.3).
     pub fn after_step(&mut self) {
         self.each_net(Source::reset);
+        for e in self.entries.iter_mut().flatten() {
+            if let Kind::Ref(r) = &mut e.kind {
+                r.reset();
+            }
+        }
         self.system.reset();
         self.steady = 0;
         self.last = None;

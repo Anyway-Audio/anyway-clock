@@ -16,7 +16,7 @@ use anyway_ntp::client::Reject;
 use anyway_ntp::net::{self, QueryError, QueryOptions};
 use anyway_ntp::packet::ReferenceId;
 use anyway_ntpd::config::Config;
-use anyway_ntpd::control::{self, OfferRequest, Request};
+use anyway_ntpd::control::{self, Made, OfferRequest, Request};
 use anyway_ntpd::daemon::{Daemon, Running};
 use serde_json::Value;
 
@@ -73,6 +73,7 @@ fn opts() -> QueryOptions {
 
 fn locked(valid_for_s: f64) -> Request {
     Request::Offer(OfferRequest {
+        made: Made::now().unwrap(),
         leap: "none".into(),
         stratum: 1,
         precision: -24,
@@ -100,7 +101,11 @@ fn not_synchronised_until_offered_then_stratum_1_then_the_lease_runs_out() {
     let r = net::query(addr, opts()).unwrap();
     assert_eq!(r.stratum, 1);
     assert_eq!(r.reference_id, ReferenceId(*b"GNSS"));
-    assert!(r.measurement.offset_s.abs() < 1e-3, "{r:?}");
+    let m = r.measurement;
+    assert!(
+        m.offset_s.abs() <= m.delay_s / 2.0 + m.dispersion_s + 1e-6,
+        "{r:?}"
+    );
     assert!(r.root_dispersion_s >= 1e-6);
     // The reference time is half a second before the offer.
     let age = r.timestamps.t3.since(r.reference_time).to_seconds();

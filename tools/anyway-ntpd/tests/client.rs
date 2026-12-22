@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyway_ntpd::config::Config;
-use anyway_ntpd::control::{self, Grant, OfferRequest, RefclockSample, Request};
+use anyway_ntpd::control::{self, Grant, Made, OfferRequest, RefclockSample, Request};
 use anyway_ntpd::daemon::{Daemon, Running};
 use anyway_ntpd::discipline::VirtualClock;
 use serde_json::Value;
@@ -68,6 +68,7 @@ fn server() -> Up {
         None,
     );
     let ok = s.ask(&Request::Offer(OfferRequest {
+        made: Made::now().unwrap(),
         leap: "none".into(),
         stratum: 1,
         precision: -24,
@@ -76,7 +77,7 @@ fn server() -> Up {
         reference_id: "GNSS".into(),
         reference_age_s: 0.5,
         dispersion_rate: 15e-6,
-        valid_for_s: 600.0,
+        valid_for_s: 90.0,
     }));
     assert_eq!(ok["ok"], true, "{ok}");
     s
@@ -107,7 +108,7 @@ fn a_client_follows_two_loopback_servers_and_steps_once() {
     // The burst (8 requests, 2 s apart) gives the first update, the next
     // polls (16 s) the next; the servo decides on its third reading.
     assert!(
-        wait_for(Duration::from_secs(90), || clock
+        wait_for(Duration::from_secs(80), || clock
             .0
             .lock()
             .unwrap()
@@ -156,6 +157,7 @@ fn a_gated_reference_clock_counts_only_while_granted() {
     );
     let sample = |c: &Up| {
         c.ask(&Request::Refclock(RefclockSample {
+            made: Made::now().unwrap(),
             reference_id: "GNSS".into(),
             offset_s: 0.000_2,
             error_s: 1e-7,
@@ -169,6 +171,7 @@ fn a_gated_reference_clock_counts_only_while_granted() {
     let t = c.ask(&Request::Tracking);
     assert!(t["last"].is_null(), "not granted: {t}");
     let g = c.ask(&Request::Grant(Grant {
+        made: Made::now().unwrap(),
         reference_id: "GNSS".into(),
         for_s: 90.0,
     }));
@@ -183,6 +186,7 @@ fn a_gated_reference_clock_counts_only_while_granted() {
     // Revoked: no further update.
     let n = t["updates"].as_u64().unwrap();
     c.ask(&Request::Grant(Grant {
+        made: Made::now().unwrap(),
         reference_id: "GNSS".into(),
         for_s: 0.0,
     }));
@@ -192,6 +196,7 @@ fn a_gated_reference_clock_counts_only_while_granted() {
     assert_eq!(c.ask(&Request::Tracking)["updates"].as_u64().unwrap(), n);
     // Unknown names and bad values are refused.
     let bad = c.ask(&Request::Refclock(RefclockSample {
+        made: Made::now().unwrap(),
         reference_id: "PPS".into(),
         offset_s: 0.0,
         error_s: 0.0,
@@ -199,6 +204,7 @@ fn a_gated_reference_clock_counts_only_while_granted() {
     }));
     assert_eq!(bad["ok"], false);
     let bad = c.ask(&Request::Grant(Grant {
+        made: Made::now().unwrap(),
         reference_id: "GNSS".into(),
         for_s: 1e9,
     }));
