@@ -43,7 +43,10 @@ wildcards = "deny"
 allow-wildcard-paths = true
 
 [sources]
-# crates.io only.
+# crates.io, and Anyway Stream's repository for anyway-clock-discipline
+# (the shared system-clock discipline) until that crate is on crates.io;
+# pinned to a commit in tools/anyway-ntpd/Cargo.toml.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/Anyway-Audio/anyway-base"]

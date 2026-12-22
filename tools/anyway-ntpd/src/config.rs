@@ -16,7 +16,34 @@
 //! burst = 8
 //! leak = 2
 //! kod = 0
+//!
+//! # The client (phase 3 and 4): optional. Without it the daemon only
+//! # serves what is offered on the control socket.
+//! [client]
+//! servers = ["192.0.2.1", "ntp.example.com:123"]
+//! pools = ["pool.example.com"]
+//! pool_sources = 4
+//! minpoll = 6
+//! maxpoll = 10
+//! min_sources = 1
+//! servo = "kalman"        # or "pi"
+//! steer = "virtual"       # "system" is refused for now
+//! first_step_any = true   # the first step may pass 1000 s (no RTC)
+//! # Two departures from RFC 5905, on by default; the other value is the
+//! # RFC's own rule (docs/design/ntp-daemon.md, "Departures").
+//! steer_on = "newest"     # or "filter" (section 11.2.3; to compare: the
+//!                         # servo is not tuned for it)
+//! refresh_dispersion = true   # false: section 10 to the letter
+//!
+//! [[refclock]]
+//! reference_id = "GNSS"
+//! kind = "time"           # or "pps"
+//! interval_s = 1
+//! precision = -20
+//! gated = true            # a candidate only while granted
 //! ```
+//!
+//! `listen` may be empty only with a `[client]`.
 //!
 //! An IPv6 address is IPv6 only: list `0.0.0.0:123` too for IPv4. Unknown
 //! keys are refused, so a misspelt one is not silently ignored.
@@ -24,8 +51,13 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use anyway_clock_discipline::ServoKind;
 use anyway_ntp::access::AllowList;
+use anyway_ntp::packet::ReferenceId;
+use anyway_ntp::peers::SteerOn;
 use anyway_ntp::ratelimit::RateLimit;
+use anyway_ntp::refclock::{RefclockConfig, RefclockKind};
+use anyway_ntp::source::SourceConfig;
 use serde::Deserialize;
 
 /// The control socket's default path.
@@ -34,6 +66,7 @@ pub const DEFAULT_CONTROL: &str = "/run/anyway-ntpd/control";
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
+    #[serde(default)]
     listen: Vec<String>,
     #[serde(default)]
     allow: Vec<String>,
@@ -41,6 +74,74 @@ struct File {
     control_mode: Option<u32>,
     clients: Option<usize>,
     ratelimit: Option<RateLimitFile>,
+    client: Option<ClientFile>,
+    #[serde(default)]
+    refclock: Vec<RefclockFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClientFile {
+    #[serde(default)]
+    servers: Vec<String>,
+    #[serde(default)]
+    pools: Vec<String>,
+    pool_sources: Option<usize>,
+    minpoll: Option<i8>,
+    maxpoll: Option<i8>,
+    iburst: Option<bool>,
+    min_sources: Option<usize>,
+    servo: Option<String>,
+    steer: Option<String>,
+    first_step_any: Option<bool>,
+    steer_on: Option<String>,
+    refresh_dispersion: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefclockFile {
+    reference_id: String,
+    kind: Option<String>,
+    interval_s: Option<f64>,
+    precision: Option<i8>,
+    gated: Option<bool>,
+}
+
+/// Which clock the client steers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Steer {
+    /// A virtual clock: nothing real is touched, nothing is offered to
+    /// the server (its answers carry the system clock's time).
+    Virtual,
+    /// The system clock (`CLOCK_REALTIME`); the client's state is offered
+    /// to the server.
+    System,
+}
+
+/// The client's settings.
+#[derive(Clone, Debug)]
+pub struct ClientConfig {
+    /// Servers, `host` or `host:port`.
+    pub servers: Vec<String>,
+    /// Pool names.
+    pub pools: Vec<String>,
+    /// Sources kept per pool.
+    pub pool_sources: usize,
+    /// Each source's settings.
+    pub source: SourceConfig,
+    /// The fewest agreeing sources to set the clock from.
+    pub min_sources: usize,
+    /// The servo.
+    pub servo: ServoKind,
+    /// Which clock.
+    pub steer: Steer,
+    /// Whether the first step may pass the panic threshold.
+    pub first_step_any: bool,
+    /// What the clock is steered on.
+    pub steer_on: SteerOn,
+    /// Reference clocks.
+    pub refclocks: Vec<RefclockConfig>,
 }
 
 #[derive(Deserialize)]
@@ -68,15 +169,24 @@ pub struct Config {
     pub clients: usize,
     /// The rate limit.
     pub ratelimit: RateLimit,
+    /// The client, if any.
+    pub client: Option<ClientConfig>,
 }
 
 impl Config {
     /// Reads and checks the text of a settings file.
     pub fn parse(text: &str) -> Result<Config, String> {
         let f: File = toml::from_str(text).map_err(|e| e.to_string())?;
-        if f.listen.is_empty() {
-            return Err("listen: at least one address:port".into());
+        if f.listen.is_empty() && f.client.is_none() {
+            return Err("listen: at least one address:port (or a [client])".into());
         }
+        if !f.refclock.is_empty() && f.client.is_none() {
+            return Err("refclock: needs a [client]".into());
+        }
+        let client = f
+            .client
+            .map(|c| client_config(c, &f.refclock))
+            .transpose()?;
         let listen = f
             .listen
             .iter()
@@ -114,8 +224,110 @@ impl Config {
             control_mode,
             clients,
             ratelimit,
+            client,
         })
     }
+}
+
+fn client_config(c: ClientFile, refclocks: &[RefclockFile]) -> Result<ClientConfig, String> {
+    let d = SourceConfig::default();
+    let source = SourceConfig {
+        minpoll: c.minpoll.unwrap_or(d.minpoll),
+        maxpoll: c.maxpoll.unwrap_or(d.maxpoll),
+        iburst: c.iburst.unwrap_or(d.iburst),
+        refresh_dispersion: c.refresh_dispersion.unwrap_or(d.refresh_dispersion),
+    };
+    source.check().map_err(|e| format!("client: {e}"))?;
+    if c.servers.is_empty() && c.pools.is_empty() && refclocks.is_empty() {
+        return Err("client: at least one server, pool or refclock".into());
+    }
+    for s in c.servers.iter().chain(&c.pools) {
+        if s.is_empty() || s.contains(char::is_whitespace) {
+            return Err(format!("client: {s:?} is not a host name or address"));
+        }
+    }
+    let servo = match c.servo.as_deref().unwrap_or("kalman") {
+        "kalman" => ServoKind::Kalman,
+        "pi" => ServoKind::Pi,
+        o => return Err(format!("client: servo {o:?}: kalman or pi")),
+    };
+    let steer = match c.steer.as_deref().unwrap_or("virtual") {
+        "virtual" => Steer::Virtual,
+        "system" => Steer::System,
+        o => return Err(format!("client: steer {o:?}: virtual or system")),
+    };
+    let steer_on = match c.steer_on.as_deref().unwrap_or("newest") {
+        "newest" => SteerOn::Newest,
+        "filter" => SteerOn::Filter { paced: false },
+        o => return Err(format!("client: steer_on {o:?}: newest or filter")),
+    };
+    let pool_sources = c.pool_sources.unwrap_or(anyway_ntp::pool::DEFAULT_WANT);
+    if !(1..=16).contains(&pool_sources) {
+        return Err(format!("client: pool_sources {pool_sources}: 1 to 16"));
+    }
+    let min_sources = c.min_sources.unwrap_or(1);
+    if !(1..=16).contains(&min_sources) {
+        return Err(format!("client: min_sources {min_sources}: 1 to 16"));
+    }
+    let mut seen = Vec::new();
+    let refclocks = refclocks
+        .iter()
+        .map(|r| {
+            let reference_id = ReferenceId::from_ascii(&r.reference_id)
+                .filter(|_| {
+                    !r.reference_id.is_empty()
+                        && r.reference_id
+                            .chars()
+                            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "refclock {:?}: one to four upper-case letters or digits (RFC 9748)",
+                        r.reference_id
+                    )
+                })?;
+            if seen.contains(&reference_id) {
+                return Err(format!("refclock {:?}: named twice", r.reference_id));
+            }
+            seen.push(reference_id);
+            let kind = match r.kind.as_deref().unwrap_or("time") {
+                "time" => RefclockKind::Time,
+                "pps" => RefclockKind::Pps,
+                o => {
+                    return Err(format!(
+                        "refclock {:?}: kind {o:?}: time or pps",
+                        r.reference_id
+                    ));
+                }
+            };
+            let interval_s = r.interval_s.unwrap_or(1.0);
+            if !(interval_s.is_finite() && (0.0625..=64.0).contains(&interval_s)) {
+                return Err(format!(
+                    "refclock {:?}: interval_s {interval_s}: 0.0625 to 64",
+                    r.reference_id
+                ));
+            }
+            Ok(RefclockConfig {
+                reference_id,
+                kind,
+                precision: r.precision.unwrap_or(-20),
+                interval_s,
+                gated: r.gated.unwrap_or(true),
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(ClientConfig {
+        servers: c.servers,
+        pools: c.pools,
+        pool_sources,
+        source,
+        min_sources,
+        servo,
+        steer,
+        steer_on,
+        first_step_any: c.first_step_any.unwrap_or(true),
+        refclocks,
+    })
 }
 
 #[cfg(test)]
@@ -153,6 +365,48 @@ mod tests {
             c.allow.networks().is_empty(),
             "nobody answered until listed"
         );
+    }
+
+    #[test]
+    fn a_client() {
+        let c = Config::parse(
+            "[client]\nservers = [\"192.0.2.1\", \"ntp.example.com:123\"]\npools = [\"pool.example.com\"]\nmaxpoll = 9\nservo = \"pi\"\n[[refclock]]\nreference_id = \"GNSS\"\n[[refclock]]\nreference_id = \"PPS\"\nkind = \"pps\"\ngated = false\n",
+        )
+        .unwrap();
+        assert!(c.listen.is_empty());
+        let k = c.client.unwrap();
+        assert_eq!(k.servers.len(), 2);
+        assert_eq!(k.source.maxpoll, 9);
+        assert_eq!(k.servo, ServoKind::Pi);
+        assert_eq!(
+            k.steer,
+            Steer::Virtual,
+            "never the system clock unless asked"
+        );
+        assert_eq!(k.steer_on, SteerOn::Newest);
+        assert!(k.source.refresh_dispersion);
+        assert_eq!(k.refclocks.len(), 2);
+        assert!(k.refclocks[0].gated && !k.refclocks[1].gated);
+        assert_eq!(k.refclocks[1].kind, RefclockKind::Pps);
+    }
+
+    #[test]
+    fn client_mistakes_are_refused() {
+        for bad in [
+            "[client]\n",
+            "[client]\nservers = [\"a b\"]\n",
+            "[client]\nservers = [\"x\"]\nminpoll = 3\n",
+            "[client]\nservers = [\"x\"]\nmaxpoll = 18\n",
+            "[client]\nservers = [\"x\"]\nsteer = \"wall\"\n",
+            "[client]\nservers = [\"x\"]\nsteer_on = \"oldest\"\n",
+            "[client]\nservers = [\"x\"]\nserver = [\"y\"]\n",
+            "[client]\nservers = [\"x\"]\n[[refclock]]\nreference_id = \"gnss\"\n",
+            "[client]\nservers = [\"x\"]\n[[refclock]]\nreference_id = \"GNSS\"\n[[refclock]]\nreference_id = \"GNSS\"\n",
+            "[client]\nservers = [\"x\"]\n[[refclock]]\nreference_id = \"GNSS\"\ninterval_s = 0\n",
+            "listen = [\"127.0.0.1:123\"]\n[[refclock]]\nreference_id = \"GNSS\"\n",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

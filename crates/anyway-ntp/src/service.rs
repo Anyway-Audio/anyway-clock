@@ -40,7 +40,9 @@
 //! system clock has been stepped since (the wall clock moved against the
 //! boot-time clock) or the machine was suspended (the boot-time clock
 //! moved against the monotonic one: the clock then ran on something
-//! else). The lease runs on the boot-time clock from when the offer was
+//! else). A leap second the kernel inserts or deletes is a step of the
+//! wall clock too: the server says it is not synchronised (INIT) from the
+//! leap until the next offer. The lease runs on the boot-time clock from when the offer was
 //! made, so time in suspend, in a queue or in a slow maker counts.
 
 use std::net::IpAddr;

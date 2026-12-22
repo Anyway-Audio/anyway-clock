@@ -262,6 +262,29 @@ jobs:
       - name: This workspace
         run: cargo deny --locked check
 
+  # anyway-ntpd's client against servers over paths shaped by tc netem,
+  # each test in network namespaces of its own (about nine minutes; the
+  # tests run at once). Nothing leaves them and no clock is set.
+  ntp-netem:
+    name: NTP client over impaired paths
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: netem, and unprivileged user namespaces
+        run: |
+          sudo modprobe sch_netem || {
+            sudo apt-get update -q
+            sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
+            sudo modprobe sch_netem
+          }
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Tests
+        run: cargo test -p anyway-ntpd --locked --test netns -- --ignored
+
   # cargo-fuzz targets for anyway-ntpd's parsers of outside input (fuzz/):
   # built, and run 30 s each. No socket is opened.
   fuzz:

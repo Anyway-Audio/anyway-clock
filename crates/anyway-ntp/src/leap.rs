@@ -24,6 +24,13 @@ pub fn is_last_day_of_month(unix_s: i64) -> bool {
     m != m2
 }
 
+/// Whether `unix_s` is within `margin_s` of the end of a UTC month, where
+/// two clocks' readings may straddle a leap second.
+pub fn near_month_end(unix_s: i64, margin_s: i64) -> bool {
+    let month = |t: i64| civil_date(t.div_euclid(86_400)).1;
+    month(unix_s - margin_s) != month(unix_s + margin_s)
+}
+
 /// The proleptic Gregorian (year, month, day) of a count of days since
 /// 1970-01-01, by the usual era arithmetic (400-year eras of 146 097 days).
 pub fn civil_date(days: i64) -> (i64, u32, u32) {
@@ -51,6 +58,8 @@ mod tests {
         assert_eq!(effective_leap(Leap::Insert, last + 1), Leap::None);
         assert_eq!(effective_leap(Leap::Delete, last - 86_400), Leap::None);
         assert_eq!(effective_leap(Leap::Unknown, last + 1), Leap::Unknown);
+        assert!(near_month_end(last - 1, 3) && near_month_end(last + 2, 3));
+        assert!(!near_month_end(last - 5, 3) && !near_month_end(last + 86_400, 3));
         assert_eq!(civil_date(0), (1970, 1, 1));
         assert_eq!(civil_date(19_782), (2024, 2, 29));
     }

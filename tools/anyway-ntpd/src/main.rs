@@ -11,14 +11,16 @@ use anyway_ntpd::control::{self, Made, OfferRequest, Request};
 use anyway_ntpd::daemon::Daemon;
 
 const USAGE: &str = "\
-anyway-ntpd: Anyway's NTP server
+anyway-ntpd: Anyway's NTP server and client
 
 Usage:
   anyway-ntpd run [--config FILE]
       Answer NTP on the settings' listen addresses, to the allowed
-      networks, rate-limited. Not synchronised until an offer arrives on
-      the control socket. Default settings: /etc/anyway-ntpd/ntpd.toml.
-  anyway-ntpd serverstats|clients|state [--control PATH]
+      networks, rate-limited, and with a [client], follow its servers,
+      pools and reference clocks. Not synchronised until an offer arrives
+      on the control socket or, steering the system clock, the client
+      has an update. Default settings: /etc/anyway-ntpd/ntpd.toml.
+  anyway-ntpd serverstats|clients|state|sources|tracking [--control PATH]
       Ask the running daemon; prints JSON. Default control socket:
       /run/anyway-ntpd/control.
   anyway-ntpd offer --refid ID --stratum N --root-dispersion S [--control PATH]
@@ -73,10 +75,7 @@ fn main() -> ExitCode {
             };
             match Daemon::bind(&cfg) {
                 Ok(d) => {
-                    eprintln!(
-                        "anyway-ntpd: answering on {:?}, not synchronised until offered",
-                        d.local_addrs()
-                    );
+                    eprintln!("anyway-ntpd: answering on {:?}", d.local_addrs());
                     d.spawn().wait();
                     ExitCode::from(1)
                 }
@@ -86,12 +85,17 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Some(cmd @ ("serverstats" | "clients" | "state" | "offer" | "withdraw")) => {
+        Some(
+            cmd @ ("serverstats" | "clients" | "state" | "sources" | "tracking" | "offer"
+            | "withdraw"),
+        ) => {
             let path =
                 PathBuf::from(value(&args, "--control").unwrap_or_else(|| DEFAULT_CONTROL.into()));
             let req = match cmd {
                 "serverstats" => Request::Serverstats,
                 "clients" => Request::Clients,
+                "sources" => Request::Sources,
+                "tracking" => Request::Tracking,
                 "withdraw" => Request::Withdraw,
                 "offer" => match offer(&args) {
                     Ok(o) => Request::Offer(o),

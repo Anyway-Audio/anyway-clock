@@ -232,6 +232,65 @@ fn a_slow_control_peer_blocks_nobody() {
 }
 
 #[test]
+fn a_long_control_line_is_cut_off_while_it_is_read() {
+    let up = start("[\"127.0.0.1:0\"]");
+    let mut s = UnixStream::connect(&up.control).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
+    let chunk = [b' '; 65_536];
+    let mut sent = 0;
+    while sent < 64 << 20 {
+        match s.write(&chunk) {
+            Ok(n) => sent += n,
+            Err(_) => break,
+        }
+    }
+    // The limit, and what the kernel's socket buffers hold.
+    assert!(sent < 2 << 20, "the daemon read {sent} bytes of one line");
+    assert_eq!(
+        control::ask(&up.control, &Request::State).unwrap()["ok"],
+        true
+    );
+}
+
+/// A client with a global address asks a link-local one: the answer has
+/// to name the interface.
+#[test]
+fn a_link_local_address_answers_a_global_one() {
+    isolated("a_link_local_address_answers_a_global_one", || {
+        let ip = |args: &str| {
+            let o = Command::new("ip").args(args.split(' ')).output().unwrap();
+            assert!(o.status.success(), "ip {args}: {o:?}");
+            String::from_utf8(o.stdout).unwrap()
+        };
+        ip("link add name a0 type dummy");
+        ip("-6 addr add fe80::1/64 dev a0 nodad");
+        ip("-6 addr add 2001:db8::1/64 dev a0 nodad");
+        ip("link set a0 up");
+        let index: u32 = ip("-o link show a0")
+            .split(':')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let control = control_path();
+        let cfg = Config::parse(&format!(
+            "listen = [\"[::]:123\"]\nallow = [\"2001:db8::/64\"]\ncontrol = {control:?}\n"
+        ))
+        .unwrap();
+        let up = Up {
+            running: Some(Daemon::bind(&cfg).unwrap().spawn()),
+            addrs: Vec::new(),
+            control,
+        };
+        control::ask(&up.control, &Request::Offer(offer())).unwrap();
+        let to = std::net::SocketAddrV6::new("fe80::1".parse().unwrap(), 123, 0, index);
+        let (p, who) = raw("[2001:db8::1]:0", to.into());
+        assert_eq!(p.header.stratum, 1);
+        assert_eq!(who.ip(), *to.ip());
+    });
+}
+
+#[test]
 fn asking_a_daemon_that_never_answers_ends() {
     let path = control_path();
     let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
@@ -293,4 +352,17 @@ fn stopping_leaves_another_daemons_socket() {
     assert!(up.control.exists());
     drop(theirs);
     std::fs::remove_file(&up.control).unwrap();
+}
+
+/// Refused before anything is opened or any clock is touched.
+#[test]
+fn steering_the_system_clock_is_not_offered_yet() {
+    let control = control_path();
+    let cfg = Config::parse(&format!(
+        "control = {control:?}\n[client]\nservers = [\"127.0.0.1:9\"]\nsteer = \"system\"\n"
+    ))
+    .unwrap();
+    let e = Daemon::bind(&cfg).err().expect("refused");
+    assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{e}");
+    assert!(!control.exists());
 }

@@ -13,7 +13,12 @@
 //! * `state`: what an answer would carry now, and the offer's time left;
 //! * `offer`: a new [`OfferRequest`], which runs for its `valid_for_s`;
 //! * `withdraw`: not synchronised from now, and no offer made before it is
-//!   taken after it.
+//!   taken after it;
+//! * `sources`: the client's sources (with a `[client]`);
+//! * `tracking`: the client's last update and the discipline's state;
+//! * `refclock`: a reference clock sample ([`RefclockSample`]);
+//! * `grant`: a gated reference clock may be used for `for_s` seconds
+//!   ([`Grant`]; 0 takes the grant away).
 //!
 //! Every answer has `"ok"`; a refused request has `"error"` too. A
 //! connection has [`DEADLINE`] in all to send its request, and as long
@@ -49,15 +54,53 @@ pub enum Request {
     Offer(OfferRequest),
     /// Withdraw the offer.
     Withdraw,
+    /// The client's sources.
+    Sources,
+    /// The client's last update.
+    Tracking,
+    /// A reference clock sample.
+    Refclock(RefclockSample),
+    /// A grant for a gated reference clock.
+    Grant(Grant),
+}
+
+/// A reference clock sample, taken as of `made`. One that is more than
+/// an interval old (a second at least), out of order, or from before a
+/// step of the system clock or a suspend is refused.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RefclockSample {
+    /// The clocks when it was read.
+    pub made: Made,
+    /// The reference clock's ID, as configured ("GNSS").
+    pub reference_id: String,
+    /// The reference less the steered clock, s.
+    pub offset_s: f64,
+    /// The reference's own stated error, s (served as root dispersion).
+    pub error_s: f64,
+    /// The leap second it announces: "none", "insert" or "delete".
+    pub leap: String,
+}
+
+/// A grant, counted from `made`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Grant {
+    /// The clocks when the reference was judged.
+    pub made: Made,
+    /// The reference clock's ID.
+    pub reference_id: String,
+    /// How long, s (0 to 90, as an offer; 0 revokes).
+    pub for_s: f64,
 }
 
 /// How long a connection may take over its request, and again over its
 /// answer; also how long [`ask`] waits in all, twice over.
 pub const DEADLINE: Duration = Duration::from_secs(2);
-/// The longest request, bytes.
-const MAX_REQUEST: usize = 65_536;
-/// The longest line read at all (an answer lists every client).
-const MAX_LINE: usize = 256 << 20;
+/// The longest request, bytes: no more of a line than this is kept.
+pub const MAX_REQUEST: usize = 65_536;
+/// The longest answer [`ask`] takes (it may list a million clients).
+const MAX_ANSWER: usize = 256 << 20;
 
 /// The clocks as an offer's maker read them ([`crate::clocks::read`]) when
 /// it judged its clock: the offer's lease and dispersion count from then,
@@ -133,7 +176,8 @@ pub struct OfferRequest {
     pub valid_for_s: f64,
 }
 
-fn parse_leap(s: &str) -> Result<Leap, String> {
+/// Reads a leap indicator's name.
+pub fn parse_leap(s: &str) -> Result<Leap, String> {
     match s {
         "none" => Ok(Leap::None),
         "insert" => Ok(Leap::Insert),
@@ -228,8 +272,10 @@ fn left(until: Instant) -> io::Result<Duration> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "too slow"))
 }
 
-/// Reads one line (without its end) before `until`, however it comes in.
-pub fn read_line(s: &UnixStream, until: Instant) -> io::Result<String> {
+/// Reads one line (without its end) of at most `max` bytes before
+/// `until`, however it comes in. A longer one is an error as soon as it is
+/// longer: the peer does not decide how much memory is used.
+pub fn read_line(s: &UnixStream, until: Instant, max: usize) -> io::Result<String> {
     let mut line = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
@@ -240,13 +286,14 @@ pub fn read_line(s: &UnixStream, until: Instant) -> io::Result<String> {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
-        if let Some(end) = buf[..n].iter().position(|b| *b == b'\n') {
-            line.extend_from_slice(&buf[..end]);
-            break;
-        }
-        line.extend_from_slice(&buf[..n]);
-        if line.len() > MAX_LINE {
+        let end = buf[..n].iter().position(|b| *b == b'\n');
+        let more = &buf[..end.unwrap_or(n)];
+        if line.len() + more.len() > max {
             return Err(io::Error::other("the line is too long"));
+        }
+        line.extend_from_slice(more);
+        if end.is_some() {
+            break;
         }
     }
     String::from_utf8(line).map_err(io::Error::other)
@@ -283,7 +330,7 @@ pub fn ask(path: &Path, request: &Request) -> io::Result<Value> {
     let s = connect(path, until)?;
     let line = serde_json::to_string(request).map_err(io::Error::other)?;
     write_line(&s, &line, until)?;
-    let answer = read_line(&s, until)?;
+    let answer = read_line(&s, until, MAX_ANSWER)?;
     serde_json::from_str(&answer).map_err(io::Error::other)
 }
 
