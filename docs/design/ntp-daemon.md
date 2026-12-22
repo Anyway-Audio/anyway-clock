@@ -99,7 +99,7 @@ as today), smoothing and leap smearing.
   2. `SysSync::set_interval`: the poll moves between 16 s and 1024 s;
   3. `Method::Ntp` and `Method::Pps`;
   4. `SysConfig::ntp(poll_s)`: UTC, software stamps, one step on the first
-     decision only past 128 ms (RFC 5905 s11.3 `STEPT`), never later
+     decision only past 125 ms (RFC 5905 s11.2.3 `STEPT`), never later
      (the step policy's later threshold 0; this covers "step only within
      the first N updates" with N = 1);
   5. `Tuning::Ntp`: the Kalman servo steers an offset out over two polls,
