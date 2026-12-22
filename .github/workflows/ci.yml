@@ -6,30 +6,53 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
-    # ready_for_review: the macOS job waits until a pull request is ready.
+    # ready_for_review: marking a draft ready is what starts the tests.
     types: [opened, synchronize, reopened, ready_for_review]
+  # Nightly, on GitHub's machines (see "Runners and runs" below).
+  schedule:
+    - cron: "47 5 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
+  # Part of rust-cache's key (it takes in every variable that begins with RUST): a run
+  # by hand keeps a cache of its own.
+  RUST_CACHE_BY_HAND: ${{ github.event_name == 'workflow_dispatch' && 'yes' || 'no' }}
 
-# Runners: a pull request that is ready to merge (not a draft) is tested on
-# WarpBuild's machines, which are faster and paid by the minute. Drafts, main,
-# forks and Dependabot use GitHub's, which are free for a public repository.
-# WarpBuild never builds or signs a release.
+# Runners and runs. The tests run for a pull request that is ready to merge (not
+# a draft), and by hand: on WarpBuild's machines, which are fast and paid by the
+# minute. So a change is reviewed and tried on its author's machine first, and
+# CI is the last check of a finished batch, not a place to try things.
+# - A draft runs nothing: its jobs are skipped (a draft cannot be merged; a
+#   skipped job counts as passed, so marking it ready is what starts the tests).
+# - A push to main runs nothing: main only takes pull requests that passed.
+# - A pull request from a fork runs on GitHub's machines, which are free for a
+#   public repository, so that nobody else can spend the owner's money; it is
+#   given no secret (this workflow reads none).
+# - Dependabot's own pull requests run nothing: its updates are taken into a
+#   batch, which is tested as any other.
+# - The nightly run is on GitHub's machines: free, and nobody waits for it. It
+#   also keeps main's build cache (rust-cache) for the pull requests to start
+#   from: with no run on main there would be none, and each pull request would
+#   build from nothing, on paid machines. A run by hand has a cache of its own
+#   (RUST_CACHE_BY_HAND below), so that what a WarpBuild machine built on main
+#   is never handed to GitHub's older system.
+# - Each job tests the pull request merged into main as main was at that push
+#   (the checkout's default), not the branch alone.
+# WarpBuild never builds, signs or publishes a release, and is given no secret.
 jobs:
   linux:
     name: Linux
-    runs-on: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.draft && !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]') && 'warp-ubuntu-2604-x64-4x' || 'ubuntu-latest' }}
+    if: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]') }}
+    runs-on: ${{ (github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && 'ubuntu-latest' || 'warp-ubuntu-2604-x64-4x' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
@@ -68,7 +91,8 @@ jobs:
   # namespaces.
   units:
     name: Units under systemd (container)
-    runs-on: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.draft && !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]') && 'warp-ubuntu-2604-x64-4x' || 'ubuntu-latest' }}
+    if: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]') }}
+    runs-on: ${{ (github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && 'ubuntu-latest' || 'warp-ubuntu-2604-x64-4x' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
@@ -84,7 +108,8 @@ jobs:
   # not run.
   arm64:
     name: Check for aarch64 Linux
-    runs-on: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.draft && !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]') && 'warp-ubuntu-2604-x64-4x' || 'ubuntu-latest' }}
+    if: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]') }}
+    runs-on: ${{ (github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && 'ubuntu-latest' || 'warp-ubuntu-2604-x64-4x' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
@@ -97,8 +122,8 @@ jobs:
 
   sign-off:
     name: Commits are signed off
-    if: github.event_name == 'pull_request'
-    runs-on: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.draft && !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]') && 'warp-ubuntu-2604-x64-2x' || 'ubuntu-latest' }}
+    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' }}
+    runs-on: ${{ (github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && 'ubuntu-latest' || 'warp-ubuntu-2604-x64-2x' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -142,8 +167,8 @@ jobs:
   # counsel; the name is meant to stay.
   cla:
     name: CLA signatures
-    if: github.event_name == 'pull_request'
-    runs-on: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.draft && !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]') && 'warp-ubuntu-2604-x64-2x' || 'ubuntu-latest' }}
+    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' }}
+    runs-on: ${{ (github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && 'ubuntu-latest' || 'warp-ubuntu-2604-x64-2x' }}
     permissions:
       contents: read
       pull-requests: read
@@ -183,7 +208,8 @@ jobs:
   # (the maintainer runs it by hand; it is never committed).
   privacy:
     name: Privacy scan and licence notices
-    runs-on: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.draft && !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]') && 'warp-ubuntu-2604-x64-4x' || 'ubuntu-latest' }}
+    if: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]') }}
+    runs-on: ${{ (github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && 'ubuntu-latest' || 'warp-ubuntu-2604-x64-4x' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
@@ -204,7 +230,8 @@ jobs:
   # the helpers' tests, then the firewall rules in a private namespace.
   provision:
     name: Provisioning scripts
-    runs-on: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.draft && !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]') && 'warp-ubuntu-2604-x64-2x' || 'ubuntu-latest' }}
+    if: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]') }}
+    runs-on: ${{ (github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && 'ubuntu-latest' || 'warp-ubuntu-2604-x64-2x' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: shellcheck is there
@@ -231,7 +258,8 @@ jobs:
   # Cargo.toml), every target.
   msrv-linux:
     name: MSRV, Linux
-    runs-on: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.draft && !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]') && 'warp-ubuntu-2604-x64-4x' || 'ubuntu-latest' }}
+    if: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]') }}
+    runs-on: ${{ (github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && 'ubuntu-latest' || 'warp-ubuntu-2604-x64-4x' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
@@ -253,7 +281,8 @@ jobs:
   # it red with no change here.
   deny:
     name: Dependency audit (cargo-deny)
-    runs-on: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.draft && !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]') && 'warp-ubuntu-2604-x64-4x' || 'ubuntu-latest' }}
+    if: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]') }}
+    runs-on: ${{ (github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && 'ubuntu-latest' || 'warp-ubuntu-2604-x64-4x' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
@@ -270,7 +299,8 @@ jobs:
   # tests run at once). Nothing leaves them and no clock is set.
   ntp-netem:
     name: NTP client over impaired paths
-    runs-on: ubuntu-latest
+    if: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]') }}
+    runs-on: ${{ (github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && 'ubuntu-latest' || 'warp-ubuntu-2604-x64-4x' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
@@ -292,7 +322,8 @@ jobs:
   # built, and run 30 s each. No socket is opened.
   fuzz:
     name: Fuzz (NTP parsers)
-    runs-on: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.draft && !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]') && 'warp-ubuntu-2604-x64-4x' || 'ubuntu-latest' }}
+    if: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]') }}
+    runs-on: ${{ (github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && 'ubuntu-latest' || 'warp-ubuntu-2604-x64-4x' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Nightly toolchain and cargo-fuzz
