@@ -191,7 +191,7 @@ fn a_gated_reference_clock_counts_only_while_granted() {
     assert!(said.starts_with(t["state"].as_str().unwrap()), "{said}");
     // After one reading it is not known; the largest it can be is.
     assert!(t["estimated_error_s"].is_null() && t["max_error_s"].as_f64() > Some(0.0));
-    assert!(said.contains("error not known yet, at most"), "{t}");
+    assert!(said.contains("estimated error not known, at most"), "{t}");
     // Revoked: no further update.
     let n = t["updates"].as_u64().unwrap();
     c.ask(&Request::Grant(Grant {

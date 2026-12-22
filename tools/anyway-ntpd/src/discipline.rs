@@ -228,9 +228,14 @@ pub fn in_words(
     if state == SysState::Locked {
         words += &format!("readings within {}; ", time(window_s));
     }
+    // An estimate past the bound is worth no more than the bound.
+    let estimated_s = match (estimated_s, max_s) {
+        (Some(e), Some(m)) => Some(e.min(m)),
+        (e, _) => e,
+    };
     words += &match estimated_s {
         Some(e) => format!("estimated error {}", time(e)),
-        None => "error not known yet".into(),
+        None => "estimated error not known".into(),
     };
     if let Some(m) = max_s {
         words += &format!(", at most {}", time(m));
@@ -389,8 +394,12 @@ mod tests {
             "holdover: estimated error 83.0 µs, at most 1.5 s"
         );
         assert_eq!(
+            in_words(SysState::Locking, 0.001, Some(0.09), Some(0.048)),
+            "locking: estimated error 48.0 ms, at most 48.0 ms"
+        );
+        assert_eq!(
             in_words(SysState::Starting, 0.001, None, None),
-            "starting: error not known yet"
+            "starting: estimated error not known"
         );
     }
 }

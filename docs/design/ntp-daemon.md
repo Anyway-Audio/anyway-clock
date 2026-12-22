@@ -462,12 +462,14 @@ error (in the first client's noise the clock is over 2 ms off for a
 sixth of the time it says so, by the review's measure), so the status
 never gives the word alone: `tracking`'s `summary` reads "locked: readings
 within 5.0 ms; estimated error 2.1 ms, at most 48.0 ms". The estimate is
-the servo's belief and three of its standard deviations; in the
-simulation the true error was inside it at least 99.5 % of the time, but
-an error all the servers share is not in it, and only "at most", the root
-distance, covers that. And with noisy readings "locked" also needs the
-estimate to be within 5 ms: on a public pool that comes later in the
-first hour, for some runs after it. The readings are held to 5 ms from the
+the servo's belief and three of its standard deviations, and not a
+bound: in 3,600 simulated runs the true error was past it for 0.24 % of
+the time on the worst path, for 7 % of the worst run, and by 0.8 ms at
+the most. An error all the servers share is not in it, and only "at
+most", the root distance, covers that. (With `servo = "pi"` there is no
+estimate.) And with noisy readings "locked" also needs the
+estimate to be within 5 ms: on a public pool one simulated run in twelve
+did not get there in the first hour. The readings are held to 5 ms from the
 servers: fed the first client's offsets and jitters, it says "locked" at
 none of the readings more than 5 ms off.
 
@@ -552,8 +554,13 @@ is done.
   number has rolled over.
 - **A reference clock's step can be undone.** If the servers come later
   and contradict it, two of them can set the clock back to within 1000 s
-  of where it was; any other date still takes three. One server alone
-  that contradicts it changes nothing, before or after.
+  of where it was; any other date still takes three.
+- **What this does not hold back.** A receiver wrong by less than 1000 s
+  is followed at once and put right only when the servers have been
+  heard: 900 s ahead, the clock was stepped after 2 s and put back after
+  199. Servers that come up just before the 120 s are over are asked too
+  late to count. And one good server alone cannot stop a wrong receiver,
+  nor undo what it did: that takes two.
 - **Newest samples go through selection too**, each with the distance of
   the sample alone. A server that was good and starts to lie is left out
   at its first sample; in the test it would have moved the clock by
@@ -598,7 +605,7 @@ What it does with the rest of the kernel's clock state:
   it.
 - **`STA_UNSYNC`, `maxerror` and `esterror`** it states truthfully. The
   kernel copies the time to the RTC only while `STA_UNSYNC` is clear, and
-  `timedatectl` reads "synchronized" from it. The daemon sets the bit when
+  `timedatectl` says "synchronized" while `maxerror` is under 16 s. The daemon sets the bit when
   it takes the clock over (another program's claim is not its own),
   clears it with every state it serves, giving the root distance and the
   estimated error, and sets it when it has no time and when it stops. If
@@ -607,79 +614,119 @@ What it does with the rest of the kernel's clock state:
 
 ### Bench run B2: the system clock, from servers only
 
-For a Raspberry Pi that nothing else relies on, attended for the first
-hour. No reference clock. Never run yet: every step here is a plan. The
-unit is started, never enabled, so **a reboot backs the run out**.
+For a Raspberry Pi that nothing else relies on, attended, with **access to
+its console** (screen and keyboard, or serial): if the network's logins
+depend on the time, a wrong clock locks them out. No reference clock.
+Never run yet: every step here is a plan. Not across 31 December (or any
+end of a month), and without suspending the machine.
+
+The unit is started, never enabled, so after a reboot the machine's own
+time program is back. That is not all of a way back: the kernel may by
+then have written the time to the RTC, if there is one. After any
+restart, look at the date.
+
+`KEEPER` below is the time program that runs there now, found in step 1
+(`systemd-timesyncd` on Raspberry Pi OS as it comes; `chrony` where that
+is installed). Commands are for a root shell, in one directory.
 
 What it is measured against: the card's clock, kept on a grandmaster's
-time by a ptp4l with hardware timestamps, follower only (it may run
-beside the daemon; phc2sys may not, and must be stopped). The daemon
-does not see it.
+time by a ptp4l with hardware timestamps, follower only. That may run
+beside the daemon; phc2sys may not. The daemon does not see the card.
 
 1. **Record what is there** (`adjtimex` is a Debian package):
    ```
-   mkdir -p ~/b2 && cd ~/b2
-   systemctl is-active chrony systemd-timesyncd phc2sys | tee units.txt
-   sudo adjtimex --print | tee adjtimex.before    # tick, frequency, status
-   chronyc tracking | tee chrony.before
+   systemctl list-units --type=service | grep -Ei 'chron|timesync|ntp|phc2sys|ptp4l' | tee units.txt
+   adjtimex --print | tee adjtimex.before
+   hwclock -r | tee hwclock.before              # fails where there is no RTC
+   timedatectl | tee timedatectl.before
+   phc_ctl eth0 cmp                             # the card is on TAI, 37 s ahead
    ```
-   Go on only with chrony within a few milliseconds of the card
-   (`sudo phc_ctl eth0 cmp`; the card is on TAI, 37 s ahead).
-2. **Install**: the program in `/usr/local/bin`, the sysusers file, the
-   unit, and `anyway-ntpd-steer.conf` as
-   `/etc/systemd/system/anyway-ntpd.service.d/steer.conf`; then
-   `/etc/anyway-ntpd/ntpd.toml`:
+   Stop phc2sys by the name found (Debian's is a template: `phc2sys@`, then
+   the interface).
+   **Go only if** the tick reads 10000, and the system is within a few
+   milliseconds of the card. With another tick: `adjtimex --tick 10000`,
+   five minutes, and look again.
+2. **Install** the program as `/usr/local/bin/anyway-ntpd`, then from
+   the repository:
    ```
+   install -m 0644 contrib/sysusers.d/anyway-ntpd.conf /etc/sysusers.d/
+   systemd-sysusers /etc/sysusers.d/anyway-ntpd.conf
+   install -m 0644 contrib/systemd/anyway-ntpd.service /etc/systemd/system/
+   install -D -m 0644 contrib/systemd/anyway-ntpd-steer.conf \
+     /etc/systemd/system/anyway-ntpd.service.d/steer.conf
+   install -d /etc/anyway-ntpd
+   cat > /etc/anyway-ntpd/ntpd.toml <<'END'
    [client]
    servers = ["SERVER 1", "SERVER 2", "SERVER 3", "SERVER 4"]
    steer = "system"
    bench_steer_system = true
+   END
+   systemctl daemon-reload
    ```
    Nothing under `listen`: it serves nobody.
-3. **A way back that needs nobody**, before the start:
+3. **A way back that needs nobody**, before the start (for step 4,
+   `30min`; again for step 5, `26h`):
    ```
-   sudo systemd-run --on-active=26h --unit=b2-end /bin/sh -c \
-     'systemctl stop anyway-ntpd; systemctl start chrony'
+   systemd-run --on-active=30min --unit=b2-end /bin/sh -c \
+     'systemctl stop anyway-ntpd; systemctl start KEEPER'
    ```
-4. **Start** (this stops chrony, by `Conflicts=`), and log, in a root
-   shell:
+4. **Ten minutes first, then a stop.** Start it (this stops KEEPER, by
+   `Conflicts=`) and log:
    ```
-   systemctl daemon-reload && systemctl start anyway-ntpd
+   systemctl start anyway-ntpd
    nohup sh -c 'while sleep 10; do date -u "+== %s"; phc_ctl eth0 cmp
-     anyway-ntpd tracking; done' > b2.log 2>&1 &
+     timedatectl show -p NTPSynchronized; anyway-ntpd tracking
+     done' > b2.log 2>&1 &
+   grep -E '^==|summary|NTPSync' b2.log | tail   # the state, with its error
    ```
-5. **Stop the run at once** (step 8) if any of these is seen:
+   - `NTPSynchronized` is `no` at the start, and `yes` once the first
+     state is there (under a minute).
+   - `systemctl stop anyway-ntpd` after ten minutes. The journal says "the
+     clock is left at N ppb"; `adjtimex --print` agrees (its frequency is
+     N x 65.536) and the tick is 10000 still; `NTPSynchronized` is
+     `no`.
+   - The date is right, on the console too.
+
+   Anything else: back out (step 8).
+5. **The long run**: `systemctl stop b2-end.timer`, step 3 again with
+   `26h`, and `systemctl start anyway-ntpd`. **Stop it at once** (step 8)
+   if any of these is seen:
    - a step after the first, or a first step of more than a second;
    - from minute 15 on, more than 20 ms between the system and the card;
-   - an error, at any time, larger than `root_delay_s / 2 +
-     root_dispersion_s + 15e-6 x ago_s` of the last update;
+   - an error, at any time, larger than `max_error_s`;
    - a frequency beyond 100 ppm from the one recorded, from minute 15 on;
    - the daemon ending by itself.
 6. **While attended**, from minute 30, each followed by five quiet
    minutes:
-   - `sudo systemctl restart anyway-ntpd`: no step, and the log gives the
-     frequency left;
-   - `sudo systemctl kill -s KILL anyway-ntpd`: back after 30 s, no step;
-   - `sudo systemctl start chrony`: systemd stops the daemon. Then start
-     the daemon again: chrony stops;
-   - `sudo chronyd -f /etc/chrony/chrony.conf` by hand, outside its unit:
-     within 60 s the daemon says so and stops, and is refused every 30 s
-     until that chronyd is killed.
+   - `systemctl restart anyway-ntpd`: no step;
+   - `systemctl kill -s KILL anyway-ntpd`: back after 30 s, no step;
+   - `systemctl start KEEPER`: systemd stops the daemon. Then start the
+     daemon again: KEEPER stops;
+   - a chronyd started by hand, outside any unit: within 60 s the daemon
+     says so and stops, and is refused every 30 s until that chronyd is
+     killed. Where chrony is not installed do not install it (its package
+     removes systemd-timesyncd): `apt-get download chrony`, `dpkg -x` it
+     into this directory, and run `usr/sbin/chronyd` from there with a
+     configuration that names one server. **Then read the tick again**:
+     chronyd changes it. It must be 10000, or `adjtimex --tick 10000`
+     before the daemon goes on.
 7. **After 24 hours it passes** with one step at most, at the start; the
-   root distance never under the error measured; the error against the
-   card no worse than 5 ms in 99 % of the looks after the first hour
-   (public servers; a LAN server: 1 ms); and none of step 5's.
+   error measured never past `max_error_s`; the error against the card no
+   worse than 5 ms in 99 % of the looks after the first hour (public
+   servers; a LAN server: 1 ms); and none of step 5's.
 8. **Back out**, at any time:
    ```
-   sudo systemctl stop anyway-ntpd b2-end.timer
-   sudo rm -r /etc/systemd/system/anyway-ntpd.service.d
-   sudo systemctl daemon-reload
-   sudo adjtimex --tick TICK --frequency FREQUENCY   # from adjtimex.before
-   sudo systemctl start chrony && chronyc waitsync 30 0.01
+   systemctl stop b2-end.timer anyway-ntpd
+   rm -r /etc/systemd/system/anyway-ntpd.service.d
+   systemctl daemon-reload
+   adjtimex --tick 10000 --frequency FREQUENCY   # from adjtimex.before
+   systemctl start KEEPER
+   timedatectl; date -u; hwclock -r
    ```
-   If the date itself is wrong: `sudo chronyc makestep` after that. If
-   the machine cannot be reached, a power cycle does all of it but the
-   removed files.
+   If the date is wrong and KEEPER does not put it right within a minute,
+   set it by hand from another clock (`date -u -s`), then `hwclock -w`
+   where there is an RTC. If the machine cannot be reached: a power
+   cycle, and then, at the console, the date before anything else.
 
 ### Time and trust in the client
 

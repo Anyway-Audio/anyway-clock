@@ -18,7 +18,7 @@ anyway-ntp = { path = "../../crates/anyway-ntp" }
 # The system-clock discipline shared with Anyway Stream (SysSync, the
 # Kalman servo, clock_adjtime), from Anyway Base at a fixed commit until
 # it is released.
-anyway-clock-discipline = { git = "https://github.com/Anyway-Audio/anyway-base", rev = "bfe7e7da419379b761c6fc5806af7efc9cb45df8" }
+anyway-clock-discipline = { git = "https://github.com/Anyway-Audio/anyway-base", rev = "1faefb38237371f049bcf9f1bc90cd10e1f46202" }
 getrandom = "0.4.4"
 nix = { version = "0.32.0", features = ["fs", "net", "signal", "socket", "time", "uio"] }
 serde = { version = "1.0.230", features = ["derive"] }

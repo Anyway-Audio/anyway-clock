@@ -636,8 +636,10 @@ fn handle(shared: &Shared, request: Request) -> Value {
             None => control::error("no [client]"),
             Some(c) => {
                 let d = c.discipline(now.boot_s);
-                let estimated_s = d.estimated_error_ns.map(|ns| ns * 1e-9);
                 let max_s = c.root_distance_s(now.boot_s);
+                let estimated_s = d
+                    .estimated_error_ns
+                    .map(|ns| (ns * 1e-9).min(max_s.unwrap_or(f64::INFINITY)));
                 let last = c.last.as_ref().map(|(u, at, a)| {
                     json!({
                         "ago_s": now.boot_s - at,
