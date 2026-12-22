@@ -22,7 +22,11 @@ read -r -a engine <<< "${ANYWAY_TEST_ENGINE:-podman}"
 read -r -a more <<< "${ANYWAY_TEST_RUN_OPTS:-}"
 [ -x "$bin" ] || { echo "test-units: no program at $bin (cargo build --release, or set ANYWAY_CLOCK_BIN)" >&2; exit 2; }
 name="anyway-clock-units-$$"
-cleanup() { "${engine[@]}" rm -f "$name" >/dev/null 2>&1 || true; }
+# ANYWAY_TEST_KEEP=1 leaves the container (its name is printed) to look into.
+cleanup() {
+    if [ -n "${ANYWAY_TEST_KEEP:-}" ]; then echo "test-units: container kept: $name"; return; fi
+    "${engine[@]}" rm -f "$name" >/dev/null 2>&1 || true
+}
 trap cleanup EXIT
 
 # systemd as init needs to mount and to make namespaces for the units'
@@ -59,4 +63,4 @@ if [ "$up" -ne 1 ]; then
     } >&2 || true
     exit 2
 fi
-"${engine[@]}" exec "$name" bash /src/scripts/test-units-inside.sh
+"${engine[@]}" exec -e ANYWAY_TEST_ONLY_SETUP="${ANYWAY_TEST_ONLY_SETUP:-}" "$name" bash /src/scripts/test-units-inside.sh

@@ -76,6 +76,13 @@ pub fn monotonic() -> Result<f64, String> {
     }
 }
 
+/// The time this machine has spent asleep since boot, seconds:
+/// CLOCK_BOOTTIME less CLOCK_MONOTONIC.
+pub fn asleep() -> Result<f64, String> {
+    Ok(read(libc::CLOCK_BOOTTIME, "CLOCK_BOOTTIME")?
+        - read(libc::CLOCK_MONOTONIC, "CLOCK_MONOTONIC")?)
+}
+
 /// The helper programs, with sample ages measured on CLOCK_MONOTONIC.
 pub fn programs() -> Programs {
     Programs {

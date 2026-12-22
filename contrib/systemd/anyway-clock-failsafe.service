@@ -29,6 +29,11 @@ ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 # pmc binds its own socket beside ptp4l's and chronyc beside chronyd's
-# (each missing while its daemon is stopped); the mark of a ptp4l it
-# restarted is kept in serve's folder, where serve removes it.
+# (each missing while its daemon is stopped). In serve's folder it only
+# removes names (a stale heartbeat, serve's note).
 ReadWritePaths=-/run/anyway-ptp4l -/run/chrony -/run/anyway-clock
+# The mark of a ptp4l it restarted: a folder of root's alone, never
+# serve's, so that nothing serve plants there is written through.
+RuntimeDirectory=anyway-clock-failsafe
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes

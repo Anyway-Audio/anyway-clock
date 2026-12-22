@@ -29,6 +29,7 @@ fi
 cat > "$work/pmc" <<'SH'
 #!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_LOG"
+echo pmc >> "$FAKE_ORDER"
 # pmc -u -b 0 -d DOMAIN -s SOCKET -i CLIENT COMMAND
 [ "$1" = -u ] && [ "$2" = -b ] && [ "$3" = 0 ] && [ "$4" = -d ] && [ "$6" = -s ] && [ "$8" = -i ] || exit 2
 cmd="${10}"
@@ -70,6 +71,7 @@ SH
 cat > "$work/chronyc" <<'SH'
 #!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_CHRONYC_LOG"
+echo chronyc >> "$FAKE_ORDER"
 opts="$(cat "$FAKE_CHRONY")"
 [ "$opts" = down ] && { echo "506 Cannot talk to daemon"; exit 1; }
 case "$*" in
@@ -104,7 +106,8 @@ mkdir -p "$work/run"
 export FAKE_LOG="$work/pmc.log" FAKE_STATE="$work/state" FAKE_SYSTEMCTL_LOG="$work/systemctl.log"
 export ANYWAY_PMC="$work/pmc" ANYWAY_SYSTEMCTL="$work/systemctl" ANYWAY_PTP4L_CONF="$work/ptp4l.conf"
 export ANYWAY_HEARTBEAT="$work/heartbeat" ANYWAY_UPTIME="$work/uptime"
-export ANYWAY_FAILSAFE_MARK="$work/state-dir/failsafe-restarted" FAKE_ID_FILE="$work/ptp4l.id"
+export ANYWAY_FAILSAFE_MARK="$work/state-dir/restarted" FAKE_ID_FILE="$work/ptp4l.id"
+export ANYWAY_RAISED="$work/raised" FAKE_ORDER="$work/order"
 export ANYWAY_NTP_GATE="$work/ntp-gate" ANYWAY_CHRONYC="$work/chronyc" ANYWAY_CHRONY_CONF="$work/chrony-plain.conf"
 export FAKE_CHRONY="$work/chrony.opts" FAKE_CHRONYC_LOG="$work/chronyc.log"
 mkdir -p "$work/state-dir"
@@ -141,13 +144,15 @@ STATE
 }
 reset() {
     : > "$FAKE_LOG"; : > "$FAKE_SYSTEMCTL_LOG"
-    rm -f "$ANYWAY_HEARTBEAT" "$ANYWAY_FAILSAFE_MARK" "$ANYWAY_NTP_GATE"
+    rm -rf "$ANYWAY_HEARTBEAT" "$ANYWAY_FAILSAFE_MARK" "$ANYWAY_NTP_GATE" "$ANYWAY_RAISED" "$work/state-dir"
+    : > "$FAKE_ORDER"
     : > "$FAKE_CHRONYC_LOG"; echo "N----" > "$FAKE_CHRONY"
     echo 4000 > "$FAKE_ID_FILE"
     echo "1000.50 8000.00" > "$ANYWAY_UPTIME"
     export FAKE_MODE=ok FAKE_PTP4L_ACTIVE=yes FAKE_RESTART=now
     export ANYWAY_CHRONY_CONF="$work/chrony-plain.conf"
 }
+gated() { export ANYWAY_CHRONY_CONF="$work/chrony-gated.conf"; }
 selectopts() { grep -c '^selectopts' "$FAKE_CHRONYC_LOG" || true; }
 class()    { awk '$1 == "clockClass" { print $2 }' "$FAKE_STATE"; }
 sets()     { grep -c ' SET GRANDMASTER_SETTINGS_NP' "$FAKE_LOG" || true; }
@@ -245,7 +250,8 @@ same "restart: asked without waiting" "$(grep -c 'try-restart' "$FAKE_SYSTEMCTL_
 # every 10 s, and not every 2 s under a crash-looping serve. The mark
 # names the instance that was running when the restart was asked for: a
 # different instance, with the mark still there, was started since and
-# has been given nothing (serve removes the mark before it raises).
+# has been given nothing (serve leaves a note before it raises, and the
+# mark does not stand beside the note).
 reset; locked; FAKE_MODE=silent
 run check; run check; run stop; run check
 same "silent: one restart, however often asked" "$(restarts)" 1
@@ -262,7 +268,7 @@ same "slow restart: asked again after 20 s" "$(restarts)" 2
 # raise, so this silence is a new one.
 reset; locked; FAKE_MODE=silent
 run check
-rm -f "$ANYWAY_FAILSAFE_MARK"   # serve, before its SET
+echo 1001 > "$ANYWAY_RAISED"   # serve, before its SET
 run check
 same "raised since: a silent ptp4l is restarted again" "$(restarts)" 2
 # The same, had serve not removed it: `stop` does, since a heartbeat was
@@ -283,8 +289,36 @@ run check; FAKE_MODE=ok; fresh_start; run check; FAKE_MODE=silent; run check
 same "silent again after answering: restarted again" "$(restarts)" 2
 # A mark that is not "<number> <number>" is no mark.
 reset; locked; FAKE_MODE=silent
-echo "junk" > "$ANYWAY_FAILSAFE_MARK"; run check
+mkdir -p "$work/state-dir"; echo "junk" > "$ANYWAY_FAILSAFE_MARK"; run check
 same "a junk mark: restarted" "$(restarts)" 1
+# The mark is root's, in root's own folder, and never written through a
+# name serve could plant: serve's folder holds only the note, which the
+# script tests for and removes, and never reads or writes.
+reset; locked; FAKE_MODE=silent
+echo "precious" > "$work/victim"; ln -s "$work/victim" "$ANYWAY_RAISED"
+run check; run check
+same "a planted link as the note: the file it names is untouched" "$(cat "$work/victim")" precious
+same "a planted link as the note: gone after the restart" "$([ -L "$ANYWAY_RAISED" ] && echo there || echo gone)" gone
+reset; locked; FAKE_MODE=silent
+mkdir -p "$work/state-dir"; ln -s "$work/victim" "$ANYWAY_FAILSAFE_MARK"
+run check
+same "a link where the mark goes is replaced, not written through" "$(cat "$work/victim"),$([ -L "$ANYWAY_FAILSAFE_MARK" ] && echo link || echo file)" "precious,file"
+same "the mark's folder is root's alone" "$(stat -c %a "$work/state-dir")" 700
+# A heartbeat or a gate that is not a plain file (a link to a root file,
+# a pipe that would hold the script for ever) is no heartbeat, no gate.
+reset; locked; echo "990 31" > "$work/hb-real"; ln -s "$work/hb-real" "$ANYWAY_HEARTBEAT"
+run check
+same "a heartbeat that is a link is not fresh" "$(class)" 248
+reset; locked; mkfifo "$ANYWAY_HEARTBEAT"
+run check
+same "a heartbeat that is a pipe does not hold the check" "$(class)" 248
+rm -f "$ANYWAY_HEARTBEAT"
+reset; gated; locked; echo "-----" > "$FAKE_CHRONY"; echo "990 31" > "$ANYWAY_HEARTBEAT"
+echo open > "$work/gate-real"; ln -s "$work/gate-real" "$ANYWAY_NTP_GATE"
+run ntp
+same "a gate that is a link is not open" "$(cat "$FAKE_CHRONY")" "N----"
+rm -f "$ANYWAY_NTP_GATE"
+
 # The mark cannot be kept (no folder to write): restart every time, the
 # safe side.
 reset; locked; FAKE_MODE=silent
@@ -306,7 +340,6 @@ same "stop: the next check lowers a claim the stop hook could not" "$(class)" 24
 
 # --- NTP: chrony may select the card (stratum 1) only while serve asks
 # for it ("open" in the gate file) and its heartbeat is fresh.
-gated() { export ANYWAY_CHRONY_CONF="$work/chrony-gated.conf"; }
 reset; fresh_start; echo "-----" > "$FAKE_CHRONY"
 run stop; run check; run ntp
 same "ntp: chrony is left alone when its config has no noselect card" "$(wc -l < "$FAKE_CHRONYC_LOG")" 0
@@ -336,6 +369,19 @@ same "ntp: no gate file is closed" "$(cat "$FAKE_CHRONY")" "N----"
 reset; gated; locked; echo down > "$FAKE_CHRONY"; echo "990 31" > "$ANYWAY_HEARTBEAT"
 run stop; rc=$?
 same "ntp: chronyd not there, the class is still lowered" "$rc,$(class)" "0,248"
+
+# check: ptp4l first, then chrony, so a chronyd that hangs (3 s a
+# command) does not hold the class back.
+reset; gated; locked; echo "-----" > "$FAKE_CHRONY"
+run check
+same "check: ptp4l is lowered before chrony is asked" "$(head -n 1 "$FAKE_ORDER"),$(class),$(cat "$FAKE_CHRONY")" "pmc,248,N----"
+# chrony's config cannot be read: whether it holds the card back is not
+# known, so the card is closed all the same (and never opened).
+reset; locked; echo "-----" > "$FAKE_CHRONY"; export ANYWAY_CHRONY_CONF="$work/no-such-chrony.conf"
+run stop
+same "ntp: config unreadable, closed anyway" "$(cat "$FAKE_CHRONY")" "N----"
+echo open > "$ANYWAY_NTP_GATE"; echo "990 31" > "$ANYWAY_HEARTBEAT"; run ntp
+same "ntp: config unreadable, never opened" "$(cat "$FAKE_CHRONY")" "N----"
 
 # A missing or odd config: defaults, never a command built from its text.
 reset; locked

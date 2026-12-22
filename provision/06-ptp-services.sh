@@ -120,9 +120,19 @@ else
 fi
 # Serving NTP on timehat, chrony may select the card's clock only while
 # GNSS is locked: serve asks, anyway-clock-ntp-gate tells chronyd, and the
-# fail-safe takes it back when serve stops or dies. An earlier version did
-# this with a drop-in that gave serve a capability: gone.
-rm -f /etc/systemd/system/anyway-clock.service.d/20-ntp-gate.conf
+# fail-safe takes it back when serve stops or dies. One more line for the
+# case that the fail-safe script itself is gone or hangs: chronyd is told
+# directly, first, when serve stops. (Only when serving: without the gate
+# chrony uses the card as its own source and must keep it.) The stop
+# hooks are listed again so that this one comes first.
+gate=/etc/systemd/system/anyway-clock.service.d/20-ntp-gate.conf
+if [ "$profile" = timehat ] && grep -qv '^[[:space:]]*\(#\|$\)' "$ETC_DIR/ntp-allow.txt" 2>/dev/null; then
+    install -d -m 0755 "$(dirname "$gate")"
+    printf '# Written by anyway-clock provision/06-ptp-services.sh: serving NTP, the\n# card is noselect whenever serve is not running, also without the\n# fail-safe script.\n[Service]\nExecStopPost=\nExecStopPost=-+/usr/bin/chronyc selectopts GNSS +noselect\nExecStopPost=-+/usr/local/sbin/anyway-clock-failsafe stop\n' > "$tmp2"
+    install_if_changed 0644 "$tmp2" "$gate" && log "serving NTP: chrony gets noselect for the card whenever serve stops"
+else
+    rm -f "$gate"
+fi
 systemctl daemon-reload
 systemctl enable "${units[@]/%/.service}" chrony.service \
     anyway-clock-failsafe.timer anyway-clock-ntp-gate.path >/dev/null

@@ -22,8 +22,11 @@
     is 30 s (was 60) and `serve` restarts without a start limit.
   - The NTP gate no longer needs `serve` to reach chronyd: `serve`
     writes what it asks for and `anyway-clock-ntp-gate.path` (root)
-    applies it. The drop-in `20-ntp-gate.conf` is removed by
-    provisioning; remove it by hand on a manual install.
+    applies it. The drop-in `20-ntp-gate.conf` no longer gives `serve`
+    a capability: it now only tells chronyd first when `serve` stops
+    (replace it by hand on a manual install, getting-started step 4).
+    New metric `anyway_clock_failsafe_withheld`, and a `Fail-safe` line
+    in `status`.
   - A ts2phc journal that cannot be read lowers the class (was: the
     announced class was left standing).
   - ts2phc sample ages are measured on the monotonic clock

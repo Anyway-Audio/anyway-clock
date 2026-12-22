@@ -132,6 +132,16 @@ fn status(common: &Common) -> Result<ExitCode, String> {
         Duration::ZERO,
     );
     print!("{}", status::summary(&s, &report));
+    // The guard, as serve sees it: without it serve announces class 248.
+    match serve::guard_state("systemctl", Duration::from_secs(3)) {
+        serve::Guard::Active => {
+            println!("Fail-safe active (class 248 and no stratum 1 when serve is gone)")
+        }
+        serve::Guard::Missing(why) => {
+            println!("Fail-safe MISSING, serve announces class 248 only: {why}")
+        }
+        serve::Guard::Unknown(why) => println!("Fail-safe not known: {why}"),
+    }
     Ok(ExitCode::from(report.exit_code() as u8))
 }
 

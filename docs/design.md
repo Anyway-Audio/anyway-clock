@@ -181,7 +181,8 @@ Rust servo sit on the same library.
      CLOCK_MONOTONIC), so no step of the system clock makes an old sample
      fresh, and a sample stamped ahead of the clock is refused. That
      clock stops while the machine sleeps, so for 5 s after a sleep no
-     sample is read at all.
+     sample is read at all, and the last lock is forgotten (no holdover
+     is claimed across a sleep).
   2. `ExecStopPost=-+anyway-clock-failsafe stop` on `anyway-clock.service`:
      whenever `serve` leaves (stopped, crashed, killed by the 30 s
      watchdog, or refusing a bad `clock.toml` on every start), chrony's
@@ -202,13 +203,26 @@ Rust servo sit on the same library.
   dead still leads, and says 248.)
   `serve` gives nothing without the guard. Before any SET that raises
   what ptp4l announces it writes the heartbeat (true at that moment)
-  and removes the guard's mark; when it cannot (a full /run), nothing is
-  raised. When the timer is not active (`systemctl is-active`, asked at
-  the start and every 30 s) it announces what ptp4l starts with and says
-  why; `--without-failsafe` is for a bench with no systemd. When the
+  and a note for the guard (`/run/anyway-clock/raised`); when it cannot
+  (a full /run), nothing is raised. When the timer is not active or its
+  check fails (`systemctl is-active` and `is-failed`, asked at the start
+  and every 30 s) it announces what ptp4l starts with and says why, in
+  its journal, in `status` (the `Fail-safe` line) and in the metric
+  `anyway_clock_failsafe_withheld`. A systemctl that does not answer is
+  "not known", asked again on the next pass, and withholds only after
+  three in a row (or before the guard was ever seen), so one slow
+  answer does not take a healthy clock to 248 and back.
+  `--without-failsafe` is for a bench with no systemd. When the
   rendered `ptp4l.conf` names another management socket than this
   version's (the program was replaced and nothing else), it sets the
-  ptp4l on that socket back to 248 and refuses to run.
+  ptp4l on that socket back to 248 and refuses to run; when its own
+  socket is silent and linuxptp's default `/var/run/ptp4l` exists (the
+  configs rendered again, a ptp4l from old units still running), it sets
+  the ptp4l there back to 248 every 30 s and says so.
+  `serve` is not trusted with root's files: the guard's mark is in
+  `/run/anyway-clock-failsafe`, root's alone, written as a new file and
+  moved into place. In `serve`'s folder the guard only tests that names
+  exist, reads plain files (not links, not pipes) and removes names.
   The guard is a POSIX shell script (`contrib/failsafe/`) that needs
   only sh, awk, pmc, chronyc, systemctl and the rendered configs: not
   the `anyway-clock` binary and not `clock.toml`, so the thing that
@@ -218,8 +232,8 @@ Rust servo sit on the same library.
   inside the stop of a unit that the restart is ordered against. A
   silent ptp4l is restarted once and not every 10 s: the guard's mark
   names the instance it asked to replace, and another instance with the
-  mark still there has been given nothing, because `serve` removes the
-  mark before it raises. After a reboot ptp4l starts at 248 from its
+  mark standing has been given nothing, because `serve` leaves its note
+  before it raises and the mark does not stand beside the note. After a reboot ptp4l starts at 248 from its
   config and nothing raises it but a healthy `serve`.
   **How long a good claim can outlive `serve`.** With the stop hook
   (stop, crash, bad settings): under a second. A hung `serve`: the
@@ -229,7 +243,20 @@ Rust servo sit on the same library.
   check itself, so about 43 s (47 s at `--interval 60`) when ptp4l
   answers. When ptp4l has to be restarted, add pmc's time limits (3 s
   for the GET, 3 s for the SET) and ptp4l's stop time (5 s at most,
-  `TimeoutStopSec`): about 58 s at worst. `scripts/test-units.sh` runs
+  `TimeoutStopSec`): about 58 s at worst. The check lowers ptp4l before
+  it asks chronyd, so a chronyd that hangs adds nothing to the class's
+  bound; it adds up to 6 s (two commands, 3 s each) to NTP's. These
+  bounds are for a `serve` that is gone. A lost pulse is seen by a
+  running `serve` on its next pass: within `--interval`, so up to 60 s
+  at `--interval 60` (plus the 3 s a sample may be old).
+  What is left: everything that takes the card back from chronyd runs
+  through the fail-safe script, but for one line. With the script gone,
+  `serve` withholds the class itself, and when `serve` stops the unit's
+  own `ExecStopPost=chronyc selectopts GNSS +noselect` (the drop-in
+  provisioning writes when serving NTP) tells chronyd. A `serve` that
+  runs on with the script gone cannot take the card back when the lock
+  is lost: it asks and nobody applies it. `status` fails then (stratum 1
+  without a lock), and says `Fail-safe MISSING`. `scripts/test-units.sh` runs
   all of this with the real units under a real systemd (Debian 13
   container, linuxptp 4.2, chrony 4.6.1, software timestamps on
   loopback): stop, crash and bad settings under 1 s; hung `serve` 31 s;

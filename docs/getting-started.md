@@ -54,7 +54,16 @@ Serving NTP (`[ntp] serve = true`): open UDP 123 in your firewall to the
 networks in `[ntp] allow` (they are also in the rendered `ntp-allow.txt`),
 and on the timehat profile install `anyway-clock-ntp-gate.path` with the
 other units (step 5): it lets chrony select the card's clock only while
-`serve` says GNSS is locked.
+`serve` says GNSS is locked. Add this drop-in too
+(`sudo systemctl edit anyway-clock`), so that chronyd is told when
+`serve` stops even if the fail-safe script is not there:
+
+```ini
+[Service]
+ExecStopPost=
+ExecStopPost=-+/usr/bin/chronyc selectopts GNSS +noselect
+ExecStopPost=-+/usr/local/sbin/anyway-clock-failsafe stop
+```
 
 Provisioning does both.
 

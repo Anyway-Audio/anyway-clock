@@ -84,6 +84,10 @@ touch /run/fake-pulse
 # The card as the rendered chrony.conf has it when serving NTP: noselect.
 grep -q '^refclock .* refid GNSS .*noselect' /etc/anyway-clock/chrony.conf || bad "the rendered chrony.conf holds the card back"
 printf 'refclock SHM 0 refid GNSS noselect\ncmdport 0\n' > /etc/chrony/chrony.conf
+# Serving NTP: the drop-in provisioning writes (chronyd told first).
+dropin_gate='[Service]\nExecStopPost=\nExecStopPost=-+/usr/bin/chronyc selectopts GNSS +noselect\nExecStopPost=-+/usr/local/sbin/anyway-clock-failsafe stop\n'
+install -d /etc/systemd/system/anyway-clock.service.d
+printf '%b' "$dropin_gate" > /etc/systemd/system/anyway-clock.service.d/20-ntp-gate.conf
 dropin chrony.service '[Unit]\nConditionCapability=\n[Service]\nExecStart=\nExecStart=!/usr/sbin/chronyd -x\n'
 systemctl daemon-reload
 systemctl restart chrony || bad "chronyd starts"
@@ -112,6 +116,9 @@ same "A serve has no capability" "$(awk '$1 == "CapEff:" { print $2 }' "/proc/$p
 same "A the read-write socket is root's and the group's" "$(stat -c '%U:%G %a' $uds)" "root:anyway-clock 660"
 runuser -u nobody -- timeout 4 pmc -u -b 0 -d 110 -s $uds -i /tmp/stranger 'SET PRIORITY1 5' >/dev/null 2>&1
 same "A a stranger's SET changes nothing" "$(priority1)" 128
+
+# (ANYWAY_TEST_ONLY_SETUP=1, with ANYWAY_TEST_KEEP=1: stop here.)
+[ -n "${ANYWAY_TEST_ONLY_SETUP:-}" ] && exit 0
 
 # --- B. stop.
 systemctl stop anyway-clock
@@ -174,7 +181,8 @@ systemctl start anyway-clock-failsafe.service
 expect "G the guard replaces the silent ptp4l" 20 replaced
 systemctl start anyway-clock
 healthy G
-same "G serve removed the guard's mark before it raised" "$([ -e /run/anyway-clock/failsafe-restarted ] && echo there || echo gone)" gone
+same "G serve left its note before it raised" "$([ -f /run/anyway-clock/raised ] && echo there || echo missing)" there
+same "G the guard's mark is in a folder of root's alone" "$(stat -c '%U %a' /run/anyway-clock-failsafe)" "root 700"
 before="$(instance)"
 echo 'profil = "typo"' >> /etc/anyway-clock/clock.toml   # serve does not come back
 kill -STOP "$(systemctl show -p MainPID --value anyway-ptp4l)"
@@ -249,8 +257,32 @@ healthy K
 mv /usr/local/sbin/anyway-clock-failsafe /root/
 expect "M no script: serve takes class 6 back itself" 50 is_class 248
 said "M serve says why" 90 'withheld'
+text="$(anyway-clock status --config /etc/anyway-clock/clock.toml 2>/dev/null || true)"
+case "$text" in *"Fail-safe MISSING"*) ok "M status says so" ;; *) bad "M status says so" ;; esac
+# Without the script only the drop-in's own line can tell chronyd.
+systemctl stop anyway-clock
+expect "M no script, serve stopped: the card is noselect all the same" 3 is_card "N----"
+systemctl start anyway-clock
 mv /root/anyway-clock-failsafe /usr/local/sbin/
 expect "M the script back: class 6 again" 50 is_class 6
+
+# --- N. the configs rendered again, but a ptp4l from old units still
+# runs on linuxptp's default socket with class 6, and ours is silent.
+systemctl stop anyway-ptp4l
+sed 's#^uds_address .*#uds_address /var/run/ptp4l#; s#^uds_ro_address .*#uds_ro_address /var/run/ptp4lro#' /etc/anyway-clock/ptp4l.conf > /root/old-ptp4l.conf
+systemd-run --quiet --unit old-ptp4l /usr/sbin/ptp4l -f /root/old-ptp4l.conf -S
+old=/var/run/ptp4l
+expect "N the old ptp4l answers on its socket" 15 answers_old
+# (Under old units serve is root and reaches that socket; here it runs
+# under this version's unit, so the socket is opened to its group.)
+chgrp anyway-clock $old
+timeout 4 pmc -u -b 0 -d 110 -s $old 'SET GRANDMASTER_SETTINGS_NP clockClass 6 clockAccuracy 0xfe offsetScaledLogVariance 0xffff currentUtcOffset 37 leap61 0 leap59 0 currentUtcOffsetValid 1 ptpTimescale 1 timeTraceable 1 frequencyTraceable 1 timeSource 0x20' >/dev/null
+same "N class 6 left standing there" "$(class $old)" 6
+expect "N serve sets the old ptp4l back" 70 is_old_248
+systemctl stop old-ptp4l
+rm -f /var/run/ptp4l /var/run/ptp4lro
+systemctl start anyway-ptp4l
+healthy N
 
 # --- L. the guard is quiet while all is well, and the script runs under
 # this system's sh.

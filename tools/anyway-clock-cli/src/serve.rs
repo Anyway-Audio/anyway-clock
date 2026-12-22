@@ -652,47 +652,124 @@ const GUARD_CHECK: Duration = Duration::from_secs(30);
 /// The oneshot the timer runs.
 const GUARD_CHECK_UNIT: &str = "anyway-clock-failsafe.service";
 
+/// What is known of the fail-safe guard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Guard {
+    /// Its timer is active and its last check did not fail.
+    Active,
+    /// A definite no, with the reason and what to do.
+    Missing(String),
+    /// systemd gave no answer (in time): not known.
+    Unknown(String),
+}
+
 /// Whether the fail-safe guard is there: its timer active (`systemctl
 /// is-active`) and its last check not failed (`is-failed`: a script that
 /// is not installed fails every run). Without it a class given to ptp4l
-/// would stand when `serve` is gone.
-pub fn guard_active(systemctl: &str) -> Result<(), String> {
-    let ask = |verb: &str, unit: &str| {
+/// would stand when `serve` is gone. A systemctl that does not answer in
+/// `timeout`, cannot be run, or complains (no bus) is "not known", not
+/// "no".
+pub fn guard_state(systemctl: &str, timeout: Duration) -> Guard {
+    // `--quiet`: an honest "no" is an exit status with nothing said.
+    let ask = |verb: &str, unit: &str| -> Result<bool, String> {
         let args = [verb, "--quiet", unit].map(String::from);
-        anyway_clock_core::run::Command::new(systemctl, &args, Duration::from_secs(3)).output()
+        match anyway_clock_core::run::Command::new(systemctl, &args, timeout).output() {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::Other && e.to_string().ends_with(": ") => {
+                Ok(false)
+            }
+            Err(e) => Err(e.to_string()),
+        }
     };
     let fix =
         "install and start it (docs/getting-started.md step 5), or run with --without-failsafe";
-    ask("is-active", GUARD_TIMER)
-        .map_err(|e| format!("the fail-safe timer ({GUARD_TIMER}) is not active ({e}): {fix}"))?;
+    match ask("is-active", GUARD_TIMER) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Guard::Missing(format!(
+                "the fail-safe timer ({GUARD_TIMER}) is not active: {fix}"
+            ));
+        }
+        Err(e) => return Guard::Unknown(format!("whether the fail-safe timer is active: {e}")),
+    }
     // is-failed succeeds when the unit HAS failed.
     match ask("is-failed", GUARD_CHECK_UNIT) {
-        Ok(_) => Err(format!(
+        Ok(true) => Guard::Missing(format!(
             "the fail-safe check ({GUARD_CHECK_UNIT}) fails: see its journal; {fix}"
         )),
-        Err(_) => Ok(()),
+        Ok(false) => Guard::Active,
+        Err(e) => Guard::Unknown(format!("whether the fail-safe check works: {e}")),
     }
 }
 
-/// The program was replaced and the configs were not rendered again: the
-/// running ptp4l listens where the old version put its socket, out of
-/// this version's reach, with whatever class it was last given and (the
-/// old units) nothing to take it back. Sets that ptp4l back to what it
-/// starts with, and says what to do. `Some`: serve must not go on.
-fn refuse_stale_install(settings: &Settings, options: &Options) -> Option<String> {
-    let conf = options.rendered.as_ref()?.join("ptp4l.conf");
-    let old = stale_socket(
-        &std::fs::read_to_string(&conf).ok()?,
-        &settings.linuxptp.uds,
-    )?;
+/// How many answers of "not known" in a row withhold the class.
+const GUARD_UNKNOWN_LIMIT: u32 = 3;
+
+/// Turns what is known of the guard, look after look, into "withhold or
+/// not": a definite no at once, "not known" only after
+/// [`GUARD_UNKNOWN_LIMIT`] in a row (one slow systemctl must not take a
+/// healthy clock to class 248 and back).
+#[derive(Debug, Default)]
+pub struct GuardWatch {
+    unknown: u32,
+    /// The guard has been seen active at least once.
+    seen: bool,
+}
+
+impl GuardWatch {
+    /// Takes one look's result into `withhold`. True: look again on the
+    /// next pass, not in [`GUARD_CHECK`].
+    pub fn take(&mut self, guard: Guard, withhold: &mut Option<String>) -> bool {
+        match guard {
+            Guard::Active => {
+                self.unknown = 0;
+                self.seen = true;
+                *withhold = None;
+                false
+            }
+            Guard::Missing(why) => {
+                self.unknown = 0;
+                *withhold = Some(why);
+                false
+            }
+            Guard::Unknown(why) => {
+                self.unknown += 1;
+                // Never yet seen: nothing is given on "not known".
+                if (!self.seen || self.unknown >= GUARD_UNKNOWN_LIMIT) && withhold.is_none() {
+                    *withhold = Some(format!(
+                        "the fail-safe guard could not be asked after {} times ({why})",
+                        self.unknown
+                    ));
+                }
+                true
+            }
+        }
+    }
+}
+
+/// linuxptp's default management socket, where an install from before
+/// this program's own socket folder has its ptp4l.
+const LEGACY_SOCKET: &str = "/var/run/ptp4l";
+
+/// The old default socket, when it exists and is not the one the settings
+/// name: a ptp4l from old units may still run there, out of reach, with
+/// the class it was last given.
+pub fn legacy_socket(uds: &str, exists: &dyn Fn(&str) -> bool) -> Option<&'static str> {
+    let plain = |p: &str| p.replace("/var/run/", "/run/");
+    (plain(uds) != plain(LEGACY_SOCKET) && exists(LEGACY_SOCKET)).then_some(LEGACY_SOCKET)
+}
+
+/// Sets the ptp4l on `socket` back to what ptp4l starts with, and says
+/// what was found.
+fn set_back(settings: &Settings, socket: &str) -> String {
     let pmc = Pmc {
         program: settings.linuxptp.pmc.clone(),
-        uds_ro: old.clone(),
-        uds: old.clone(),
+        uds_ro: socket.to_string(),
+        uds: socket.to_string(),
         domain: settings.domain,
         timeout: Duration::from_secs(3),
     };
-    let done = match pmc.snapshot().grandmaster {
+    match pmc.snapshot().grandmaster {
         Ok(g) => {
             let start = GrandmasterSettings {
                 utc_offset: g.utc_offset,
@@ -714,7 +791,37 @@ fn refuse_stale_install(settings: &Settings, options: &Options) -> Option<String
             }
         }
         Err(e) => format!("no ptp4l answers there ({e})"),
-    };
+    }
+}
+
+/// The lock is remembered as an `Instant`, which stops while the machine
+/// sleeps: after a sleep the time since the lock is not known, so the
+/// lock is forgotten (no holdover is claimed from it). `asleep` is the
+/// time spent asleep since boot (CLOCK_BOOTTIME less CLOCK_MONOTONIC).
+/// True when a sleep was seen.
+pub fn forget_lock_after_sleep(seen: &mut Option<f64>, asleep: f64, memory: &mut Memory) -> bool {
+    let slept = seen.is_some_and(|before| asleep - before > 0.5);
+    *seen = Some(asleep);
+    if slept {
+        memory.last_lock = None;
+        memory.last_lock_written = None;
+        memory.forget_lock = true;
+    }
+    slept
+}
+
+/// The program was replaced and the configs were not rendered again: the
+/// running ptp4l listens where the old version put its socket, out of
+/// this version's reach, with whatever class it was last given and (the
+/// old units) nothing to take it back. Sets that ptp4l back to what it
+/// starts with, and says what to do. `Some`: serve must not go on.
+fn refuse_stale_install(settings: &Settings, options: &Options) -> Option<String> {
+    let conf = options.rendered.as_ref()?.join("ptp4l.conf");
+    let old = stale_socket(
+        &std::fs::read_to_string(&conf).ok()?,
+        &settings.linuxptp.uds,
+    )?;
+    let done = set_back(settings, &old);
     Some(format!(
         "{} is from another version of anyway-clock: its management socket is {old}, this version's is {}. {done}. Render the configs again and install this version's units (run provisioning again, or docs/getting-started.md steps 4 and 5)",
         conf.display(),
@@ -776,10 +883,15 @@ pub fn run(
     let mut last_role_error = None;
     let mut last_role = None;
     let heartbeat_path = last_lock_path.with_file_name("heartbeat");
-    let mark_path = last_lock_path.with_file_name("failsafe-restarted");
+    let raised_path = last_lock_path.with_file_name("raised");
     let gate_path = last_lock_path.with_file_name("ntp-gate");
     let mut heartbeat_said = None;
     let mut guard_checked: Option<Instant> = None;
+    let mut guard_watch = GuardWatch::default();
+    let mut guard_again = false;
+    let mut asleep_seen = None;
+    let mut legacy_checked: Option<Instant> = None;
+    let mut legacy_said = String::new();
     let notifier = Notifier::from_env();
     notifier.send("READY=1");
     loop {
@@ -804,9 +916,36 @@ pub fn run(
         );
         // Is the guard there to take a class back? Asked at the start
         // and every 30 s.
-        if !options.without_failsafe && guard_checked.is_none_or(|t| t.elapsed() >= GUARD_CHECK) {
-            memory.withhold = guard_active("systemctl").err();
+        if !options.without_failsafe
+            && (guard_again || guard_checked.is_none_or(|t| t.elapsed() >= GUARD_CHECK))
+        {
+            let guard = guard_state("systemctl", Duration::from_secs(3));
+            guard_again = guard_watch.take(guard, &mut memory.withhold);
             guard_checked = Some(Instant::now());
+        }
+        // A sleep since the last pass: how long ago the lock was is not
+        // known any more.
+        if let Ok(asleep) = crate::clock::asleep() {
+            if forget_lock_after_sleep(&mut asleep_seen, asleep, &mut memory) {
+                eprintln!("anyway-clock: the machine slept: the last lock is forgotten (no holdover from it)");
+            }
+        }
+        // Our socket silent and linuxptp's default one there: a ptp4l
+        // from old units, which nothing else would take a class from.
+        if report.announced().is_none() && legacy_checked.is_none_or(|t| t.elapsed() >= GUARD_CHECK)
+        {
+            legacy_checked = Some(Instant::now());
+            if let Some(old) = legacy_socket(&settings.linuxptp.uds, &|p| Path::new(p).exists()) {
+                let line = format!(
+                    "ptp4l does not answer on {}, and {old} exists (units from another version?): {}. Install this version's units (docs/getting-started.md step 5)",
+                    settings.linuxptp.uds,
+                    set_back(settings, old)
+                );
+                if line != legacy_said {
+                    eprintln!("anyway-clock: {line}");
+                    legacy_said = line;
+                }
+            }
         }
         // The NTP gate: serve writes what it asks for, and the root
         // helper (anyway-clock-ntp-gate.path) tells chronyd. Closing
@@ -833,15 +972,13 @@ pub fn run(
             .is_ok_and(|t| t.synchronised());
         let utc = utc(&leaps, now, date_trusted);
         // Before anything is raised: the heartbeat (true now, ptp4l
-        // announces no more than can be shown), and the guard's mark
-        // gone (it says "this ptp4l has been given nothing").
+        // announces no more than can be shown), and a note for the
+        // guard, whose mark "this ptp4l has been given nothing" does not
+        // stand beside it.
         let mut before_raise = || {
             write_heartbeat(&heartbeat_path, options.interval)?;
-            match std::fs::remove_file(&mark_path) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(format!("{}: {e}", mark_path.display())),
-            }
+            write_atomic(&raised_path, &format!("{}\n", unix_now()), false)
+                .map_err(|e| format!("{}: {e}", raised_path.display()))
         };
         let mut lines = pass_gated(
             &pmc,
@@ -906,6 +1043,7 @@ pub fn run(
             set_failures: memory.set_failures,
             identities: options.identities,
             sm_tlv: smtx::wanted(settings).then_some((memory.sm_sent, memory.sm_failures)),
+            withheld: Some(memory.withhold.is_some()),
         };
         let rendered = metrics::format(settings, &report, &cx);
         if let Ok(mut t) = text.lock() {
@@ -1741,40 +1879,148 @@ mod tests {
         assert!(!q.time_traceable && !q.ptp_timescale && !q.utc_offset_valid);
     }
 
+    /// A stand-in systemctl: the timer's state and the check's, each
+    /// "yes", "no", "slow" (does not answer in time) or "bus" (an error).
+    fn fake_systemctl(dir: &Path, timer: &str, check: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let p = dir.join(format!("systemctl-{timer}-{check}"));
+        let arm = |v: &str| match v {
+            "yes" => "exit 0",
+            "no" => "exit 3",
+            "slow" => "sleep 30",
+            _ => "echo 'Failed to connect to bus' >&2; exit 1",
+        };
+        std::fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\ncase \"$1 $3\" in\n\"is-active anyway-clock-failsafe.timer\") {} ;;\n\"is-failed anyway-clock-failsafe.service\") {} ;;\n*) exit 9 ;;\nesac\n",
+                arm(timer),
+                arm(check)
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p.to_str().unwrap().to_string()
+    }
+
     #[test]
     fn the_guard_must_be_there_and_working() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("anyway-clock-guard-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        // A stand-in systemctl: $1 the timer's state, $2 the check's.
-        let fake = |timer: &str, check: &str| {
-            let p = dir.join(format!("systemctl-{timer}-{check}"));
-            std::fs::write(
-                &p,
-                format!(
-                    "#!/bin/sh\ncase \"$1 $3\" in\n\"is-active anyway-clock-failsafe.timer\") [ {timer} = active ] ;;\n\"is-failed anyway-clock-failsafe.service\") [ {check} = failed ] ;;\n*) exit 9 ;;\nesac\n"
-                ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-            p.to_str().unwrap().to_string()
+        let t = Duration::from_millis(300);
+        assert_eq!(
+            guard_state(&fake_systemctl(&dir, "yes", "no"), t),
+            Guard::Active
+        );
+        let Guard::Missing(e) = guard_state(&fake_systemctl(&dir, "no", "no"), t) else {
+            panic!("an inactive timer is a definite no");
         };
-        assert_eq!(guard_active(&fake("active", "ok")), Ok(()));
-        let e = guard_active(&fake("inactive", "ok")).unwrap_err();
         assert!(
             e.contains("anyway-clock-failsafe.timer") && e.contains("--without-failsafe"),
             "{e}"
         );
         // The timer runs, but its check fails every time (the script is
         // not installed, say): no guard.
-        let e = guard_active(&fake("active", "failed")).unwrap_err();
+        let Guard::Missing(e) = guard_state(&fake_systemctl(&dir, "yes", "yes"), t) else {
+            panic!("a failing check is a definite no");
+        };
         assert!(
             e.contains("anyway-clock-failsafe.service") && e.contains("fails"),
             "{e}"
         );
-        assert!(guard_active("/nonexistent/systemctl").is_err());
+        // No answer in time, or an error that is not an answer: not known.
+        for (timer, check) in [("slow", "no"), ("bus", "no"), ("yes", "slow")] {
+            assert!(
+                matches!(
+                    guard_state(&fake_systemctl(&dir, timer, check), t),
+                    Guard::Unknown(_)
+                ),
+                "{timer} {check}"
+            );
+        }
+        assert!(matches!(
+            guard_state("/nonexistent/systemctl", t),
+            Guard::Unknown(_)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_slow_answer_about_the_guard_withholds_nothing() {
+        // A healthy clock must not go 6, 248, 6 because systemctl was
+        // slow once: "not known" is asked again on the next pass, and
+        // only three in a row withhold. A definite "no" withholds at once.
+        let unknown = || Guard::Unknown("systemctl did not finish in 3s".into());
+        // At the start, before the guard was ever seen, "not known"
+        // gives nothing.
+        let mut w = GuardWatch::default();
+        let mut withhold = None;
+        assert!(w.take(unknown(), &mut withhold));
+        assert!(withhold.is_some());
+        assert!(!w.take(Guard::Active, &mut withhold));
+        assert_eq!(withhold, None);
+        assert!(
+            w.take(unknown(), &mut withhold),
+            "asked again on the next pass"
+        );
+        assert_eq!(withhold, None);
+        assert!(w.take(unknown(), &mut withhold));
+        assert_eq!(withhold, None);
+        assert!(w.take(unknown(), &mut withhold));
+        assert!(
+            withhold.as_deref().is_some_and(|e| e.contains("3 times")),
+            "{withhold:?}"
+        );
+        // An answer ends it.
+        assert!(!w.take(Guard::Active, &mut withhold));
+        assert_eq!(withhold, None);
+        // One unknown between good answers does not add up.
+        w.take(unknown(), &mut withhold);
+        w.take(Guard::Active, &mut withhold);
+        w.take(unknown(), &mut withhold);
+        w.take(unknown(), &mut withhold);
+        assert_eq!(withhold, None);
+        assert!(!w.take(
+            Guard::Missing("the timer is not active".into()),
+            &mut withhold
+        ));
+        assert_eq!(withhold.as_deref(), Some("the timer is not active"));
+        // Not known after a definite no: still withheld.
+        w.take(unknown(), &mut withhold);
+        assert!(withhold.is_some());
+    }
+
+    #[test]
+    fn the_old_default_socket_is_tried_when_ours_is_silent() {
+        // Configs rendered again, old units, old ptp4l still running: it
+        // listens on linuxptp's default socket.
+        assert_eq!(
+            legacy_socket("/run/anyway-ptp4l/ptp4l", &|p| p == "/var/run/ptp4l"),
+            Some("/var/run/ptp4l")
+        );
+        assert_eq!(legacy_socket("/run/anyway-ptp4l/ptp4l", &|_| false), None);
+        // The settings name that socket themselves: it is not "old".
+        assert_eq!(legacy_socket("/var/run/ptp4l", &|_| true), None);
+        assert_eq!(legacy_socket("/run/ptp4l", &|_| true), None);
+    }
+
+    #[test]
+    fn a_sleep_forgets_the_last_lock() {
+        // The lock is remembered on a clock that stops in sleep: an hour
+        // asleep would read as a second, and holdover (class 7) be
+        // claimed on a card nobody steered for an hour.
+        let mut m = Memory {
+            last_lock: Some(Instant::now()),
+            last_lock_written: Some(Instant::now()),
+            ..Memory::default()
+        };
+        let mut seen = None;
+        assert!(!forget_lock_after_sleep(&mut seen, 120.0, &mut m));
+        assert!(!forget_lock_after_sleep(&mut seen, 120.2, &mut m));
+        assert!(m.last_lock.is_some());
+        assert!(forget_lock_after_sleep(&mut seen, 3720.0, &mut m));
+        assert!(m.last_lock.is_none() && m.last_lock_written.is_none() && m.forget_lock);
     }
 
     #[test]
