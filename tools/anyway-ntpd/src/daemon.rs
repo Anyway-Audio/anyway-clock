@@ -34,7 +34,7 @@ use crate::client::{ClientCore, Serve};
 use crate::clocks;
 use crate::config::{Config, Steer};
 use crate::control::{self, Request};
-use crate::discipline::{SteeredClock, VirtualClock};
+use crate::discipline::{SteeredClock, VirtualClock, in_words};
 use crate::socket::StampedSocket;
 
 /// Control connections served side by side; one more drops the oldest.
@@ -454,6 +454,11 @@ fn apply_offer(shared: &Shared, said: Option<Serve>) {
             return;
         }
     };
+    if let Some(mut c) = shared.client()
+        && let Err(e) = c.state_errors(matches!(said, Serve::Offer(_)), now.boot_s)
+    {
+        eprintln!("anyway-ntpd: stating the clock's errors to the kernel: {e}");
+    }
     match said {
         Serve::Offer(o) => {
             if let Err(e) = shared.service().set_offer(o, &now) {
@@ -630,7 +635,9 @@ fn handle(shared: &Shared, request: Request) -> Value {
         Request::Tracking => match shared.client() {
             None => control::error("no [client]"),
             Some(c) => {
-                let d = c.discipline();
+                let d = c.discipline(now.boot_s);
+                let estimated_s = d.estimated_error_ns.map(|ns| ns * 1e-9);
+                let max_s = c.root_distance_s(now.boot_s);
                 let last = c.last.as_ref().map(|(u, at, a)| {
                     json!({
                         "ago_s": now.boot_s - at,
@@ -656,6 +663,11 @@ fn handle(shared: &Shared, request: Request) -> Value {
                     // system clock is the one steered.
                     "clock_minus_system_s": c.clock_now().since(Timestamp::now()).to_seconds(),
                     "state": d.state.name(),
+                    // The word is never to be shown alone.
+                    "summary": in_words(d.state, c.lock_window_s(), estimated_s, max_s),
+                    "estimated_error_s": estimated_s,
+                    "max_error_s": max_s,
+                    "readings_within_s": c.lock_window_s(),
                     "freq_ppb": d.freq_ppb,
                     "updates": c.stats.updates,
                     "steps": c.stats.steps,

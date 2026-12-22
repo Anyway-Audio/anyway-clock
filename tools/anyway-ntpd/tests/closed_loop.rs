@@ -22,6 +22,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use anyway_clock_discipline::ServoKind;
+use anyway_clock_discipline::sys::SysState;
 use anyway_ntp::packet::{Leap, ReferenceId};
 use anyway_ntp::peers::{LargeStep, Peers, PeersConfig, SteerOn};
 use anyway_ntp::server::{ServerState, reply};
@@ -144,6 +145,11 @@ struct Figures {
     late_steps: usize,
     untruthful: usize,
     updates: usize,
+    /// Seconds "locked", and those with the clock further off than the
+    /// estimate said beside it (half the paths' asymmetry allowed for,
+    /// which no client can see).
+    locked: usize,
+    beyond: usize,
     final_polls: Vec<i8>,
 }
 
@@ -205,6 +211,7 @@ fn run(sc: &Scenario, seed: u64, how: Loop) -> Figures {
     let (mut untruthful, mut updates) = (0, 0);
     let mut served: Option<(f64, f64)> = None;
     let mut nonce = 1u64;
+    let (mut locked, mut beyond) = (0usize, 0usize);
     let mut t = 0.0;
     macro_rules! take_update {
         () => {{
@@ -286,6 +293,15 @@ fn run(sc: &Scenario, seed: u64, how: Loop) -> Figures {
                 let covers = served
                     .is_none_or(|(at, d)| clock.err_s.abs() <= d + anyway_ntp::PHI * (s - at));
                 untruthful += usize::from(!covers);
+                if let Some((at, _)) = served {
+                    let st = disc.status(s - at);
+                    if st.state == SysState::Locked {
+                        let e = st.estimated_error_ns.unwrap() * 1e-9;
+                        locked += 1;
+                        beyond += usize::from(clock.err_s.abs() > e + sc.path.asym_s / 2.0);
+                        assert!(e <= 0.005, "{}: locked, within {e} s", sc.name);
+                    }
+                }
             }
             s += 1.0;
         }
@@ -302,6 +318,8 @@ fn run(sc: &Scenario, seed: u64, how: Loop) -> Figures {
             .count(),
         untruthful,
         updates,
+        locked,
+        beyond,
         final_polls: peers.report(sc.duration_s).iter().map(|r| r.poll).collect(),
     }
 }
@@ -326,6 +344,11 @@ fn check(sc: &Scenario) {
         assert_eq!(
             f.untruthful, 0,
             "{}: the served distance understated the error",
+            sc.name
+        );
+        assert!(
+            f.locked > 0 && f.beyond * 100 <= f.locked,
+            "{}: {f:?}",
             sc.name
         );
         assert!(f.rms_s < sc.rms_max_s, "{}: RMS {}", sc.name, f.rms_s);
@@ -550,6 +573,7 @@ fn the_first_hour_on_every_path() {
                 let what = format!("{} seed {seed}, {natural}: {f:?}", sc.name);
                 assert!(f.rms_s < rms_max_s && f.peak_s < peak_max_s, "{what}");
                 assert_eq!((f.untruthful, f.steps), (0, 0), "{what}");
+                assert!(f.beyond * 100 <= f.locked, "{what}");
             }
         }
     }

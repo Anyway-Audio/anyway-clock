@@ -456,7 +456,18 @@ same readings in random orders the new one is better in 97 % (median
 42 % only, though its bad cases are milder. So it buys safety from a bad
 start, not better steering after a good one.
 
-"Locked" allows for the noise, but never further than 5 ms from the
+"Locked" is said of the readings: the last four fell within three times
+their noise, at least 1 ms and at most 5. It is not a bound on the true
+error (in the first client's noise the clock is over 2 ms off for a
+sixth of the time it says so, by the review's measure), so the status
+never gives the word alone: `tracking`'s `summary` reads "locked: readings
+within 5.0 ms; estimated error 2.1 ms, at most 48.0 ms". The estimate is
+the servo's belief and three of its standard deviations; in the
+simulation the true error was inside it at least 99.5 % of the time, but
+an error all the servers share is not in it, and only "at most", the root
+distance, covers that. And with noisy readings "locked" also needs the
+estimate to be within 5 ms: on a public pool that comes later in the
+first hour, for some runs after it. The readings are held to 5 ms from the
 servers: fed the first client's offsets and jitters, it says "locked" at
 none of the readings more than 5 ms off.
 
@@ -578,19 +589,21 @@ is done.
 Never run yet by anyone: `SystemClock::take_over` from this daemon. The
 tests stand a virtual clock in for it.
 
-Two things in the kernel it leaves alone, for now:
+What it does with the rest of the kernel's clock state:
 
-- **The tick.** chronyd moves the clock with the kernel's tick as well as
-  its frequency; this daemon only ever writes the frequency (held to
-  500 ppm). So the tick stays as it was found, and there is nothing to
-  put back; the frequency left at the end goes with it.
-- **`STA_UNSYNC`.** The kernel copies the time to the RTC only while this
-  bit is clear, and `timedatectl` reads "synchronized" from it. The
-  daemon neither sets nor clears it, so after chronyd it may say
-  "synchronized" on chronyd's word until the kernel's own error estimate
-  runs out, and it does not count as evidence in B2. To be right, the
-  daemon has to state its errors to the kernel with it, and set it when
-  it has no time: that comes before provisioning installs the daemon.
+- **The tick** it leaves alone. chronyd moves the clock with the kernel's
+  tick as well as its frequency; this daemon only ever writes the
+  frequency (held to 500 ppm). So the tick stays as it was found, and
+  there is nothing to put back; the frequency left at the end goes with
+  it.
+- **`STA_UNSYNC`, `maxerror` and `esterror`** it states truthfully. The
+  kernel copies the time to the RTC only while `STA_UNSYNC` is clear, and
+  `timedatectl` reads "synchronized" from it. The daemon sets the bit when
+  it takes the clock over (another program's claim is not its own),
+  clears it with every state it serves, giving the root distance and the
+  estimated error, and sets it when it has no time and when it stops. If
+  it dies, the kernel's own error grows by 500 ppm until it sets the bit
+  itself.
 
 ### Bench run B2: the system clock, from servers only
 

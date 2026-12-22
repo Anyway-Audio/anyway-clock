@@ -26,7 +26,7 @@ dependencies = [
 [[package]]
 name = "anyway-clock-discipline"
 version = "0.1.0-beta.8"
-source = "git+https://github.com/Anyway-Audio/anyway-base?rev=c341524bace6d85eda0bcdf81d6da52bc8f5d3b5#c341524bace6d85eda0bcdf81d6da52bc8f5d3b5"
+source = "git+https://github.com/Anyway-Audio/anyway-base?rev=bfe7e7da419379b761c6fc5806af7efc9cb45df8#bfe7e7da419379b761c6fc5806af7efc9cb45df8"
 dependencies = [
  "anyway-ptp-servo",
  "libc",
@@ -62,7 +62,7 @@ dependencies = [
 [[package]]
 name = "anyway-ptp-servo"
 version = "0.1.0-beta.8"
-source = "git+https://github.com/Anyway-Audio/anyway-base?rev=c341524bace6d85eda0bcdf81d6da52bc8f5d3b5#c341524bace6d85eda0bcdf81d6da52bc8f5d3b5"
+source = "git+https://github.com/Anyway-Audio/anyway-base?rev=bfe7e7da419379b761c6fc5806af7efc9cb45df8#bfe7e7da419379b761c6fc5806af7efc9cb45df8"
 
 [[package]]
 name = "anyway-stream-proto"
