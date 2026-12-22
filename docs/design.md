@@ -144,18 +144,23 @@ Rust servo sit on the same library.
   running free looks as good to it as a locked one, so its reach and
   selection would go on giving stratum 1 after the antenna is lost. When
   serving on the timehat profile, the card's refclock is therefore
-  rendered `noselect`, and `serve` lifts it with `chronyc selectopts GNSS
-  -noselect` only while the state is `locked` (class 6), and puts it back
+  rendered `noselect`, and it is lifted (`chronyc selectopts GNSS
+  -noselect`) only while the state is `locked` (class 6), and put back
   at once otherwise. In holdover (class 7, honest for PTP) and while
   doubted, NTP clients therefore get one more than the stratum of
-  chrony's upstream NTP sources, never 1. The gate runs right after each
-  pass's assessment, before the pmc SETs, and is sent again every 60 s,
-  because a restarted chronyd reads `noselect` from its config.
-  Provisioning adds `ExecStopPost=chronyc selectopts GNSS +noselect` to
-  `anyway-clock.service`, so a stopped or crashed `serve` leaves the card
-  unselectable; the unit is `Type=notify` with `WatchdogSec=60` (`serve`
-  pings each pass), so a hung `serve` is killed, the ExecStopPost runs,
-  and it starts again. `selectopts` is in chrony 4.4 and later
+  chrony's upstream NTP sources, never 1. chronyd takes `selectopts`
+  from root or its own user only, and `serve` is neither: it writes the
+  one word it asks for (`open` or `closed`) to `/run/anyway-clock/ntp-gate`,
+  closing right after each pass's assessment, before the pmc SETs, and
+  opening after its heartbeat. `anyway-clock-ntp-gate.path` runs the
+  fail-safe script (`anyway-clock-failsafe ntp`, root) when the file
+  changes, and the script gives chrony the card only for the word `open`
+  with `serve`'s fresh heartbeat beside it. The same rule is applied by
+  the fail-safe timer every 10 s (a restarted chronyd reads `noselect`
+  from its config; a change the path unit missed) and, first of all, by
+  the stop hook of `anyway-clock.service`, so a stopped, crashed or hung
+  `serve` leaves the card unselectable (see "No stale claim" below).
+  `selectopts` is in chrony 4.4 and later
   (Debian 13 has 4.6.1). No `local` line is ever rendered: chrony never
   claims a stratum of its own. The GNSS-against-NTP sanity check reads a
   `noselect` card too (`chronyc sources` marks it `?` but still measures
@@ -164,6 +169,128 @@ Rust servo sit on the same library.
   dropped by the rate limit (`serve` never reads these); it fails when chrony answers at stratum 1
   while GNSS is not locked. Not built: NTS (RFC 8915), which needs a
   certificate the clients trust; few house clients speak it.
+- **No stale claim.** ptp4l keeps the last quality it was given for as
+  long as it runs, and chronyd the card's clock, so neither claim may
+  outlive the program that judged it. Three things take them back, and
+  no one of them is needed for the others:
+  1. `serve` itself, each pass, compares the whole of what ptp4l
+     announces with what it can show and corrects it. A ts2phc journal
+     that cannot be read is "not known": the class goes to 187 or 248,
+     never a standing 6. Sample ages are differences on the journal's own
+     monotonic clock (`journalctl -o short-monotonic` against
+     CLOCK_MONOTONIC), so no step of the system clock makes an old sample
+     fresh, and a sample stamped ahead of the clock is refused. That
+     clock stops while the machine sleeps, so for 5 s after a sleep no
+     sample is read at all, and the last lock is forgotten (no holdover
+     is claimed across a sleep).
+  2. `ExecStopPost=-+anyway-clock-failsafe stop` on `anyway-clock.service`:
+     whenever `serve` leaves (stopped, crashed, killed by the 30 s
+     watchdog, or refusing a bad `clock.toml` on every start), chrony's
+     card is made `noselect` and ptp4l is set back to what it starts
+     with: class 248, accuracy 0xFE, not traceable, the UTC offset not
+     valid.
+  3. `anyway-clock-failsafe.timer`, every 10 s: `serve` writes a
+     heartbeat (`/run/anyway-clock/heartbeat`: when, and for how long it
+     speaks: the time to the next one, at most 5 s, plus 30 s) only while
+     ptp4l announces no more than the honest quality. With no fresh
+     heartbeat the guard takes both back the same way. This covers a
+     stop hook that did not run, failed or timed out.
+  The guard lowers the class, not priority1: with `serve` gone ptp4l
+  keeps its rank and announces class 248 at it. A clock of the same
+  priority1 with a better class wins the election; a clock that ranks
+  below on priority1 does not, whatever its class. (That is the rule
+  "force with priority1 alone" below; a pinned primary whose `serve` is
+  dead still leads, and says 248.)
+  `serve` gives nothing without the guard. Before any SET that raises
+  what ptp4l announces it writes the heartbeat (true at that moment)
+  and a note for the guard (`/run/anyway-clock/raised`); when it cannot
+  (a full /run), nothing is raised. When the timer is not active or its
+  check fails (`systemctl is-active` and `is-failed`, asked at the start
+  and every 30 s) it announces what ptp4l starts with and says why, in
+  its journal, in `status` (the `Fail-safe` line) and in the metric
+  `anyway_clock_failsafe_withheld`. A systemctl that does not answer is
+  "not known", asked again on the next pass, and withholds only after
+  three in a row (or before the guard was ever seen), so one slow
+  answer does not take a healthy clock to 248 and back.
+  `--without-failsafe` is for a bench with no systemd. When the
+  rendered `ptp4l.conf` names another management socket than this
+  version's (the program was replaced and nothing else), it sets the
+  ptp4l on that socket back to 248 and refuses to run; when its own
+  socket is silent and linuxptp's default `/var/run/ptp4l` exists (the
+  configs rendered again, a ptp4l from old units still running), it sets
+  the ptp4l there back to 248 every 30 s and says so.
+  `serve` is not trusted with root's files: the guard's mark is in
+  `/run/anyway-clock-failsafe`, root's alone, written as a new file and
+  moved into place. In `serve`'s folder the guard only tests that names
+  exist, reads plain files (not links, not pipes) and removes names.
+  The guard is a POSIX shell script (`contrib/failsafe/`) that needs
+  only sh, awk, pmc, chronyc, systemctl and the rendered configs: not
+  the `anyway-clock` binary and not `clock.toml`, so the thing that
+  broke `serve` cannot break it. A ptp4l that will not take the SET, or
+  does not answer, is restarted (it starts at 248). The restart is asked
+  for and never waited for (`systemctl --no-block`): the stop hook runs
+  inside the stop of a unit that the restart is ordered against. A
+  silent ptp4l is restarted once and not every 10 s: the guard's mark
+  names the instance it asked to replace, and another instance with the
+  mark standing has been given nothing, because `serve` leaves its note
+  before it raises and the mark does not stand beside the note. After a reboot ptp4l starts at 248 from its
+  config and nothing raises it but a healthy `serve`.
+  **How long a good claim can outlive `serve`.** With the stop hook
+  (stop, crash, bad settings): under a second. A hung `serve`: the
+  watchdog's 30 s, then the hook. With the hook failing as well, the
+  timer alone: the lease (31 s at the default interval, 35 s at a long
+  one) plus up to 10 s to the next check, 1 s of timer accuracy and the
+  check itself, so about 43 s (47 s at `--interval 60`) when ptp4l
+  answers. When ptp4l has to be restarted, add pmc's time limits (3 s
+  for the GET, 3 s for the SET) and ptp4l's stop time (5 s at most,
+  `TimeoutStopSec`): about 58 s at worst. The check lowers ptp4l before
+  it asks chronyd, so a chronyd that hangs adds nothing to the class's
+  bound; it adds up to 6 s (two commands, 3 s each) to NTP's. These
+  bounds are for a `serve` that is gone. A lost pulse is seen by a
+  running `serve` on its next pass: within `--interval`, so up to 60 s
+  at `--interval 60` (plus the 3 s a sample may be old).
+  What is left: everything that takes the card back from chronyd runs
+  through the fail-safe script, but for one line. With the script gone,
+  `serve` withholds the class itself, and when `serve` stops the unit's
+  own `ExecStopPost=chronyc selectopts GNSS +noselect` (the drop-in
+  provisioning writes when serving NTP) tells chronyd. A `serve` that
+  runs on with the script gone cannot take the card back when the lock
+  is lost: it asks and nobody applies it. `status` fails then (stratum 1
+  without a lock), and says `Fail-safe MISSING`. `scripts/test-units.sh` runs
+  all of this with the real units under a real systemd (Debian 13
+  container, linuxptp 4.2, chrony 4.6.1, software timestamps on
+  loopback): stop, crash and bad settings under 1 s; hung `serve` 31 s;
+  timer alone 36 s. The cost: every restart of `serve` shows the network
+  class 248 for about 2 s. Followers stay on the clock when no better
+  one is present, since the Announce changes and the port does not.
+- **Low until the card is set (timehat).** `ptp4l.conf` starts at
+  priority1 255, not the automatic value: after a reboot the card's
+  clock holds whatever it counted from power-on, and a ptp4l that led at
+  128 would serve that to every follower until ts2phc stepped it. `serve`
+  raises priority1 to the automatic or pinned value once GNSS has been
+  locked in this boot, or after `gnss.first_lock_wait_s` (default 300 s
+  since boot) with no lock, when the class (248) already says what the
+  clock is. Lowering is never held back.
+- **UTC offset and leap seconds from the leap table, each pass.**
+  currentUtcOffset, leap59 and leap61 come from the system's
+  leap-seconds list at the current date (IEEE 1588-2019 9.4: the leap
+  flags from 12 h before the leap), not from whatever ptp4l held at the
+  last class change. currentUtcOffsetValid is 1 only when the table is
+  not expired and the date that picks its entry is trusted (the system
+  clock's, so: chrony synchronised); otherwise 0 with the flags clear.
+  An expired leap file does not lower the class: what ts2phc does with
+  one is not established here.
+- **Least privilege.** `serve` runs as the user `anyway-clock` with no
+  capability at all; what needs root (telling chronyd, restarting
+  ptp4l) is the fail-safe script's, run by root units. ptp4l and ts2phc keep root for the
+  card but only CAP_NET_ADMIN, CAP_NET_RAW, CAP_NET_BIND_SERVICE and
+  CAP_SYS_TIME (ts2phc: CAP_SYS_TIME, CAP_NET_ADMIN) and a read-only
+  file system; ptp4l sees no devices but PTP clocks. **Who may ask ptp4l:** its management socket is
+  `/run/anyway-ptp4l/ptp4l`, mode 0660, group `anyway-clock`: root and
+  `serve` may SET, nobody else. The read-only socket beside it
+  (`ptp4l-ro`) takes GETs only. ptp4l, without CAP_DAC_OVERRIDE, answers
+  only a client socket it can reach: `status` and `pmc` are run with
+  sudo.
 - **Rank by quality; force with priority1 alone.** A TCXO or OCXO appliance
   takes 128 with or without GNSS lock: it is a better clock than an AVIO
   (249). No lock-dependent priority, no special case. A plain crystal takes

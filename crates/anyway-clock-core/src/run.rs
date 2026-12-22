@@ -4,7 +4,7 @@
 //! Running the helper programs (pmc, chronyc, journalctl) with a time limit.
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -58,6 +58,12 @@ impl<'a> Command<'a> {
             if start.elapsed() >= self.timeout {
                 let _ = child.kill();
                 let _ = child.wait();
+                // The reader threads are left to end on their own, on
+                // purpose: they end when the pipes close, and a child of
+                // the killed program may still hold them open. Joining
+                // here could wait past the time limit this enforces.
+                drop(out_thread);
+                drop(err_thread);
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     format!("{} did not finish in {:?}", self.program, self.timeout),
@@ -80,17 +86,83 @@ impl<'a> Command<'a> {
     }
 }
 
-/// A fresh path for a client's own Unix socket (pmc binds one): in
-/// `$XDG_RUNTIME_DIR` when set, else the temporary folder; unique per
-/// process and call.
-pub fn client_socket_path(prefix: &str) -> PathBuf {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|d| d.is_dir())
-        .unwrap_or_else(std::env::temp_dir);
-    dir.join(format!("anyway-clock-{prefix}.{}.{n}", std::process::id()))
+/// A place for a client's own Unix socket (pmc binds one, and ptp4l
+/// answers to it): a path inside a folder made for this one run, removed
+/// with the socket when dropped.
+///
+/// The folder is new (creating it fails on an existing name, so nobody
+/// can put the name there first) and open to its owner and group only
+/// (0750: ptp4l, run in this program's group and without the power to
+/// pass file permissions, still reaches the socket).
+#[derive(Debug)]
+pub struct ClientSocket {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+/// Where a client socket may go, best first: beside `near` (ptp4l's own
+/// socket: a ptp4l confined by its unit sees its runtime folder, but not
+/// /tmp or a user's folder), then `runtime` (`$XDG_RUNTIME_DIR`, which
+/// `serve`'s unit sets to its own folder), then the temporary folder (an
+/// unconfined ptp4l only).
+pub fn candidates(near: &Path, runtime: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(dir) = near.parent().filter(|d| !d.as_os_str().is_empty()) {
+        out.push(dir.to_path_buf());
+    }
+    out.extend(runtime);
+    out.push(std::env::temp_dir());
+    out
+}
+
+impl ClientSocket {
+    /// A socket path for a client of the server whose socket is `near`.
+    pub fn create(prefix: &str, near: &Path) -> std::io::Result<ClientSocket> {
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+        ClientSocket::create_in(prefix, &candidates(near, runtime))
+    }
+
+    /// A socket path in the first of `bases` that takes a new folder.
+    pub fn create_in(prefix: &str, bases: &[PathBuf]) -> std::io::Result<ClientSocket> {
+        use std::os::unix::fs::DirBuilderExt;
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let mut last = std::io::Error::other("no folder for a client socket");
+        for base in bases {
+            // A few names: one that exists already is passed over.
+            for _ in 0..8 {
+                let n = NEXT.fetch_add(1, Ordering::Relaxed);
+                let dir = base.join(format!("anyway-clock-{prefix}.{}.{n}", std::process::id()));
+                match std::fs::DirBuilder::new().mode(0o750).create(&dir) {
+                    Ok(()) => {
+                        // The mode asked for, whatever the umask took off.
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ =
+                            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750));
+                        let path = dir.join("s");
+                        return Ok(ClientSocket { dir, path });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = e,
+                    Err(e) => {
+                        last = e;
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last)
+    }
+
+    /// The socket's path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ClientSocket {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
 }
 
 #[cfg(test)]
@@ -127,7 +199,73 @@ mod tests {
     }
 
     #[test]
-    fn client_paths_differ_per_call() {
-        assert_ne!(client_socket_path("pmc"), client_socket_path("pmc"));
+    fn a_client_socket_gets_a_folder_of_its_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("anyway-clock-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let missing = base.join("missing");
+        // The first place that takes a new folder is used.
+        let a = ClientSocket::create_in("pmc", &[missing.clone(), base.clone()]).unwrap();
+        let b = ClientSocket::create_in("pmc", &[missing.clone(), base.clone()]).unwrap();
+        assert_ne!(a.path(), b.path());
+        let dir = a.path().parent().unwrap().to_path_buf();
+        assert_eq!(dir.parent().unwrap(), base);
+        // Made by this call, for the owner and its group only: nobody else
+        // can put a name in it first.
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o750, "{mode:o}");
+        // Dropped: the socket (had pmc made one) and the folder go.
+        std::fs::write(a.path(), "").unwrap();
+        drop(a);
+        assert!(!dir.exists());
+        drop(b);
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
+        // Nowhere to make one: an error, not a guessable name.
+        assert!(ClientSocket::create_in("pmc", &[missing]).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_name_someone_made_first_is_never_used() {
+        // M5: a local user who creates the expected name beforehand gets
+        // nothing: create fails on an existing name, and the next is tried.
+        let base = std::env::temp_dir().join(format!("anyway-clock-run2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let first = ClientSocket::create_in("pmc", std::slice::from_ref(&base)).unwrap();
+        let taken = first.path().parent().unwrap().to_path_buf();
+        drop(first);
+        // Pre-create every name the next few calls would pick.
+        let stem = taken.file_name().unwrap().to_str().unwrap();
+        let (head, n) = stem.rsplit_once('.').unwrap();
+        let n: u32 = n.parse().unwrap();
+        for k in 1..=3 {
+            std::fs::create_dir(base.join(format!("{head}.{}", n + k))).unwrap();
+        }
+        let c = ClientSocket::create_in("pmc", std::slice::from_ref(&base)).unwrap();
+        let got = c
+            .path()
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let got_n: u32 = got.rsplit_once('.').unwrap().1.parse().unwrap();
+        assert!(got_n > n + 3, "{got}");
+        drop(c);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn where_a_client_socket_may_go() {
+        let near = std::path::Path::new("/run/anyway-ptp4l/ptp4l-ro");
+        let c = candidates(near, Some("/run/anyway-clock".into()));
+        assert_eq!(c[0], std::path::Path::new("/run/anyway-ptp4l"));
+        assert_eq!(c[1], std::path::Path::new("/run/anyway-clock"));
+        assert_eq!(c.last().unwrap(), &std::env::temp_dir());
+        assert_eq!(candidates(near, None).len(), 2);
     }
 }

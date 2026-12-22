@@ -37,6 +37,9 @@ pub struct Context<'a> {
     pub identities: bool,
     /// SM TLV messages sent and failed, when the settings ask for them.
     pub sm_tlv: Option<(u64, u64)>,
+    /// Whether the honest quality is withheld (class 248 announced)
+    /// because the fail-safe guard is not there; None: not looked at.
+    pub withheld: Option<bool>,
 }
 
 struct Out(String);
@@ -413,6 +416,14 @@ pub fn format(settings: &Settings, r: &Report, cx: &Context) -> String {
         "pmc SETs that failed.",
         cx.set_failures as f64,
     );
+    if let Some(withheld) = cx.withheld {
+        o.one(
+            "failsafe_withheld",
+            "gauge",
+            "1 while the quality is withheld (class 248 announced) because the fail-safe guard is missing or cannot be asked; the reason is in the journal and in status.",
+            if withheld { 1.0 } else { 0.0 },
+        );
+    }
     if let Some((sent, failed)) = cx.sm_tlv {
         o.one(
             "sm_tlv_sent_total",
@@ -460,6 +471,7 @@ mod tests {
             set_failures: 0,
             identities,
             sm_tlv: None,
+            withheld: None,
         }
     }
 
@@ -478,6 +490,7 @@ mod tests {
             leaps_refused: None,
             unix_now: 1_798_761_600,
             ntp: None,
+            uptime: None,
         };
         let r = assess(&s, rd, Role::Primary, None);
         (s, r)

@@ -461,6 +461,108 @@ mod tests {
     }
 
     #[test]
+    fn no_request_head_gets_the_metrics_by_accident() {
+        // A property test without a dependency: heads built from a fixed
+        // pseudo-random sequence out of the pieces a request is made of,
+        // and raw noise. The reader must never panic, and must answer
+        // with the metrics only for GET or HEAD of the exact path with
+        // exactly one allowed Host and no Origin.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: usize| -> usize {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let methods = ["GET", "HEAD", "POST", "get", "", "GET ", "OPTIONS", "G\0T"];
+        let targets = [
+            "/metrics",
+            "/metrics?x=1",
+            "/",
+            "/metrics/",
+            "//metrics",
+            "",
+            "/metrics#a",
+            "*",
+            "/Metrics",
+        ];
+        let versions = ["HTTP/1.1", "HTTP/1.0", "HTTP/2", "", "HTTP/1.", "http/1.1"];
+        let headers = [
+            "Host: 127.0.0.1:9101",
+            "Host: localhost",
+            "Host: example.com",
+            "host:192.0.2.7",
+            "Origin: http://192.0.2.1",
+            "origin:x",
+            "X-A: b",
+            "NoColon",
+            "",
+            ": empty",
+            "Host:",
+            "Host: 127.0.0.1\tx",
+            "HOST : 127.0.0.1",
+        ];
+        let seps = ["\r\n", "\n", "\r", " "];
+        for _ in 0..20_000 {
+            let mut head = String::new();
+            let sep = seps[next(8).min(3) % 4];
+            let sep = if next(10) == 0 { sep } else { "\r\n" };
+            head.push_str(methods[next(methods.len())]);
+            head.push(' ');
+            head.push_str(targets[next(targets.len())]);
+            if next(12) != 0 {
+                head.push(' ');
+            }
+            head.push_str(versions[next(versions.len())]);
+            head.push_str(sep);
+            for _ in 0..next(5) {
+                head.push_str(headers[next(headers.len())]);
+                head.push_str(sep);
+            }
+            head.push_str(sep);
+            if next(20) == 0 {
+                // Noise: any bytes that are still text.
+                head = (0..next(64)).map(|_| char::from(next(128) as u8)).collect();
+            }
+            let asked = read_request(&head);
+            if let Asked::Metrics { head_only } = asked {
+                let mut lines = head.split("\r\n");
+                let first = lines.next().unwrap();
+                let want = if head_only { "HEAD " } else { "GET " };
+                assert!(first.starts_with(want), "{head:?}");
+                let target = first.split(' ').nth(1).unwrap();
+                assert!(
+                    target == "/metrics" || target.starts_with("/metrics?"),
+                    "{head:?}"
+                );
+                let named: Vec<&str> = lines.take_while(|l| !l.is_empty()).collect();
+                let hosts: Vec<&&str> = named
+                    .iter()
+                    .filter(|l| {
+                        l.split(':')
+                            .next()
+                            .unwrap()
+                            .trim()
+                            .eq_ignore_ascii_case("host")
+                    })
+                    .collect();
+                assert_eq!(hosts.len(), 1, "{head:?}");
+                assert!(
+                    !named.iter().any(|l| l
+                        .split(':')
+                        .next()
+                        .unwrap()
+                        .trim()
+                        .eq_ignore_ascii_case("origin")),
+                    "{head:?}"
+                );
+                let host = hosts[0].split_once(':').unwrap().1.trim();
+                assert!(host_allowed(host), "{head:?}");
+            }
+        }
+    }
+
+    #[test]
     fn peers_are_those_of_the_local_subnet() {
         let lan = Prefix::from_netmask(ip("192.168.0.10"), ip("255.255.255.0")).unwrap();
         assert_eq!(lan.len, 24);

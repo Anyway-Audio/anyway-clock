@@ -4,6 +4,7 @@
 //! `anyway-clock`: set-up, health and control for a Raspberry Pi PTP
 //! grandmaster run by linuxptp, chrony and gpsd.
 
+mod clock;
 mod http;
 mod serve;
 mod smtx;
@@ -42,9 +43,14 @@ Usage:
       `serve` applies a waiting role when the lock comes.
   anyway-clock serve [--config FILE] [--metrics ADDR:PORT] [--apply-quality]
                      [--metrics-identities] [--interval SECONDS]
+                     [--without-failsafe]
       Run: check every pass, apply the role, and with --apply-quality
       announce the quality the clock can show. --metrics serves Prometheus
       text at http://ADDR:PORT/metrics, read-only, to the local subnet.
+      Nothing above class 248 is announced unless the fail-safe timer
+      (anyway-clock-failsafe.timer) is active: it takes the class back
+      when serve is gone. --without-failsafe, for a bench with no
+      systemd, announces it anyway.
   anyway-clock survey [--seconds N]
       Average gpsd's 3D fixes for N seconds (default 600) and print the
       [gnss.survey] block for clock.toml, which the GNSS sanity check
@@ -100,7 +106,7 @@ fn since_lock(path: &Path) -> Option<Duration> {
 fn status(common: &Common) -> Result<ExitCode, String> {
     let s = common.settings()?;
     let pmc = pmc_for(&s);
-    let programs = Programs::default();
+    let programs = clock::programs();
     let mut readings = status::read(&s, &pmc, &programs);
     readings.ntp = status::read_ntp(&s, &programs);
     readings.leaps = Some(status::read_leaps(&status::leapfile_path(&s)));
@@ -126,6 +132,16 @@ fn status(common: &Common) -> Result<ExitCode, String> {
         Duration::ZERO,
     );
     print!("{}", status::summary(&s, &report));
+    // The guard, as serve sees it: without it serve announces class 248.
+    match serve::guard_state("systemctl", Duration::from_secs(3)) {
+        serve::Guard::Active => {
+            println!("Fail-safe active (class 248 and no stratum 1 when serve is gone)")
+        }
+        serve::Guard::Missing(why) => {
+            println!("Fail-safe MISSING, serve announces class 248 only: {why}")
+        }
+        serve::Guard::Unknown(why) => println!("Fail-safe not known: {why}"),
+    }
     Ok(ExitCode::from(report.exit_code() as u8))
 }
 
@@ -144,7 +160,10 @@ fn config(common: &Common, out: Option<PathBuf>) -> Result<ExitCode, String> {
             std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             for f in &files {
                 let path = dir.join(f.name);
-                std::fs::write(&path, &f.text).map_err(|e| format!("{}: {e}", path.display()))?;
+                // Whole or not at all: a service restarted mid-write
+                // must not read half a config.
+                anyway_clock_core::files::write_atomic(&path, &f.text, true)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
                 println!("wrote {}", path.display());
             }
         }
@@ -157,7 +176,7 @@ fn pin_command(common: &Common, role: Role) -> Result<ExitCode, String> {
     pin::write_role(&common.role_path(), role)?;
     println!("role kept: {role} ({})", common.role_path().display());
     let pmc = pmc_for(&s);
-    let readings = status::read(&s, &pmc, &Programs::default());
+    let readings = status::read(&s, &pmc, &clock::programs());
     let report = status::assess(&s, readings, role, since_lock(&common.last_lock_path()));
     match report.action {
         None => {
@@ -231,6 +250,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 );
             }
             "--apply-quality" if command == "serve" => serve_opts.apply_quality = true,
+            "--without-failsafe" if command == "serve" => serve_opts.without_failsafe = true,
             "--metrics-identities" if command == "serve" => serve_opts.identities = true,
             "--interval" if command == "serve" => {
                 let v = value(&mut i, a)?;
@@ -263,6 +283,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         "pin" => pin_command(&common, role.ok_or("pin: give primary, backup or auto")?),
         "serve" => {
             let s = common.settings()?;
+            serve_opts.rendered = common.config.parent().map(Path::to_path_buf);
             serve::run(
                 &s,
                 &serve_opts,
@@ -333,6 +354,8 @@ mod tests {
         for f in ["ptp4l.conf", "ts2phc.conf", "chrony.conf", "ntp-allow.txt"] {
             assert!(dir.join(f).is_file(), "{f}");
         }
+        // Nothing but the four files: no temporary file is left.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
