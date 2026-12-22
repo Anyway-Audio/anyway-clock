@@ -25,9 +25,16 @@
 //! ptp4l starts at the priority1 in its config file every time, so after a
 //! restart a pinned clock is automatic again until `anyway-clock serve`
 //! sees it locked and raises it: the same rule, with no special case.
+//!
+//! **A GNSS clock starts last.** Its config file says priority1 255
+//! ([`START_PRIORITY1`]), and the rise to the automatic value is held
+//! until GNSS has locked once in this boot, or a stated wait is over
+//! ([`first_lock_gate`]): after a reboot it does not lead with a card
+//! clock that ts2phc has yet to set.
 
 use std::fmt;
 use std::path::Path;
+use std::time::Duration;
 
 use crate::pmc::{PortState, Snapshot};
 use crate::quality::State;
@@ -149,6 +156,40 @@ pub fn lock(snapshot: &Snapshot, state: State, limit_ns: u64) -> Lock {
     }
 }
 
+/// The priority1 ptp4l starts with on a clock with a GNSS receiver: last
+/// in rank (IEEE 1588-2019 7.6.2.3: 0 to 255, lower wins).
+pub const START_PRIORITY1: u8 = 255;
+
+/// On a GNSS clock, holds a rise in rank until the card's clock has been
+/// set from GNSS once in this boot.
+///
+/// ptp4l starts at once after a reboot, before ts2phc has its first fix.
+/// At the automatic priority1 it would win the lead with a card clock
+/// nobody has set, and then step every follower when ts2phc sets it. So
+/// it starts at [`START_PRIORITY1`], and `lock` (the retake-once-locked
+/// rule's answer) counts only once GNSS is locked now (`state`), or was
+/// locked earlier in this boot (`locked_before`), or `wait` has passed
+/// since boot (`uptime`) with no lock: a clock with no antenna still takes
+/// its rank, late and once.
+pub fn first_lock_gate(
+    lock: Lock,
+    state: State,
+    locked_before: bool,
+    uptime: Option<Duration>,
+    wait: Duration,
+) -> Lock {
+    if state == State::Locked || locked_before || uptime.is_some_and(|u| u >= wait) {
+        return lock;
+    }
+    Lock {
+        locked: false,
+        reason: format!(
+            "no GNSS lock yet in this boot; priority1 stays {START_PRIORITY1} until one, or {} s after boot",
+            wait.as_secs()
+        ),
+    }
+}
+
 /// What to do about priority1 now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -194,15 +235,11 @@ pub fn read_role(path: &Path) -> Result<Role, String> {
     }
 }
 
-/// Writes the role file (through a temporary file, so a reader never sees
-/// half of it).
+/// Writes the role file whole and durably (a temporary file, synced,
+/// renamed, the folder synced): a reader never sees half of it, and a
+/// power cut leaves the old role or the new one, not an empty file.
 pub fn write_role(path: &Path, role: Role) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, format!("{}\n", role.name()))
-        .and_then(|()| std::fs::rename(&tmp, path))
+    crate::files::write_atomic(path, &format!("{}\n", role.name()), true)
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -298,6 +335,56 @@ mod tests {
         let l = lock(&none, State::FreeRunning, 100);
         assert!(!l.locked);
         assert_eq!(l.reason, "ptp4l does not answer");
+    }
+
+    #[test]
+    fn a_gnss_clock_rises_above_its_start_rank_only_after_a_first_lock_or_the_wait() {
+        // I3: ptp4l starts at priority1 255 on a GNSS clock. Until ts2phc
+        // has set the card's clock once in this boot, leading would serve
+        // an unset clock and then step it under every follower.
+        let wait = Duration::from_secs(300);
+        let up = |s| Some(Duration::from_secs(s));
+        let alone = lock(&snap("pmc-leading.txt"), State::FreeRunning, 100);
+        assert!(alone.locked);
+        // Just booted, no lock yet: held, though it leads alone.
+        let g = first_lock_gate(alone.clone(), State::FreeRunning, false, up(20), wait);
+        assert!(!g.locked);
+        assert_eq!(
+            g.reason,
+            "no GNSS lock yet in this boot; priority1 stays 255 until one, or 300 s after boot"
+        );
+        assert_eq!(
+            decide(Role::Auto, 128, START_PRIORITY1, &g),
+            Action::Wait {
+                want: 128,
+                reason: g.reason.clone()
+            }
+        );
+        // Time since boot not known: held.
+        assert!(!first_lock_gate(alone.clone(), State::FreeRunning, false, None, wait).locked);
+        // Locked now: the lock decides.
+        let l = lock(&snap("pmc-leading.txt"), State::Locked, 100);
+        let g = first_lock_gate(l, State::Locked, false, up(20), wait);
+        assert!(g.locked);
+        assert_eq!(
+            decide(Role::Auto, 128, START_PRIORITY1, &g),
+            Action::Set(128)
+        );
+        // Locked earlier in this boot (holdover now): the usual rule.
+        let h = State::Holdover(Duration::from_secs(5));
+        assert!(first_lock_gate(alone.clone(), h, true, up(20), wait).locked);
+        // No lock, but the wait is over (no antenna): the usual rule, so a
+        // TCXO clock still outranks crystal ones.
+        assert!(first_lock_gate(alone.clone(), State::FreeRunning, false, up(300), wait).locked);
+        // The gate never makes an unlocked clock locked.
+        let not = lock(&snap("pmc-uncalibrated.txt"), State::FreeRunning, 100);
+        assert!(!first_lock_gate(not, State::FreeRunning, false, up(900), wait).locked);
+        // A pinned primary waits the same way.
+        let g = first_lock_gate(alone, State::FreeRunning, false, up(20), wait);
+        assert!(matches!(
+            decide(Role::Primary, 128, START_PRIORITY1, &g),
+            Action::Wait { want: 1, .. }
+        ));
     }
 
     #[test]

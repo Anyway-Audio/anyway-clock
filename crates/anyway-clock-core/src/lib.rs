@@ -13,6 +13,7 @@
 #![warn(missing_docs)]
 
 pub mod chrony;
+pub mod files;
 pub mod gpsd;
 pub mod metrics;
 pub mod pin;

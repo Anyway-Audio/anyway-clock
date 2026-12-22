@@ -44,6 +44,8 @@ pub struct Readings {
     pub unix_now: i64,
     /// chronyd's server counters, when serving NTP (None: not serving).
     pub ntp: Option<NtpReadings>,
+    /// How long the machine has been up (None: not known).
+    pub uptime: Option<Duration>,
 }
 
 /// chronyd as an NTP server: its counters and its clients (root only:
@@ -97,6 +99,11 @@ pub struct Programs {
     pub gpsd: SocketAddr,
     /// The time limit of each.
     pub timeout: Duration,
+    /// The journal's clock now: CLOCK_MONOTONIC, seconds. ts2phc's sample
+    /// ages are measured on it. The default reads `/proc/uptime`, which
+    /// agrees on a machine that has not slept ([`ts2phc::uptime`]); the
+    /// program gives the clock itself.
+    pub monotonic: fn() -> Result<f64, String>,
 }
 
 impl Default for Programs {
@@ -106,6 +113,7 @@ impl Default for Programs {
             chronyc: "chronyc".into(),
             gpsd: SocketAddr::from(([127, 0, 0, 1], 2947)),
             timeout: Duration::from_secs(3),
+            monotonic: ts2phc::uptime,
         }
     }
 }
@@ -118,6 +126,7 @@ pub fn read(settings: &Settings, management: &dyn Management, programs: &Program
             &settings.linuxptp.ts2phc_unit,
             Duration::from_secs(20),
             programs.timeout,
+            programs.monotonic,
         )
     });
     Readings {
@@ -134,6 +143,7 @@ pub fn read(settings: &Settings, management: &dyn Management, programs: &Program
         leaps_refused: None,
         unix_now: unix_now(),
         ntp: None,
+        uptime: ts2phc::uptime().ok().map(Duration::from_secs_f64),
     }
 }
 
@@ -322,7 +332,19 @@ pub fn assess_with(
     }
     tracker.note_state(state);
     let honest = quality::honest(state, &settings.oscillator, &settings.policy);
-    let lock = pin::lock(&readings.pmc, state, settings.policy.lock_limit_ns);
+    let mut lock = pin::lock(&readings.pmc, state, settings.policy.lock_limit_ns);
+    if settings.gnss.is_some() {
+        // A GNSS clock starts at priority1 255 and rises only once the
+        // card's clock has been set from GNSS in this boot, or the wait
+        // is over.
+        lock = pin::first_lock_gate(
+            lock,
+            state,
+            since_lock.is_some(),
+            readings.uptime,
+            settings.first_lock_wait,
+        );
+    }
     let mut f = Vec::new();
     let mut add = |level, what, detail: String| {
         f.push(Finding {
@@ -850,6 +872,7 @@ mod tests {
             leaps_refused: None,
             unix_now: 1_798_761_600,
             ntp: None,
+            uptime: None,
         }
     }
 

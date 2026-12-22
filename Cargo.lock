@@ -8,6 +8,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "anyway-clock-core",
  "if-addrs",
+ "libc",
  "socket2",
 ]
 
@@ -16,6 +17,7 @@ name = "anyway-clock-core"
 version = "0.1.0-alpha.1"
 dependencies = [
  "anyway-ntp",
+ "anyway-stream-proto",
  "serde",
  "serde_json",
  "toml",
@@ -29,6 +31,12 @@ dependencies = [
  "anyway-ptp-servo",
  "libc",
 ]
+
+[[package]]
+name = "anyway-dns"
+version = "0.1.0-beta.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f43eca76942f92c689595a59ddc77b10e8f7c0690bfe58deb50c37e8b513ea6"
 
 [[package]]
 name = "anyway-ntp"
@@ -55,6 +63,15 @@ dependencies = [
 name = "anyway-ptp-servo"
 version = "0.1.0-beta.8"
 source = "git+https://github.com/Anyway-Audio/anyway-base?rev=ea21b5a0800e40417e0e163e4936d2e9b6c055db#ea21b5a0800e40417e0e163e4936d2e9b6c055db"
+
+[[package]]
+name = "anyway-stream-proto"
+version = "0.1.0-beta.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "31b5f8f9cae8e198d8dfb29281795ae2d461e53af7e915293543f3bb2a213280"
+dependencies = [
+ "anyway-dns",
+]
 
 [[package]]
 name = "autocfg"

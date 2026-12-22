@@ -52,13 +52,17 @@ Debian's).
 
 Serving NTP (`[ntp] serve = true`): open UDP 123 in your firewall to the
 networks in `[ntp] allow` (they are also in the rendered `ntp-allow.txt`),
-and on the timehat profile add a drop-in so the card's clock is
-unselectable whenever `serve` is not running
-(`sudo systemctl edit anyway-clock`):
+and on the timehat profile install `anyway-clock-ntp-gate.path` with the
+other units (step 5): it lets chrony select the card's clock only while
+`serve` says GNSS is locked. Add this drop-in too
+(`sudo systemctl edit anyway-clock`), so that chronyd is told when
+`serve` stops even if the fail-safe script is not there:
 
 ```ini
 [Service]
-ExecStopPost=-/usr/bin/chronyc selectopts GNSS +noselect
+ExecStopPost=
+ExecStopPost=-+/usr/bin/chronyc selectopts GNSS +noselect
+ExecStopPost=-+/usr/local/sbin/anyway-clock-failsafe stop
 ```
 
 Provisioning does both.
@@ -66,13 +70,41 @@ Provisioning does both.
 ## 5. Services
 
 ```sh
-sudo install -m 644 contrib/systemd/*.service /etc/systemd/system/
+# The user serve runs as.
+sudo install -D -m 644 contrib/sysusers.d/anyway-clock.conf /etc/sysusers.d/anyway-clock.conf
+sudo systemd-sysusers /etc/sysusers.d/anyway-clock.conf
+# The guard that lowers ptp4l's class when serve is not there to judge it.
+sudo install -m 755 contrib/failsafe/anyway-clock-failsafe /usr/local/sbin/
+sudo install -m 644 contrib/systemd/*.service contrib/systemd/*.timer /etc/systemd/system/
+sudo install -m 644 contrib/systemd/*.path /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now anyway-ts2phc anyway-ptp4l anyway-clock
+sudo systemctl enable anyway-clock-failsafe.timer anyway-clock-ntp-gate.path anyway-ts2phc anyway-ptp4l anyway-clock
+# restart, not `enable --now`: a unit that is running keeps its old
+# definition until it is restarted.
+sudo systemctl restart anyway-clock-failsafe.timer anyway-clock-ntp-gate.path anyway-ts2phc anyway-ptp4l anyway-clock
 sudo systemctl restart chrony
 ```
 
+**Upgrading from a version before the fail-safe:** do all of step 4 and
+this step, in order. Replacing the program alone is not an upgrade: the
+running ptp4l stays on its old socket with the class it was last given,
+and the old units have nothing that takes it back. The new `serve` sees
+that (the rendered `ptp4l.conf` names another socket), sets that ptp4l
+back to class 248 and refuses to run until the configs are rendered
+again and these units are installed.
+
 plain-pi: skip `anyway-ts2phc`.
+
+Do not leave out the guard: without it a stopped or broken `serve` leaves
+ptp4l announcing the last class it was given (see
+[design.md](design.md), "No stale claim"). ptp4l's management socket is
+`/run/anyway-ptp4l/ptp4l` (root and the group `anyway-clock`); for a
+manual `pmc`, use sudo and add `-s /run/anyway-ptp4l/ptp4l`.
+
+On the timehat profile ptp4l starts at priority1 255 and `serve` raises
+it to your value once GNSS has locked (or after `gnss.first_lock_wait_s`,
+300 s since boot): until ts2phc has set the card's clock it holds no time
+worth leading with.
 
 ## 6. Check
 

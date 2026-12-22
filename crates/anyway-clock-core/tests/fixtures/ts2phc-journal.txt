@@ -1,5 +1,5 @@
-1797729936.004101 clock ts2phc[612]: nmea delay: 81839637 ns
-1797729936.004512 clock ts2phc[612]: /dev/ptp1 offset         12 s2 freq   -8710
-1797729937.004090 clock ts2phc[612]: nmea delay: 81812210 ns
-1797729937.004533 clock ts2phc[612]: /dev/ptp1 offset         -7 s2 freq   -8723
-1797729940.004512 clock ts2phc[612]: /dev/ptp1 offset          3 s2 freq   -8719
+[ 5136.004101] clock ts2phc[612]: nmea delay: 81839637 ns
+[ 5136.004512] clock ts2phc[612]: /dev/ptp1 offset         12 s2 freq   -8710
+[ 5137.004090] clock ts2phc[612]: nmea delay: 81812210 ns
+[ 5137.004533] clock ts2phc[612]: /dev/ptp1 offset         -7 s2 freq   -8723
+[ 5140.004512] clock ts2phc[612]: /dev/ptp1 offset          3 s2 freq   -8719

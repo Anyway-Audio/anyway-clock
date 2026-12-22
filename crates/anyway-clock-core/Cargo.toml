@@ -11,6 +11,11 @@ readme = "README.md"
 publish = false
 
 [dependencies]
+# From Anyway Base (https://github.com/Anyway-Audio/anyway-base), the
+# crates every Anyway product shares: the clockAccuracy table and its
+# wording (ptp::quality). An ordinary requirement, never `=`: its API only
+# grows within 0.1.
+anyway-stream-proto = "0.1.0-beta.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
