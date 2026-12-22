@@ -16,7 +16,7 @@ path = "src/main.rs"
 [dependencies]
 anyway-ntp = { path = "../../crates/anyway-ntp" }
 getrandom = "0.4.4"
-nix = { version = "0.32.0", features = ["socket", "uio", "net", "time"] }
+nix = { version = "0.32.0", features = ["fs", "socket", "uio", "net", "time"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 toml = "1.2.3"

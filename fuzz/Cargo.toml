@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+
+# cargo-fuzz targets for anyway-ntpd's parsers of outside input. Its own
+# workspace, not a member of the repository's.
+[package]
+name = "anyway-clock-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+description = "Fuzz targets for Anyway Clock's NTP parsers. Not published."
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+anyway-ntp = { path = "../crates/anyway-ntp" }
+anyway-ntpd = { path = "../tools/anyway-ntpd" }
+
+[workspace]
+
+[[bin]]
+name = "ntp_packet"
+path = "fuzz_targets/ntp_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "control"
+path = "fuzz_targets/control.rs"
+test = false
+doc = false
+bench = false

@@ -1,7 +1,8 @@
 # Design: Anyway's own NTP daemon
 
-Status: phase 1 built (the `anyway-ntp` crate: codec, on-wire
-calculations, one client exchange). Nothing here replaces chrony yet.
+Status: phase 1 (the `anyway-ntp` crate: codec, on-wire calculations,
+one client exchange) and phase 2 (the server, `anyway-ntpd`) built.
+Nothing here replaces chrony yet.
 
 ## Why
 
@@ -242,30 +243,59 @@ chrony on a device before phase 5's A-B-A.
   - `ratelimit`: a token bucket per address with chrony's documented
     `ratelimit` options and ranges (chrony.conf(5): `interval` -19 to
     12, `burst` 1 to 255, `leak` 1 to 4, `kod` 0 to 4; defaults 3, 8,
-    2, 0). Out of tokens: one in 2^leak requests is still answered, and
+    2, 0). An IPv6 client is its /64. Out of tokens: one in 2^leak requests is still answered, and
     with `kod` set, one in 2^kod of the rest gets a RATE kiss; the
-    others are dropped. The table holds a set number of addresses and
-    forgets the one heard least recently.
+    others are dropped. The table holds a set number of clients; a
+    new one takes the place, and the bucket as it stands, of the one
+    heard least recently, so made-up addresses gain no fresh bursts.
+    Every request costs the same however full the table.
   - `service`: the server with no I/O. Allow list, decode, mode 3 only,
     rate limiter, then the answer from the current offer. A request
     with a MAC gets the crypto-NAK (key 0, no digest), since no keys are
     configured. Counters for `serverstats`.
-  - `Offer`: the state with `as_of_s`, `dispersion_rate` and
-    `valid_for_s` (at most a day), as above.
+  - `Offer`: the state with `made`, `dispersion_rate` (below PHI it
+    counts as PHI) and `valid_for_s` (at most 90 s), as above. `made` is
+    the maker's reading of `CLOCK_BOOTTIME` with two differences: the
+    wall clock less boot time, and boot time less the monotonic clock.
+    Linux slews the wall and monotonic clocks together, so the first
+    changes only when the wall clock is stepped, and the second only in
+    suspend. The server compares them on every answer and stops at once
+    on either (10 µs and 1 ms, plus the readings' own spread). The lease
+    and the dispersion count from `made`, not from when the daemon reads
+    the offer; an offer that has run out, was made before a step, a
+    suspend, a withdrawal or a newer offer, is refused.
+  - A stratum of 16 or more, an unknown leap indicator or a root
+    distance of MAXDISP (16 s) or more goes out as LI 3, stratum 0, INIT
+    in full (`ServerState::or_unsynchronised`).
+  - A leap second is announced on the last day of a UTC month only, so
+    an offer held past it does not announce another.
 - `anyway-ntpd` (`tools/anyway-ntpd`):
   - a TOML config (`listen`, `allow`, `control`, `control_mode`,
     `clients`, `[ratelimit]`; unknown keys refused);
-  - one socket per `listen` address, receive time from the kernel
+  - one socket per `listen` address (an IPv6 one is IPv6 only, so
+    `0.0.0.0:123` and `[::]:123` bind together), answers sent from the
+    address asked (`IP_PKTINFO`, `IPV6_PKTINFO`), receive time from the kernel
     (`SO_TIMESTAMPNS`, read through `recvmsg`, `forbid(unsafe_code)`
     kept); the transmit timestamp read just before the answer is
     encoded;
   - a Unix control socket (mode 0660 by default, never readable by
-    others), one JSON line per connection: `serverstats`, `clients`,
-    `state`, `offer`, `withdraw`. A second daemon on the same control
-    path is refused; a stale socket file is replaced;
+    others, set before the socket can be reached), one JSON line per
+    connection: `serverstats`, `clients`, `state`, `offer`, `withdraw`.
+    Each connection has 2 s in all to send and 2 s to take its answer;
+    they run side by side, at most 16, and one more drops the oldest,
+    so a slow peer cannot hold up a `withdraw`. A second daemon on the
+    same control path is refused; a stale socket is replaced; a file
+    that is not a socket is left alone;
   - the command line: `anyway-ntpd run --config FILE`, and `serverstats`,
-    `clients`, `state` to query a running daemon.
-- Tests: the codec and service units; seven daemon tests on loopback
+    `clients`, `state` to query a running daemon, `offer` and `withdraw`
+    for the bench;
+  - `contrib/systemd/anyway-ntpd.service`: a user of its own with one
+    capability, to bind port 123. Not installed by provisioning.
+- Tests: the codec and service units; `fuzz/` (cargo-fuzz: a datagram
+  through the codec and the whole server, a control line through to the
+  state it would serve); `tests/review.rs`, one test for each fault an
+  independent review found (the wildcard pair in a network namespace of
+  its own); daemon tests on loopback
   (the lease from INIT to stratum 1 and back after it runs out, withdraw,
   bad offers and garbage on the control socket, the allow list, a
   rate-limited flood, IPv4 and IPv6, the control socket's mode and

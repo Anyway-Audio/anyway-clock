@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod clocks;
 pub mod config;
 pub mod control;
 pub mod daemon;

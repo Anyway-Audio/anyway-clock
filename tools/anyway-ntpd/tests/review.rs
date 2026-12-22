@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
+
+//! Faults an independent review of the server found, kept as tests.
+//! Loopback; the wildcard tests run in a network namespace of their own,
+//! where only its loopback exists.
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, UdpSocket};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use anyway_ntp::packet::{Leap, Packet, ReferenceId};
+use anyway_ntpd::config::Config;
+use anyway_ntpd::control::{self, Made, OfferRequest, Request};
+use anyway_ntpd::daemon::{Daemon, Running};
+
+static N: AtomicU32 = AtomicU32::new(0);
+
+fn control_path() -> PathBuf {
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("review-{}-{n}.sock", std::process::id()))
+}
+
+struct Up {
+    running: Option<Running>,
+    addrs: Vec<SocketAddr>,
+    control: PathBuf,
+}
+
+impl Drop for Up {
+    fn drop(&mut self) {
+        if let Some(r) = self.running.take() {
+            r.stop();
+        }
+    }
+}
+
+fn config(listen: &str, control: &Path) -> Config {
+    Config::parse(&format!(
+        "listen = {listen}\nallow = [\"127.0.0.0/8\", \"::1\"]\ncontrol = {control:?}\n"
+    ))
+    .unwrap()
+}
+
+fn start(listen: &str) -> Up {
+    let control = control_path();
+    let d = Daemon::bind(&config(listen, &control)).unwrap();
+    Up {
+        addrs: d.local_addrs(),
+        running: Some(d.spawn()),
+        control,
+    }
+}
+
+fn offer() -> OfferRequest {
+    OfferRequest {
+        made: Made::now().unwrap(),
+        leap: "none".into(),
+        stratum: 1,
+        precision: -24,
+        root_delay_s: 0.0,
+        root_dispersion_s: 1e-6,
+        reference_id: "GNSS".into(),
+        reference_age_s: 0.5,
+        dispersion_rate: 1e-8,
+        valid_for_s: 60.0,
+    }
+}
+
+/// One request from `from` to `to`; the answer, wherever it came from.
+fn raw(from: &str, to: SocketAddr) -> (Packet, SocketAddr) {
+    let s = UdpSocket::bind(from).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let (_, p) = anyway_ntp::Request::new(
+        anyway_ntp::net::nonce().unwrap(),
+        anyway_ntp::Timestamp::now(),
+        6,
+    );
+    s.send_to(&p.encode().unwrap(), to).unwrap();
+    let mut buf = [0u8; 256];
+    let (n, who) = s.recv_from(&mut buf).unwrap();
+    (Packet::decode(&buf[..n]).unwrap(), who)
+}
+
+fn assert_init(p: &Packet) {
+    assert_eq!(
+        (p.header.leap, p.header.stratum, p.header.reference_id),
+        (Leap::Unknown, 0, ReferenceId(*b"INIT")),
+        "{:?}",
+        p.header
+    );
+}
+
+/// Runs `body` in a network namespace of its own with only a loopback.
+/// Where the host does not allow one: skipped, or failed when
+/// `ANYWAY_NETNS=require`.
+fn isolated(name: &str, body: fn()) {
+    const INSIDE: &str = "ANYWAY_NETNS_INSIDE";
+    if std::env::var_os(INSIDE).is_some() {
+        assert!(
+            Command::new("ip")
+                .args(["link", "set", "lo", "up"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        return body();
+    }
+    let unshare = || {
+        let mut c = Command::new("unshare");
+        c.args(["--user", "--map-root-user", "--net", "--"]);
+        c
+    };
+    if !unshare()
+        .arg("true")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        assert!(
+            std::env::var("ANYWAY_NETNS").as_deref() != Ok("require"),
+            "no unprivileged network namespaces here"
+        );
+        eprintln!("skipped: no unprivileged network namespaces here");
+        return;
+    }
+    let ok = unshare()
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(INSIDE, "1")
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "{name} failed in its namespace");
+}
+
+#[test]
+fn stratum_16_goes_out_as_not_synchronised() {
+    let up = start("[\"127.0.0.1:0\"]");
+    for stratum in [16, 200] {
+        let mut o = offer();
+        o.stratum = stratum;
+        control::ask(&up.control, &Request::Offer(o)).unwrap();
+        assert_init(&raw("127.0.0.1:0", up.addrs[0]).0);
+    }
+}
+
+#[test]
+fn a_hopeless_root_dispersion_goes_out_as_not_synchronised() {
+    let up = start("[\"127.0.0.1:0\"]");
+    let mut o = offer();
+    o.root_dispersion_s = 1000.0;
+    control::ask(&up.control, &Request::Offer(o)).unwrap();
+    assert_init(&raw("127.0.0.1:0", up.addrs[0]).0);
+}
+
+#[test]
+fn a_lease_past_ninety_seconds_is_refused() {
+    let up = start("[\"127.0.0.1:0\"]");
+    let mut o = offer();
+    o.valid_for_s = 91.0;
+    let a = control::ask(&up.control, &Request::Offer(o)).unwrap();
+    assert_eq!(a["ok"], false, "{a}");
+}
+
+#[test]
+fn the_documented_wildcard_pair_binds_and_answers_from_the_address_asked() {
+    isolated(
+        "the_documented_wildcard_pair_binds_and_answers_from_the_address_asked",
+        || {
+            let up = start("[\"0.0.0.0:123\", \"[::]:123\"]");
+            control::ask(&up.control, &Request::Offer(offer())).unwrap();
+            for (from, to) in [
+                ("127.0.0.1:0", "127.0.0.1:123"),
+                ("127.0.0.1:0", "127.0.0.2:123"),
+                ("[::1]:0", "[::1]:123"),
+            ] {
+                let to: SocketAddr = to.parse().unwrap();
+                let (p, who) = raw(from, to);
+                assert_eq!(p.header.stratum, 1);
+                assert_eq!(who, to, "answered from another address");
+            }
+        },
+    );
+}
+
+#[test]
+fn a_slow_control_peer_blocks_nobody() {
+    let up = start("[\"127.0.0.1:0\"]");
+    control::ask(&up.control, &Request::Offer(offer())).unwrap();
+    // Connected, half a line sent, then a byte now and then.
+    let mut slow: Vec<UnixStream> = (0..40)
+        .map(|_| {
+            let mut s = UnixStream::connect(&up.control).unwrap();
+            s.write_all(b"{\"comm").unwrap();
+            s
+        })
+        .collect();
+    let dripping = slow[0].try_clone().unwrap();
+    let t = Instant::now();
+    let drip = std::thread::spawn(move || {
+        while t.elapsed() < Duration::from_secs(4) {
+            if (&dripping).write_all(b" ").is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    });
+    let a = control::ask(&up.control, &Request::Withdraw).unwrap();
+    assert_eq!(a["ok"], true);
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    assert_init(&raw("127.0.0.1:0", up.addrs[0]).0);
+    // The deadline is on the whole request, not on each byte.
+    let mut line = String::new();
+    slow[0]
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let _ = BufReader::new(&mut slow[0]).read_line(&mut line);
+    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+    drip.join().unwrap();
+    let t = Instant::now();
+    drop(up);
+    assert!(
+        t.elapsed() < Duration::from_secs(1),
+        "stop: {:?}",
+        t.elapsed()
+    );
+}
+
+#[test]
+fn asking_a_daemon_that_never_answers_ends() {
+    let path = control_path();
+    let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = path.clone();
+    std::thread::spawn(move || tx.send(control::ask(&p, &Request::State).is_err()));
+    let r = rx.recv_timeout(Duration::from_secs(10));
+    drop(l);
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(r, Ok(true));
+}
+
+#[test]
+fn a_file_that_is_not_a_socket_is_left_alone() {
+    let path = control_path();
+    std::fs::write(&path, b"precious").unwrap();
+    assert!(Daemon::bind(&config("[\"127.0.0.1:0\"]", &path)).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"precious");
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn an_offer_made_before_a_step_a_suspend_or_long_ago_is_refused() {
+    let up = start("[\"127.0.0.1:0\"]");
+    for edit in [
+        // The system clock stepped back an hour since.
+        (|m: &mut Made| m.wall_minus_boot_ns += 3_600_000_000_000) as fn(&mut Made),
+        // Ten seconds of suspend since.
+        |m| m.suspended_ns -= 10_000_000_000,
+        // Held up in a queue past its lease.
+        |m| m.boot_s -= 61.0,
+        // Of another boot.
+        |m| m.boot_s += 1e6,
+    ] {
+        let mut o = offer();
+        edit(&mut o.made);
+        let a = control::ask(&up.control, &Request::Offer(o)).unwrap();
+        assert_eq!(a["ok"], false, "{a}");
+        assert_init(&raw("127.0.0.1:0", up.addrs[0]).0);
+    }
+}
+
+#[test]
+fn an_offer_made_before_a_withdrawal_does_not_undo_it() {
+    let up = start("[\"127.0.0.1:0\"]");
+    let late = offer();
+    control::ask(&up.control, &Request::Withdraw).unwrap();
+    let a = control::ask(&up.control, &Request::Offer(late)).unwrap();
+    assert_eq!(a["ok"], false, "{a}");
+    assert_init(&raw("127.0.0.1:0", up.addrs[0]).0);
+}
+
+#[test]
+fn stopping_leaves_another_daemons_socket() {
+    let mut up = start("[\"127.0.0.1:0\"]");
+    std::fs::remove_file(&up.control).unwrap();
+    let theirs = std::os::unix::net::UnixListener::bind(&up.control).unwrap();
+    up.running.take().unwrap().stop();
+    assert!(up.control.exists());
+    drop(theirs);
+    std::fs::remove_file(&up.control).unwrap();
+}

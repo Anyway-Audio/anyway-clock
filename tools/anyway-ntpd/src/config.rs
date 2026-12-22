@@ -18,7 +18,8 @@
 //! kod = 0
 //! ```
 //!
-//! Unknown keys are refused, so a misspelt one is not silently ignored.
+//! An IPv6 address is IPv6 only: list `0.0.0.0:123` too for IPv4. Unknown
+//! keys are refused, so a misspelt one is not silently ignored.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

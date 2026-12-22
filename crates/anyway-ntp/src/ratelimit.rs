@@ -15,16 +15,20 @@
 //!
 //! Here that is a token bucket per address: a token every 2^interval s,
 //! at most `burst` of them, one taken by each answer within the limit.
-//! Leaked answers and kisses take none. Addresses are kept as given; an
-//! IPv4 client on a dual-stack socket is folded to its IPv4 address.
+//! Leaked answers and kisses take none. An IPv4 client on a dual-stack
+//! socket is folded to its IPv4 address; an IPv6 client is its /64, since
+//! one host can send from any address in it.
 //!
 //! Not done: chrony's documentation also describes pausing the limit for
 //! a client that polls faster when it gets no answer; that behaviour is
 //! not specified closely enough there to copy, and is left out.
 //!
 //! The table of clients is bounded ([`Limiter::new`]'s `capacity`). When
-//! full, a new address takes the place of the one heard least recently.
-//! The same table gives the per-client counts `clients` reports.
+//! full, a new client takes the place of the one heard least recently,
+//! and its bucket as it stands: a flood of made-up addresses gets no more
+//! than the table's buckets give, not a fresh burst each. Every request
+//! costs the same, whatever the table holds (a hash lookup and a move to
+//! the front of a linked list). The same table gives the per-client counts `clients` reports.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -88,7 +92,7 @@ pub enum Verdict {
 /// One client's record.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClientRecord {
-    /// Its address.
+    /// The address last heard (an IPv6 record covers its /64).
     pub address: IpAddr,
     /// Requests seen.
     pub hits: u64,
@@ -101,12 +105,35 @@ pub struct ClientRecord {
     tokens: f64,
 }
 
+/// No neighbour in the list.
+const NIL: usize = usize::MAX;
+
+/// A record in the table, linked in the order last heard.
+#[derive(Clone, Copy, Debug)]
+struct Slot {
+    key: IpAddr,
+    record: ClientRecord,
+    newer: usize,
+    older: usize,
+}
+
 /// The limiter and its client table.
 #[derive(Clone, Debug)]
 pub struct Limiter {
     limit: RateLimit,
     capacity: usize,
-    clients: HashMap<IpAddr, ClientRecord>,
+    index: HashMap<IpAddr, usize>,
+    slots: Vec<Slot>,
+    newest: usize,
+    oldest: usize,
+}
+
+/// What counts as one client: an IPv4 address, or an IPv6 /64.
+fn key_of(from: IpAddr) -> IpAddr {
+    match from {
+        IpAddr::V4(_) => from,
+        IpAddr::V6(a) => IpAddr::V6((u128::from(a) & !u128::from(u64::MAX)).into()),
+    }
 }
 
 impl Limiter {
@@ -115,7 +142,10 @@ impl Limiter {
         Limiter {
             limit,
             capacity: capacity.max(1),
-            clients: HashMap::new(),
+            index: HashMap::new(),
+            slots: Vec::new(),
+            newest: NIL,
+            oldest: NIL,
         }
     }
 
@@ -124,30 +154,80 @@ impl Limiter {
         self.limit
     }
 
-    /// Judges a request from `from` at `now_s` (monotonic seconds).
-    /// `coin` is a fresh random number: it decides leaks and kisses.
-    pub fn check(&mut self, from: IpAddr, now_s: f64, coin: u32) -> Verdict {
-        let from = from.to_canonical();
-        let burst = f64::from(self.limit.burst);
-        if !self.clients.contains_key(&from) && self.clients.len() >= self.capacity {
-            let oldest = self
-                .clients
-                .values()
-                .min_by(|a, b| a.last_s.total_cmp(&b.last_s))
-                .map(|r| r.address);
-            if let Some(a) = oldest {
-                self.clients.remove(&a);
-            }
+    fn unlink(&mut self, i: usize) {
+        let Slot { newer, older, .. } = self.slots[i];
+        match newer {
+            NIL => self.newest = older,
+            n => self.slots[n].older = older,
         }
-        let rate = 2f64.powi(-i32::from(self.limit.interval));
-        let r = self.clients.entry(from).or_insert(ClientRecord {
+        match older {
+            NIL => self.oldest = newer,
+            o => self.slots[o].newer = newer,
+        }
+    }
+
+    fn link_newest(&mut self, i: usize) {
+        self.slots[i].newer = NIL;
+        self.slots[i].older = self.newest;
+        match self.newest {
+            NIL => self.oldest = i,
+            n => self.slots[n].newer = i,
+        }
+        self.newest = i;
+    }
+
+    /// The slot of `from`'s record, moved to the front of the list; made if
+    /// there is none, in place of the oldest when the table is full.
+    fn slot(&mut self, from: IpAddr, now_s: f64, burst: f64) -> usize {
+        let key = key_of(from);
+        let fresh = ClientRecord {
             address: from,
             hits: 0,
             drops: 0,
             kisses: 0,
             last_s: now_s,
             tokens: burst,
-        });
+        };
+        let i = if let Some(&i) = self.index.get(&key) {
+            self.unlink(i);
+            i
+        } else if self.slots.len() < self.capacity {
+            self.slots.push(Slot {
+                key,
+                record: fresh,
+                newer: NIL,
+                older: NIL,
+            });
+            self.index.insert(key, self.slots.len() - 1);
+            self.slots.len() - 1
+        } else {
+            let i = self.oldest;
+            self.unlink(i);
+            self.index.remove(&self.slots[i].key);
+            self.index.insert(key, i);
+            // The bucket, and when it was last filled, stay.
+            let ClientRecord { tokens, last_s, .. } = self.slots[i].record;
+            self.slots[i].key = key;
+            self.slots[i].record = ClientRecord {
+                tokens,
+                last_s,
+                ..fresh
+            };
+            i
+        };
+        self.link_newest(i);
+        i
+    }
+
+    /// Judges a request from `from` at `now_s` (monotonic seconds).
+    /// `coin` is a fresh random number: it decides leaks and kisses.
+    pub fn check(&mut self, from: IpAddr, now_s: f64, coin: u32) -> Verdict {
+        let from = from.to_canonical();
+        let burst = f64::from(self.limit.burst);
+        let i = self.slot(from, now_s, burst);
+        let r = &mut self.slots[i].record;
+        r.address = from;
+        let rate = 2f64.powi(-i32::from(self.limit.interval));
         let elapsed = (now_s - r.last_s).max(0.0);
         r.tokens = (r.tokens + elapsed * rate).min(burst);
         r.last_s = now_s;
@@ -175,8 +255,12 @@ impl Limiter {
 
     /// The clients in the table, most recently heard first.
     pub fn clients(&self) -> Vec<ClientRecord> {
-        let mut v: Vec<_> = self.clients.values().copied().collect();
-        v.sort_by(|a, b| b.last_s.total_cmp(&a.last_s));
+        let mut v = Vec::with_capacity(self.slots.len());
+        let mut i = self.newest;
+        while i != NIL {
+            v.push(self.slots[i].record);
+            i = self.slots[i].older;
+        }
         v
     }
 }
@@ -284,6 +368,48 @@ mod tests {
         l.check(ip("192.0.2.3"), 2.0, NO);
         let addrs: Vec<_> = l.clients().iter().map(|c| c.address).collect();
         assert_eq!(addrs, [ip("192.0.2.3"), ip("192.0.2.2")]);
+    }
+
+    #[test]
+    fn eviction_does_not_refill_a_bucket() {
+        let mut l = Limiter::new(RateLimit::default(), 2);
+        let answers = |l: &mut Limiter| {
+            // Three addresses in turn through a table of two, no time
+            // passing: each new one takes the place of another.
+            (0..300)
+                .filter(|i| {
+                    l.check(ip(&format!("192.0.2.{}", i % 3 + 1)), 0.0, NO) == Verdict::Answer
+                })
+                .count()
+        };
+        // Two buckets of eight in all, however many addresses.
+        assert_eq!(answers(&mut l), 16);
+    }
+
+    #[test]
+    fn one_ipv6_client_is_a_64() {
+        let mut l = Limiter::new(RateLimit::default(), 16);
+        for i in 0..8 {
+            l.check(ip(&format!("2001:db8::{i}")), 0.0, NO);
+        }
+        assert_eq!(l.check(ip("2001:db8::ffff"), 0.0, NO), Verdict::Drop);
+        assert_eq!(l.check(ip("2001:db8:0:1::1"), 0.0, NO), Verdict::Answer);
+        assert_eq!(l.clients().len(), 2);
+    }
+
+    #[test]
+    fn a_new_address_costs_the_same_in_a_full_table() {
+        let mut l = Limiter::new(RateLimit::default(), 200_000);
+        for i in 0..200_000u32 {
+            l.check(IpAddr::V4((0x0A00_0000 + i).into()), 0.0, NO);
+        }
+        let t = std::time::Instant::now();
+        for i in 0..20_000u32 {
+            l.check(IpAddr::V4((0x0B00_0000 + i).into()), 1.0, NO);
+        }
+        // A scan of the table for each would be 4e9 steps.
+        assert!(t.elapsed().as_secs_f64() < 5.0, "{:?}", t.elapsed());
+        assert_eq!(l.clients().len(), 200_000);
     }
 
     #[test]
