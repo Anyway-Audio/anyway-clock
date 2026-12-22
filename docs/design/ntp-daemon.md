@@ -359,7 +359,7 @@ is the servo Stream uses, and it is what makes the first one needed.
 
 | ID (proposed) | Clause | The RFC | Ours | Setting for the RFC's rule |
 |---|---|---|---|---|
-| `ntp.steer-on-newest` | 11.2.3 | The combined offset of the filters goes to the discipline, each time the system peer's filter passes a sample for the first time | The survivors' newest samples, combined with the same weights, each only if it came within its last poll and its delay is within 3 jitters, or a quarter, of its filter's least delay; once per round, when the round's answers are in, and at most once in half a poll | `steer_on = "filter"` |
+| `ntp.steer-on-newest` | 11.2.3 | The combined offset of the filters goes to the discipline, each time the system peer's filter passes a sample for the first time | The survivors' newest samples, combined with the same weights, each only if it came within its last poll and its delay is within 3 jitters, a quarter or 50 µs (whichever is most) of its filter's least delay; once per round, when the round's answers are in, and at most once in half a poll | `steer_on = "filter"` |
 | `ntp.filter-refresh` | 10 | When the least-delay sample is not new, the peer variables stay as they were | Its dispersion and jitter still follow every sample | `refresh_dispersion = false` |
 
 Selection, cluster, combine and every variable served are the RFC's

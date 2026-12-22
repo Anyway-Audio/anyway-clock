@@ -29,7 +29,8 @@
 //! [`Update::steer_offset_s`]: the survivors' newest samples, each taken
 //! only if it is of this round ([`ROUND_S`]) and its delay exceeds
 //! the filter's least delay by no more than [`STEER_DELAY_GATE`] jitters
-//! or [`STEER_DELAY_SHARE`] of that delay, whichever is more (a sample
+//! [`STEER_DELAY_SHARE`] of that delay or
+//! [`STEER_DELAY_FLOOR_S`], whichever is most (a sample
 //! delayed in a queue is left out), combined with the same weights. The
 //! selection still runs on the filters.
 //!
@@ -61,6 +62,11 @@ pub const STEER_DELAY_GATE: f64 = 3.0;
 /// offset jitter can be far smaller than the delay's spread (loopback,
 /// a quiet LAN), and a gate on it alone would pass nothing.
 pub const STEER_DELAY_SHARE: f64 = 0.25;
+/// Or a sample at most this much slower than the least, s: what a thread
+/// that wakes a little late adds, and worth half of it in offset. Over
+/// loopback or one switch the least delay is some tens of microseconds,
+/// and a share of that passes too few samples.
+pub const STEER_DELAY_FLOOR_S: f64 = 50e-6;
 
 /// Samples this close to an update are of its round, s: a round's requests
 /// go out together, and an answer is waited for [`ANSWER_WAIT_S`].
@@ -656,7 +662,9 @@ impl Peers {
             if now_s - n.at_s > interval_s.min(ROUND_S)
                 || n.delay_s
                     > est.delay_s
-                        + (STEER_DELAY_GATE * est.jitter_s).max(STEER_DELAY_SHARE * est.delay_s)
+                        + (STEER_DELAY_GATE * est.jitter_s)
+                            .max(STEER_DELAY_SHARE * est.delay_s)
+                            .max(STEER_DELAY_FLOOR_S)
             {
                 continue;
             }
