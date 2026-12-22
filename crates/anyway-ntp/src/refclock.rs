@@ -128,6 +128,11 @@ impl Refclock {
         self.filter.estimate()
     }
 
+    /// The clock was moved ahead by `by_s` by steering it.
+    pub fn slewed(&mut self, by_s: f64) {
+        self.filter.slewed(by_s);
+    }
+
     /// The newest sample, if the newest stage holds one.
     pub fn newest(&self) -> Option<crate::filter::Stage> {
         self.filter.newest()
