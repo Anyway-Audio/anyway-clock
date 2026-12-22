@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- NTP for other machines (`[ntp]`): with `serve = true`, chrony answers
+  the networks in `[ntp] allow` (IPv4 or IPv6 addresses or prefixes,
+  checked; no host names, no prefix 0), rate-limited per client
+  (`ratelimit interval 3 burst 8 leak 2`), and provisioning opens UDP 123
+  in the firewall to the same list (`09-base-system.sh`, from the new
+  rendered `ntp-allow.txt`; `scripts/test-firewall.sh` checks it). On the
+  timehat profile chrony may answer at stratum 1 only while GNSS is
+  locked: the card's refclock is rendered `noselect` and `serve` lifts it
+  (`chronyc selectopts GNSS`, chrony 4.4 or later) only in state
+  `locked`, sending it again every 60 s; provisioning's
+  `ExecStopPost` drop-in puts it back when `serve` stops. Never a `local`
+  line. `status` gains an `NTP` line and an `ntp server` finding: the
+  stratum served, the sources, with root the clients heard in the last
+  hour and requests rate-limited; it fails on stratum 1 without a GNSS
+  lock. The card's refclock now has `refid GNSS` (was the default
+  `PHC0`). **`[chrony] allow` has moved to `[ntp] allow`**: a non-empty
+  `[chrony] allow` is refused with a pointer (an empty one is still read).
+  The GNSS-against-NTP sanity check now also reads a `noselect` card. NTS
+  is not built.
+
 - GNSS sanity (SMPTE ER 1009 5.3; backlog F63): `serve` and `status`
   check that the fix is within `gnss.position_limit_m` of a surveyed
   position (`[gnss.survey]`, printed by the new `anyway-clock survey`),

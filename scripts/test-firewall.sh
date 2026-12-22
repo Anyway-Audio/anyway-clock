@@ -8,7 +8,9 @@
 # provision/files/nftables.conf is loaded and PTP-shaped UDP packets are
 # sent to it over a veth pair from a second private namespace, from one
 # listed manager and one unlisted host. Documentation addresses only
-# (RFC 5737). No ptp4l runs; nothing reaches a real network.
+# (RFC 5737). No ptp4l runs; nothing reaches a real network. NTP
+# requests to UDP 123 are sent too: from a listed client network they
+# pass, from elsewhere they are dropped.
 #
 # Skipped (exit 0) where nft, unshare, nsenter, ip or python3 is missing,
 # or unprivileged user namespaces are not allowed.
@@ -67,7 +69,9 @@ nsenter -t "$peer" -n sh -c '
 
 # shellcheck source=../provision/lib.sh
 . "$top/provision/lib.sh"
-nft_with_managers "$top/provision/files/nftables.conf" "192.0.2.2" "$work/nft.conf"
+nft_with_managers "$top/provision/files/nftables.conf" "192.0.2.2" "$work/mgrs.conf"
+# NTP served to 192.0.2.2 only (a /32 standing for a client network).
+nft_with_ntp_clients "$work/mgrs.conf" "192.0.2.2/32" "$work/nft.conf"
 nft -f "$work/nft.conf"
 ok "rendered rules load"
 same "the listed manager is in the set" \
@@ -78,7 +82,7 @@ same "the listed manager is in the set" \
 python3 -I - "$work/got" <<'PY' &
 import select, socket, sys
 socks = []
-for port in (319, 320):
+for port in (319, 320, 123):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.bind(("192.0.2.1", port))
     socks.append(s)
@@ -122,6 +126,9 @@ for src in ("192.0.2.2", "192.0.2.3"):
     send(src, 319, 0x0D)
     # transportSpecific set (the high nibble): still management.
     send(src, 320, 0x1D)
+# NTP client requests (first octet 0x23: version 4, mode 3) to 123.
+for src in ("192.0.2.2", "192.0.2.3"):
+    send(src, 123, 0x23)
 # From port 320 of the unlisted host, inside the flow the clock began:
 # management is still dropped, an Announce still passes.
 send("192.0.2.3", 320, 0x0D, sport=320)
@@ -136,6 +143,8 @@ same "unlisted: Sync reaches 319" "$(got '192.0.2.3 319 0')" 1
 same "unlisted: Announce reaches 320 (also inside a flow the clock began)" "$(got '192.0.2.3 320 11')" 2
 same "unlisted: management to 320 is dropped, inside a conntrack flow too" "$(got '192.0.2.3 320 13')" 0
 same "unlisted: management to 319 is dropped" "$(got '192.0.2.3 319 13')" 0
+same "NTP from a listed client network reaches 123" "$(got '192.0.2.2 123 3')" 1
+same "NTP from elsewhere is dropped" "$(got '192.0.2.3 123 3')" 0
 same "listed: Sync reaches 319" "$(got '192.0.2.2 319 0')" 1
 same "listed: management to 319 is let through" "$(got '192.0.2.2 319 13')" 1
 mgmt="$(got '192.0.2.2 320 13')"

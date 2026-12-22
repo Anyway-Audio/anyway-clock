@@ -85,6 +85,20 @@ its local sockets. `scripts/test-firewall.sh` runs these rules in a
 private network namespace (no root needed). [proving.md](proving.md) step
 6 is the bench check that ptp4l itself refuses a network SET.
 
+## The firewall and NTP
+
+With `[ntp] serve = true` in clock.toml, `09-base-system.sh` fills the
+firewall's two NTP client sets from `[ntp] allow` (it asks the
+anyway-clock program to render them, so the program must be there:
+`ANYWAY_CLOCK_BIN`, or a release build in the repository) and lets UDP
+123 in from those networks only. Without the program, or with one older
+than `[ntp]`, it warns and NTP stays closed. `06-ptp-services.sh` renders
+chrony.conf with the same `allow` lines and, on timehat, adds
+`ExecStopPost=chronyc selectopts GNSS +noselect` to `anyway-clock.service`
+(see [design.md](design.md), "NTP from the same clock"). Point clients at
+the address of the port they reach; DHCP option 42 ("NTP servers") is the
+usual way to hand it out.
+
 ## The surveyed position (optional)
 
 The GNSS sanity check compares every fix with a surveyed antenna position

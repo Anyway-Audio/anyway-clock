@@ -152,6 +152,46 @@ nft_with_managers() {
         { print }' "$src" > "$dst"
 }
 
+# The firewall's NTP client sets filled: nftables.conf ($1) with the
+# addresses or prefixes in $2 (spaces, commas or newlines between them)
+# written to $3, IPv4 and IPv6 to their own sets. Fails, writing nothing,
+# on a value that is not an address or prefix. Empty: NTP stays closed.
+nft_with_ntp_clients() {
+    local src="$1" list="$2" dst="$3" a v4="" v6="" nets=()
+    IFS=$', \n' read -r -d '' -a nets <<< "$list" || true
+    for a in "${nets[@]}"; do
+        [ -n "$a" ] || continue
+        if [[ "$a" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ ]]; then
+            v4="${v4:+$v4, }$a"
+        elif [[ "$a" =~ ^[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*(/[0-9]{1,3})?$ ]]; then
+            v6="${v6:+$v6, }$a"
+        else
+            warn "NTP clients: '$a' is not an IPv4 or IPv6 address or prefix"
+            return 1
+        fi
+    done
+    awk -v v4="$v4" -v v6="$v6" '
+        /^[[:space:]]*# @NTP_CLIENTS4@$/ { if (v4 != "") { sub(/# @NTP_CLIENTS4@/, "elements = { " v4 " }") } }
+        /^[[:space:]]*# @NTP_CLIENTS6@$/ { if (v6 != "") { sub(/# @NTP_CLIENTS6@/, "elements = { " v6 " }") } }
+        { print }' "$src" > "$dst"
+}
+
+# The NTP client networks clock.toml serves, one a line: rendered by the
+# anyway-clock program ($1) from the settings ($2), its ntp-allow.txt
+# without comments. Prints nothing, and fails, when the program cannot
+# render them (none yet, or one older than [ntp]): NTP then stays closed.
+ntp_clients_from_clock() {
+    local bin="$1" clock="$2" dir rc=0
+    dir="$(mktemp -d)"
+    if "$bin" config --config "$clock" --out "$dir" >/dev/null 2>&1 && [ -f "$dir/ntp-allow.txt" ]; then
+        grep -v '^[[:space:]]*#' "$dir/ntp-allow.txt" | grep -v '^[[:space:]]*$' || true
+    else
+        rc=1
+    fi
+    rm -rf "$dir"
+    return "$rc"
+}
+
 # The anyway-clock program: ANYWAY_CLOCK_BIN from site.env, else a release
 # build in this repository, else one on PATH.
 anyway_clock_bin() {

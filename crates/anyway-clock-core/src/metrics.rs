@@ -477,6 +477,7 @@ mod tests {
             leaps: None,
             leaps_refused: None,
             unix_now: 1_798_761_600,
+            ntp: None,
         };
         let r = assess(&s, rd, Role::Primary, None);
         (s, r)

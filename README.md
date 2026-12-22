@@ -51,6 +51,10 @@ ageing (for `oscillator.tolerance_ppm`), the holdover drift (for
 `oscillator.adev` and `adev_tau`). Until they are set in clock.toml the
 clock announces these as unknown, and never claims class 7.
 
+It can serve NTP from the same clock (`[ntp]`, off by default): stratum 1
+only while GNSS is locked, otherwise the stratum its NTP sources give, and
+only to the networks listed.
+
 A TCXO or OCXO appliance announces priority1 128 locked or not: it is a
 better clock than an AVIO (249). A plain-crystal Pi takes 250.
 

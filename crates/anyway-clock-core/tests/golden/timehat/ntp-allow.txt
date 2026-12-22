@@ -1,0 +1,4 @@
+# Rendered by anyway-clock from its settings file. Edit the settings and
+# render again (`anyway-clock config`); changes made here are lost.
+# Networks allowed to ask this clock for NTP time (UDP 123), one a line.
+# None: not serving.

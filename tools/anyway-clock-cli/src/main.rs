@@ -328,7 +328,7 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(code, ExitCode::SUCCESS);
-        for f in ["ptp4l.conf", "ts2phc.conf", "chrony.conf"] {
+        for f in ["ptp4l.conf", "ts2phc.conf", "chrony.conf", "ntp-allow.txt"] {
             assert!(dir.join(f).is_file(), "{f}");
         }
         let _ = std::fs::remove_dir_all(&dir);

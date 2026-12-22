@@ -119,6 +119,32 @@ enable_uart=1' || true
             ok "managers: '$junk' is refused"
         fi
     done
+    nft_with_ntp_clients "$nf" $'192.0.2.0/24\n198.51.100.7\n2001:db8::/32' "$work/nft-ntp.conf"
+    same "ntp clients: IPv4 set" "$(grep -c 'elements = { 192.0.2.0/24, 198.51.100.7 }' "$work/nft-ntp.conf")" 1
+    same "ntp clients: IPv6 set" "$(grep -c 'elements = { 2001:db8::/32 }' "$work/nft-ntp.conf")" 1
+    same "ntp clients: nothing else changes" "$(diff "$nf" "$work/nft-ntp.conf" | grep -c '^[<>]')" 4
+    nft_with_ntp_clients "$nf" "" "$work/nft-ntp-none.conf"
+    same "ntp clients: none leaves NTP closed" "$(cmp -s "$nf" "$work/nft-ntp-none.conf" && echo same)" same
+    for junk in "ntp.example" "192.0.2.0/24; flush ruleset" "192.0.2.1}"; do
+        if nft_with_ntp_clients "$nf" "$junk" "$work/nft-junk.conf" 2>/dev/null; then
+            bad "ntp clients: '$junk' is refused"
+        else
+            ok "ntp clients: '$junk' is refused"
+        fi
+    done
+    same "UDP 123 only from the NTP client sets" \
+        "$(grep -c 'udp dport 123' "$nf"),$(grep -c 'udp dport 123 ip6\? saddr @ntp_clients[46] accept' "$nf")" "2,2"
+    # The program renders ntp-allow.txt; a fake one stands in here.
+    fake="$work/fake-anyway-clock"
+    printf '#!/bin/sh\n# config --config FILE --out DIR\nmkdir -p "$5"; printf "# header\\n\\n192.0.2.0/24\\n2001:db8::/32\\n" > "$5/ntp-allow.txt"\n' > "$fake"
+    chmod +x "$fake"
+    same "ntp clients from the program" "$(ntp_clients_from_clock "$fake" "$site/clock.toml" | tr '\n' ' ')" "192.0.2.0/24 2001:db8::/32 "
+    printf '#!/bin/sh\necho "unknown field ntp" >&2; exit 1\n' > "$fake"
+    if out="$(ntp_clients_from_clock "$fake" "$site/clock.toml")"; then
+        bad "ntp clients: a program that refuses the settings is a failure"
+    else
+        same "ntp clients: a program that refuses the settings gives none" "$out" ""
+    fi
     same "the management rule matches messageType 13" \
         "$(grep -c 'iif != "lo" udp dport { 319, 320 } @th,68,4 13 jump ptp_management' "$nf")" 1
 

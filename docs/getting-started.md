@@ -50,6 +50,19 @@ Replace `/etc/chrony/chrony.conf` with the rendered file (it carries its
 own servers, drift file and step rule; a conf.d drop-in would repeat
 Debian's).
 
+Serving NTP (`[ntp] serve = true`): open UDP 123 in your firewall to the
+networks in `[ntp] allow` (they are also in the rendered `ntp-allow.txt`),
+and on the timehat profile add a drop-in so the card's clock is
+unselectable whenever `serve` is not running
+(`sudo systemctl edit anyway-clock`):
+
+```ini
+[Service]
+ExecStopPost=-/usr/bin/chronyc selectopts GNSS +noselect
+```
+
+Provisioning does both.
+
 ## 5. Services
 
 ```sh
@@ -72,6 +85,9 @@ ptp4l announces it. With GNSS locked and `serve --apply-quality` running:
 class 6, and an accuracy from `lock_limit_ns` plus `receiver_accuracy_ns`
 (unknown, 0xFE, until you state the receiver's figure). Without root,
 `status` cannot read ts2phc's journal and does not judge the quality.
+Serving NTP, an `NTP` line gives the stratum chrony answers at; on the
+timehat profile it is 1 only while GNSS is locked. With root `status` also
+counts the clients (`chronyc clients`).
 
 ## 7. Pin it (optional)
 
