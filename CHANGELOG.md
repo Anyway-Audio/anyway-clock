@@ -19,8 +19,15 @@
   lock. The card's refclock now has `refid GNSS` (was the default
   `PHC0`). **`[chrony] allow` has moved to `[ntp] allow`**: a non-empty
   `[chrony] allow` is refused with a pointer (an empty one is still read).
-  The GNSS-against-NTP sanity check now also reads a `noselect` card. NTS
-  is not built.
+  The GNSS-against-NTP sanity check now also reads a `noselect` card.
+  In holdover NTP falls back to the upstream sources (stratum 1 only
+  while locked). Overlapping `[ntp] allow` networks and zero-padded
+  prefixes are refused; repeats are dropped. Every nft interval set has
+  `auto-merge`, so overlapping `PTP_MANAGERS` no longer fail the
+  firewall load. `anyway-clock.service` is `Type=notify` with
+  `WatchdogSec=60`: `serve` sends READY and a WATCHDOG ping each pass
+  (and every 5 s of a long `--interval`) over `NOTIFY_SOCKET`, no new
+  dependency. NTS is not built.
 
 - GNSS sanity (SMPTE ER 1009 5.3; backlog F63): `serve` and `status`
   check that the fix is within `gnss.position_limit_m` of a surveyed

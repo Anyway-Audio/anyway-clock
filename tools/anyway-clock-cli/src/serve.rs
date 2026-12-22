@@ -347,6 +347,59 @@ fn send_sm(
     }
 }
 
+/// systemd's notification socket (`NOTIFY_SOCKET`, sd_notify(3)): READY
+/// once, WATCHDOG each pass, so a hung `serve` is killed and restarted by
+/// the unit's `WatchdogSec` (and its `ExecStopPost` puts chrony's
+/// noselect back). Not under systemd: does nothing.
+pub struct Notifier {
+    socket: Option<(
+        std::os::unix::net::UnixDatagram,
+        std::os::unix::net::SocketAddr,
+    )>,
+}
+
+impl Notifier {
+    /// From `NOTIFY_SOCKET`'s value: a path, or `@name` (abstract, Linux).
+    pub fn from_socket(value: Option<String>) -> Notifier {
+        use std::os::unix::net::{SocketAddr as UnixAddr, UnixDatagram};
+        let addr = value.and_then(|v| {
+            if let Some(name) = v.strip_prefix('@') {
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::linux::net::SocketAddrExt;
+                    UnixAddr::from_abstract_name(name.as_bytes()).ok()
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = name;
+                    None
+                }
+            } else if v.starts_with('/') {
+                UnixAddr::from_pathname(&v).ok()
+            } else {
+                None
+            }
+        });
+        let socket = addr.and_then(|a| UnixDatagram::unbound().ok().map(|s| (s, a)));
+        Notifier { socket }
+    }
+
+    /// From the environment.
+    pub fn from_env() -> Notifier {
+        Notifier::from_socket(std::env::var("NOTIFY_SOCKET").ok())
+    }
+
+    /// Sends one message ("READY=1", "WATCHDOG=1"); errors are ignored.
+    pub fn send(&self, msg: &str) {
+        if let Some((s, a)) = &self.socket {
+            let _ = s.send_to_addr(msg.as_bytes(), a);
+        }
+    }
+}
+
+/// The longest sleep between watchdog messages.
+const WATCHDOG_STEP: Duration = Duration::from_secs(5);
+
 /// Runs until killed.
 pub fn run(
     settings: &Settings,
@@ -396,8 +449,11 @@ pub fn run(
         }
     }
     let mut last_role_error = None;
+    let notifier = Notifier::from_env();
+    notifier.send("READY=1");
     loop {
         let pass_start = Instant::now();
+        notifier.send("WATCHDOG=1");
         let role = match pin::read_role(role_path) {
             Ok(r) => {
                 last_role_error = None;
@@ -424,6 +480,12 @@ pub fn run(
             &mut memory.tracker,
             started.elapsed(),
         );
+        // The NTP gate first: the pmc SETs below may each wait for their
+        // time limit, and a lost lock must reach chrony at once.
+        let mut set = |selectable: bool| {
+            chrony::set_selectable(&programs.chronyc, GNSS_REFID, selectable, programs.timeout)
+        };
+        let gate_line = ntp_gate(settings, &report, Instant::now(), &mut memory, &mut set);
         let now = unix_now() as i64;
         let leaps = table.unwrap_or_default();
         let utc_offset = utc_offset(&leaps, now);
@@ -434,12 +496,7 @@ pub fn run(
             utc_offset,
             &mut memory,
         );
-        let mut set = |selectable: bool| {
-            chrony::set_selectable(&programs.chronyc, GNSS_REFID, selectable, programs.timeout)
-        };
-        if let Some(line) = ntp_gate(settings, &report, Instant::now(), &mut memory, &mut set) {
-            lines.push(line);
-        }
+        lines.extend(gate_line);
         if let Some(line) = send_sm(settings, &report, &leaps, now, &mut sm_socket, &mut memory) {
             if line != sm_said {
                 eprintln!("anyway-clock: {line}");
@@ -492,8 +549,13 @@ pub fn run(
         if let Ok(mut t) = text.lock() {
             *t = rendered;
         }
-        if let Some(rest) = options.interval.checked_sub(pass_start.elapsed()) {
-            std::thread::sleep(rest);
+        // Sleep in steps, so a long --interval stays inside WatchdogSec.
+        while let Some(rest) = options.interval.checked_sub(pass_start.elapsed()) {
+            if rest.is_zero() {
+                break;
+            }
+            std::thread::sleep(rest.min(WATCHDOG_STEP));
+            notifier.send("WATCHDOG=1");
         }
     }
 }
@@ -619,6 +681,60 @@ mod tests {
         // Lock lost: noselect at once.
         assert!(ntp_gate(&s, &unlocked, t0 + Duration::from_secs(64), &mut m, &mut ok).is_some());
         assert_eq!(calls, [false, true, true, false]);
+    }
+
+    #[test]
+    fn holdover_is_not_stratum_1() {
+        // Class 7 is honest for PTP, but NTP clients are told stratum 1
+        // only while locked: in holdover chrony falls back to its NTP
+        // sources.
+        let s = Settings::parse(
+            "profile = \"timehat\"\ninterface = \"eth1\"\ndomain = 110\n[oscillator]\nholdover_drift_ppb = 10.0\n[ntp]\nserve = true\nallow = [\"192.0.2.0/24\"]\n",
+        )
+        .unwrap();
+        let locked = report_for(&s, "ts2phc-journal.txt");
+        let readings = Readings {
+            ts2phc: Some(Ok(None)),
+            ..locked.readings.clone()
+        };
+        let holdover = status::assess(&s, readings, Role::Auto, Some(Duration::from_secs(30)));
+        assert_eq!(holdover.state, State::Holdover(Duration::from_secs(30)));
+        assert_eq!(holdover.honest.quality.class, 7);
+        let mut m = Memory::default();
+        let mut calls = Vec::new();
+        let mut rec = |v: bool| -> Result<(), String> {
+            calls.push(v);
+            Ok(())
+        };
+        let t0 = Instant::now();
+        ntp_gate(&s, &locked, t0, &mut m, &mut rec);
+        let line = ntp_gate(&s, &holdover, t0 + Duration::from_secs(1), &mut m, &mut rec).unwrap();
+        assert!(
+            line.contains("noselect") && line.contains("holdover"),
+            "{line}"
+        );
+        assert_eq!(calls, [true, false]);
+    }
+
+    #[test]
+    fn systemd_notify_messages_reach_the_socket() {
+        let dir = std::env::temp_dir().join(format!("anyway-clock-notify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notify");
+        let rx = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let n = Notifier::from_socket(Some(path.to_str().unwrap().into()));
+        n.send("READY=1");
+        n.send("WATCHDOG=1");
+        let mut buf = [0u8; 64];
+        let k = rx.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..k], b"READY=1");
+        let k = rx.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..k], b"WATCHDOG=1");
+        // Not under systemd: nothing to send to, and no error.
+        Notifier::from_socket(None).send("WATCHDOG=1");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

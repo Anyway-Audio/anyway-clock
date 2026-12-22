@@ -160,6 +160,11 @@ dropped="$(nft list counter inet anyway_clock ptp_management_dropped | awk '/pac
 want=$((4 + 102 - mgmt))
 same "the drop counter counts every dropped management message" "$dropped" "$want"
 
+# Overlapping managers (a prefix and an address in it) still load.
+nft_with_managers "$top/provision/files/nftables.conf" "192.0.2.0/24 192.0.2.2" "$work/overlap.conf"
+nft -c -f "$work/overlap.conf"
+ok "overlapping managers load (auto-merge)"
+
 # No manager listed: the sets stay empty and the rules still load.
 nft_with_managers "$top/provision/files/nftables.conf" "" "$work/none.conf"
 nft -c -f "$work/none.conf"

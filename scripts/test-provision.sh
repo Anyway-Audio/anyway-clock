@@ -132,6 +132,9 @@ enable_uart=1' || true
             ok "ntp clients: '$junk' is refused"
         fi
     done
+    # nft refuses overlapping intervals unless the set merges them (a
+    # PTP_MANAGERS prefix and an address inside it, say).
+    same "every interval set merges overlaps" "$(grep -c 'flags interval' "$nf"),$(grep -c '^[[:space:]]*auto-merge$' "$nf")" "4,4"
     same "UDP 123 only from the NTP client sets" \
         "$(grep -c 'udp dport 123' "$nf"),$(grep -c 'udp dport 123 ip6\? saddr @ntp_clients[46] accept' "$nf")" "2,2"
     # The program renders ntp-allow.txt; a fake one stands in here.

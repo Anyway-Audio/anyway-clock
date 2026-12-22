@@ -133,11 +133,18 @@ pub fn read(settings: &Settings, management: &dyn Management, programs: &Program
         leaps: None,
         leaps_refused: None,
         unix_now: unix_now(),
-        ntp: settings.ntp.serve.then(|| NtpReadings {
-            serverstats: chrony::read_serverstats(&programs.chronyc, programs.timeout),
-            clients: chrony::read_clients(&programs.chronyc, programs.timeout),
-        }),
+        ntp: None,
     }
+}
+
+/// chronyd's server counters and clients, when serving NTP (None: not
+/// serving). Two more chronyc runs: `status` reads them, `serve` does
+/// not (nothing it decides depends on them).
+pub fn read_ntp(settings: &Settings, programs: &Programs) -> Option<NtpReadings> {
+    settings.ntp.serve.then(|| NtpReadings {
+        serverstats: chrony::read_serverstats(&programs.chronyc, programs.timeout),
+        clients: chrony::read_clients(&programs.chronyc, programs.timeout),
+    })
 }
 
 /// How serious a finding is.
