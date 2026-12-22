@@ -15,10 +15,12 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use anyway_clock_core::chrony;
 use anyway_clock_core::metrics::{self, Context};
 use anyway_clock_core::pin::{self, Action, Role};
 use anyway_clock_core::pmc::{GrandmasterSettings, Management, Pmc};
 use anyway_clock_core::quality::{Gnss, State};
+use anyway_clock_core::render::GNSS_REFID;
 use anyway_clock_core::sanity::{self, Tracker};
 use anyway_clock_core::settings::Settings;
 use anyway_clock_core::sm::LeapTable;
@@ -73,6 +75,58 @@ pub struct Memory {
     pub sm_failures: u64,
     /// GNSS was doubted: the last-lock file is to be removed.
     pub forget_lock: bool,
+    /// Serving NTP: whether chrony was last told the card's clock is
+    /// selectable, and when.
+    pub ntp_selectable: Option<(bool, Instant)>,
+    /// `chronyc selectopts` runs that failed.
+    pub ntp_gate_failures: u64,
+}
+
+/// How often the NTP gate is sent again unchanged: chronyd, restarted,
+/// reads its config's `noselect` back.
+pub const NTP_GATE_REFRESH: Duration = Duration::from_secs(60);
+
+/// Serving NTP on a GNSS clock: lets chrony select the card's clock only
+/// while GNSS is believed locked (class 6), so chrony answers at stratum 1
+/// only then. chrony cannot see the lock itself: to it a free-running card
+/// looks as good as a locked one. `set(true)` lifts noselect, `set(false)`
+/// puts it back. Sent on a change and every [`NTP_GATE_REFRESH`]; a line
+/// is returned on a change or a failure.
+pub fn ntp_gate(
+    settings: &Settings,
+    report: &Report,
+    now: Instant,
+    memory: &mut Memory,
+    set: &mut dyn FnMut(bool) -> Result<(), String>,
+) -> Option<String> {
+    if !settings.ntp.serve || settings.gnss.is_none() {
+        return None;
+    }
+    let want = report.state == State::Locked;
+    let changed = memory.ntp_selectable.map(|(v, _)| v) != Some(want);
+    let due = memory
+        .ntp_selectable
+        .is_none_or(|(_, at)| now.duration_since(at) >= NTP_GATE_REFRESH);
+    if !changed && !due {
+        return None;
+    }
+    match set(want) {
+        Ok(()) => {
+            memory.ntp_selectable = Some((want, now));
+            changed.then(|| {
+                if want {
+                    format!("ntp: the card's clock is selectable ({}): chrony may serve stratum 1", report.state)
+                } else {
+                    format!("ntp: the card's clock is noselect ({}): chrony serves from its NTP sources, or says it is not synchronised", report.state)
+                }
+            })
+        }
+        Err(e) => {
+            memory.ntp_gate_failures += 1;
+            memory.ntp_selectable = None;
+            Some(format!("ntp: could not tell chrony (selectopts): {e}"))
+        }
+    }
 }
 
 /// currentUtcOffset for ptp4l: TAI-UTC at `unix_now`, None (sent as not
@@ -293,6 +347,59 @@ fn send_sm(
     }
 }
 
+/// systemd's notification socket (`NOTIFY_SOCKET`, sd_notify(3)): READY
+/// once, WATCHDOG each pass, so a hung `serve` is killed and restarted by
+/// the unit's `WatchdogSec` (and its `ExecStopPost` puts chrony's
+/// noselect back). Not under systemd: does nothing.
+pub struct Notifier {
+    socket: Option<(
+        std::os::unix::net::UnixDatagram,
+        std::os::unix::net::SocketAddr,
+    )>,
+}
+
+impl Notifier {
+    /// From `NOTIFY_SOCKET`'s value: a path, or `@name` (abstract, Linux).
+    pub fn from_socket(value: Option<String>) -> Notifier {
+        use std::os::unix::net::{SocketAddr as UnixAddr, UnixDatagram};
+        let addr = value.and_then(|v| {
+            if let Some(name) = v.strip_prefix('@') {
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::linux::net::SocketAddrExt;
+                    UnixAddr::from_abstract_name(name.as_bytes()).ok()
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = name;
+                    None
+                }
+            } else if v.starts_with('/') {
+                UnixAddr::from_pathname(&v).ok()
+            } else {
+                None
+            }
+        });
+        let socket = addr.and_then(|a| UnixDatagram::unbound().ok().map(|s| (s, a)));
+        Notifier { socket }
+    }
+
+    /// From the environment.
+    pub fn from_env() -> Notifier {
+        Notifier::from_socket(std::env::var("NOTIFY_SOCKET").ok())
+    }
+
+    /// Sends one message ("READY=1", "WATCHDOG=1"); errors are ignored.
+    pub fn send(&self, msg: &str) {
+        if let Some((s, a)) = &self.socket {
+            let _ = s.send_to_addr(msg.as_bytes(), a);
+        }
+    }
+}
+
+/// The longest sleep between watchdog messages.
+const WATCHDOG_STEP: Duration = Duration::from_secs(5);
+
 /// Runs until killed.
 pub fn run(
     settings: &Settings,
@@ -342,8 +449,11 @@ pub fn run(
         }
     }
     let mut last_role_error = None;
+    let notifier = Notifier::from_env();
+    notifier.send("READY=1");
     loop {
         let pass_start = Instant::now();
+        notifier.send("WATCHDOG=1");
         let role = match pin::read_role(role_path) {
             Ok(r) => {
                 last_role_error = None;
@@ -370,6 +480,12 @@ pub fn run(
             &mut memory.tracker,
             started.elapsed(),
         );
+        // The NTP gate first: the pmc SETs below may each wait for their
+        // time limit, and a lost lock must reach chrony at once.
+        let mut set = |selectable: bool| {
+            chrony::set_selectable(&programs.chronyc, GNSS_REFID, selectable, programs.timeout)
+        };
+        let gate_line = ntp_gate(settings, &report, Instant::now(), &mut memory, &mut set);
         let now = unix_now() as i64;
         let leaps = table.unwrap_or_default();
         let utc_offset = utc_offset(&leaps, now);
@@ -380,6 +496,7 @@ pub fn run(
             utc_offset,
             &mut memory,
         );
+        lines.extend(gate_line);
         if let Some(line) = send_sm(settings, &report, &leaps, now, &mut sm_socket, &mut memory) {
             if line != sm_said {
                 eprintln!("anyway-clock: {line}");
@@ -432,8 +549,13 @@ pub fn run(
         if let Ok(mut t) = text.lock() {
             *t = rendered;
         }
-        if let Some(rest) = options.interval.checked_sub(pass_start.elapsed()) {
-            std::thread::sleep(rest);
+        // Sleep in steps, so a long --interval stays inside WatchdogSec.
+        while let Some(rest) = options.interval.checked_sub(pass_start.elapsed()) {
+            if rest.is_zero() {
+                break;
+            }
+            std::thread::sleep(rest.min(WATCHDOG_STEP));
+            notifier.send("WATCHDOG=1");
         }
     }
 }
@@ -507,9 +629,147 @@ mod tests {
             leaps: None,
             leaps_refused: None,
             unix_now: 1_798_761_600,
+            ntp: None,
         };
         let report = status::assess(&s, readings, role, memory.last_lock.map(|t| t.elapsed()));
         pass(f, &report, apply, Some(37), memory)
+    }
+
+    fn report_for(s: &Settings, ts: &str) -> Report {
+        let f = fake("pmc-leading.txt", false);
+        let readings = Readings {
+            pmc: f.snapshot(),
+            ts2phc: Some(Ok(ts2phc::last_sample(&fixture(ts)))),
+            gpsd: Ok(gpsd::parse(&fixture("gpsd-no-device.jsonl"))),
+            chrony: Ok(chrony::parse_tracking(&fixture("chronyc-tracking-phc.csv")).unwrap()),
+            chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
+            leaps: None,
+            leaps_refused: None,
+            unix_now: 1_798_761_600,
+            ntp: None,
+        };
+        status::assess(s, readings, Role::Auto, None)
+    }
+
+    #[test]
+    fn serving_ntp_the_card_is_selectable_only_while_gnss_is_locked() {
+        let s = Settings::parse(
+            "profile = \"timehat\"\ninterface = \"eth1\"\ndomain = 110\n[ntp]\nserve = true\nallow = [\"192.0.2.0/24\"]\n",
+        )
+        .unwrap();
+        let locked = report_for(&s, "ts2phc-journal.txt");
+        let unlocked = report_for(&s, "ts2phc-journal-unlocked.txt");
+        assert_eq!(locked.state, State::Locked);
+        let mut m = Memory::default();
+        let mut calls = Vec::new();
+        let t0 = Instant::now();
+        let mut ok = |v: bool| -> Result<(), String> {
+            calls.push(v);
+            Ok(())
+        };
+        // Unlocked first: noselect is (re)applied at once.
+        let line = ntp_gate(&s, &unlocked, t0, &mut m, &mut ok).unwrap();
+        assert!(line.contains("noselect"), "{line}");
+        // The same again: nothing sent, nothing said.
+        assert!(ntp_gate(&s, &unlocked, t0 + Duration::from_secs(1), &mut m, &mut ok).is_none());
+        // Locked: selectable.
+        let line = ntp_gate(&s, &locked, t0 + Duration::from_secs(2), &mut m, &mut ok).unwrap();
+        assert!(line.contains("selectable"), "{line}");
+        // Sent again a minute on (chronyd may have restarted with its
+        // config's noselect), but not said again.
+        assert!(ntp_gate(&s, &locked, t0 + Duration::from_secs(63), &mut m, &mut ok).is_none());
+        // Lock lost: noselect at once.
+        assert!(ntp_gate(&s, &unlocked, t0 + Duration::from_secs(64), &mut m, &mut ok).is_some());
+        assert_eq!(calls, [false, true, true, false]);
+    }
+
+    #[test]
+    fn holdover_is_not_stratum_1() {
+        // Class 7 is honest for PTP, but NTP clients are told stratum 1
+        // only while locked: in holdover chrony falls back to its NTP
+        // sources.
+        let s = Settings::parse(
+            "profile = \"timehat\"\ninterface = \"eth1\"\ndomain = 110\n[oscillator]\nholdover_drift_ppb = 10.0\n[ntp]\nserve = true\nallow = [\"192.0.2.0/24\"]\n",
+        )
+        .unwrap();
+        let locked = report_for(&s, "ts2phc-journal.txt");
+        let readings = Readings {
+            ts2phc: Some(Ok(None)),
+            ..locked.readings.clone()
+        };
+        let holdover = status::assess(&s, readings, Role::Auto, Some(Duration::from_secs(30)));
+        assert_eq!(holdover.state, State::Holdover(Duration::from_secs(30)));
+        assert_eq!(holdover.honest.quality.class, 7);
+        let mut m = Memory::default();
+        let mut calls = Vec::new();
+        let mut rec = |v: bool| -> Result<(), String> {
+            calls.push(v);
+            Ok(())
+        };
+        let t0 = Instant::now();
+        ntp_gate(&s, &locked, t0, &mut m, &mut rec);
+        let line = ntp_gate(&s, &holdover, t0 + Duration::from_secs(1), &mut m, &mut rec).unwrap();
+        assert!(
+            line.contains("noselect") && line.contains("holdover"),
+            "{line}"
+        );
+        assert_eq!(calls, [true, false]);
+    }
+
+    #[test]
+    fn systemd_notify_messages_reach_the_socket() {
+        let dir = std::env::temp_dir().join(format!("anyway-clock-notify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notify");
+        let rx = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let n = Notifier::from_socket(Some(path.to_str().unwrap().into()));
+        n.send("READY=1");
+        n.send("WATCHDOG=1");
+        let mut buf = [0u8; 64];
+        let k = rx.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..k], b"READY=1");
+        let k = rx.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..k], b"WATCHDOG=1");
+        // Not under systemd: nothing to send to, and no error.
+        Notifier::from_socket(None).send("WATCHDOG=1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_gate_is_said_counted_and_tried_again() {
+        let s = Settings::parse(
+            "profile = \"timehat\"\ninterface = \"eth1\"\n[ntp]\nserve = true\nallow = [\"192.0.2.0/24\"]\n",
+        )
+        .unwrap();
+        let r = report_for(&s, "ts2phc-journal.txt");
+        let mut m = Memory::default();
+        let mut tries = 0;
+        let mut fail = |_: bool| -> Result<(), String> {
+            tries += 1;
+            Err("506 Cannot talk to daemon".into())
+        };
+        let t0 = Instant::now();
+        let line = ntp_gate(&s, &r, t0, &mut m, &mut fail).unwrap();
+        assert!(line.contains("506"), "{line}");
+        ntp_gate(&s, &r, t0 + Duration::from_secs(1), &mut m, &mut fail);
+        assert_eq!(tries, 2);
+        assert_eq!(m.ntp_gate_failures, 2);
+    }
+
+    #[test]
+    fn without_ntp_serving_or_gnss_chrony_is_left_alone() {
+        let mut never = |_: bool| -> Result<(), String> { panic!("chronyc called") };
+        let s = settings();
+        let r = report_for(&s, "ts2phc-journal.txt");
+        assert!(ntp_gate(&s, &r, Instant::now(), &mut Memory::default(), &mut never).is_none());
+        let p = Settings::parse(
+            "profile = \"plain-pi\"\ninterface = \"eth0\"\n[ntp]\nserve = true\nallow = [\"192.0.2.0/24\"]\n",
+        )
+        .unwrap();
+        let r = report_for(&p, "ts2phc-journal.txt");
+        assert!(ntp_gate(&p, &r, Instant::now(), &mut Memory::default(), &mut never).is_none());
     }
 
     #[test]
@@ -597,6 +857,7 @@ mod tests {
             leaps: None,
             leaps_refused: None,
             unix_now: 1_798_761_600,
+            ntp: None,
         };
         let mut m = Memory::default();
         let report = status::assess_with(
@@ -638,6 +899,7 @@ mod tests {
             leaps: None,
             leaps_refused: None,
             unix_now: now,
+            ntp: None,
         };
         let report = status::assess(&settings(), readings, Role::Auto, None);
         pass(

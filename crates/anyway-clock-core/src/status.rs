@@ -42,7 +42,22 @@ pub struct Readings {
     pub leaps_refused: Option<String>,
     /// When this was read, Unix seconds.
     pub unix_now: i64,
+    /// chronyd's server counters, when serving NTP (None: not serving).
+    pub ntp: Option<NtpReadings>,
 }
+
+/// chronyd as an NTP server: its counters and its clients (root only:
+/// chronyd answers these over its socket).
+#[derive(Debug, Clone)]
+pub struct NtpReadings {
+    /// `chronyc serverstats`.
+    pub serverstats: Result<chrony::ServerStats, String>,
+    /// `chronyc clients`.
+    pub clients: Result<Vec<chrony::Client>, String>,
+}
+
+/// The window for "recent" NTP clients.
+pub const NTP_CLIENT_WINDOW: Duration = Duration::from_secs(3600);
 
 /// The leap-seconds file the settings name (the timehat profile's
 /// `gnss.leapfile`), else the system's.
@@ -110,7 +125,7 @@ pub fn read(settings: &Settings, management: &dyn Management, programs: &Program
         ts2phc,
         gpsd: gpsd::read(programs.gpsd, Duration::from_millis(1500)).map_err(|e| e.to_string()),
         chrony: chrony::read_tracking(&programs.chronyc, programs.timeout),
-        chrony_sources: if settings.sanity.enabled {
+        chrony_sources: if settings.sanity.enabled || settings.ntp.serve {
             chrony::read_sources(&programs.chronyc, programs.timeout)
         } else {
             Err("not read".into())
@@ -118,7 +133,18 @@ pub fn read(settings: &Settings, management: &dyn Management, programs: &Program
         leaps: None,
         leaps_refused: None,
         unix_now: unix_now(),
+        ntp: None,
     }
+}
+
+/// chronyd's server counters and clients, when serving NTP (None: not
+/// serving). Two more chronyc runs: `status` reads them, `serve` does
+/// not (nothing it decides depends on them).
+pub fn read_ntp(settings: &Settings, programs: &Programs) -> Option<NtpReadings> {
+    settings.ntp.serve.then(|| NtpReadings {
+        serverstats: chrony::read_serverstats(&programs.chronyc, programs.timeout),
+        clients: chrony::read_clients(&programs.chronyc, programs.timeout),
+    })
 }
 
 /// How serious a finding is.
@@ -582,6 +608,16 @@ pub fn assess_with(
         Err(e) => add(Level::Warn, "system clock", format!("chrony: {e}")),
     }
 
+    // The NTP server: what stratum chrony gives clients, against the lock.
+    if settings.ntp.serve {
+        let (level, mut detail) = ntp_judgement(settings, &readings, state);
+        if let Some(n) = &readings.ntp {
+            detail.push_str("; ");
+            detail.push_str(&ntp_counters(n));
+        }
+        add(level, "ntp server", detail);
+    }
+
     Report {
         readings,
         gnss,
@@ -592,6 +628,62 @@ pub fn assess_with(
         lock,
         action,
         findings: f,
+    }
+}
+
+/// The NTP server's level and its first words: chrony answers clients at
+/// its own tracking stratum, so stratum 1 (the card's clock) is honest
+/// only while GNSS is believed locked.
+fn ntp_judgement(settings: &Settings, readings: &Readings, state: State) -> (Level, String) {
+    let t = match &readings.chrony {
+        Ok(t) => t,
+        Err(e) => return (Level::Warn, format!("chrony: {e}")),
+    };
+    if !t.synchronised() {
+        return (
+            Level::Warn,
+            "chrony is not synchronised: clients are told so and use other servers".into(),
+        );
+    }
+    let on = if t.reference.is_empty() {
+        t.reference_id.as_str()
+    } else {
+        t.reference.as_str()
+    };
+    let gnss = settings.gnss.is_some();
+    if gnss && t.stratum == 1 && state != State::Locked {
+        return (
+            Level::Fail,
+            format!("answering at stratum 1 (on {on}) while GNSS is not locked ({state}): `anyway-clock serve` keeps the card noselect then; is it running?"),
+        );
+    }
+    if gnss && state == State::Locked && t.stratum != 1 {
+        return (
+            Level::Warn,
+            format!("answering at stratum {} (on {on}); GNSS is locked, so chrony should take the card's clock ({}) within a few seconds of `anyway-clock serve` seeing it", t.stratum, crate::render::GNSS_REFID),
+        );
+    }
+    (
+        Level::Pass,
+        format!("answering at stratum {} (on {on})", t.stratum),
+    )
+}
+
+/// "3 clients (2 in the last hour), 1520 requests, 12 rate-limited"
+fn ntp_counters(n: &NtpReadings) -> String {
+    let clients = match &n.clients {
+        Ok(c) => {
+            let k = chrony::ntp_clients(c, NTP_CLIENT_WINDOW);
+            format!("{} clients ({} in the last hour)", k.seen, k.recent)
+        }
+        Err(e) => format!("clients not read ({e}; run as root)"),
+    };
+    match &n.serverstats {
+        Ok(st) => format!(
+            "{clients}, {} requests, {} rate-limited",
+            st.ntp_received, st.ntp_dropped
+        ),
+        Err(_) => clients,
     }
 }
 
@@ -683,6 +775,38 @@ pub fn summary(settings: &Settings, r: &Report) -> String {
         "Role      {} (lock for a pin: {})",
         r.role, r.lock.reason
     );
+    if settings.ntp.serve {
+        let nets = settings.ntp.serving();
+        let stratum = match &r.readings.chrony {
+            Ok(t) if t.synchronised() => format!("stratum {}", t.stratum),
+            Ok(_) => "not synchronised".into(),
+            Err(_) => "chrony not read".into(),
+        };
+        let gnss = match &r.readings.chrony_sources {
+            Ok(src) => match chrony::reference(src, crate::render::GNSS_REFID) {
+                Some(g) if g.state == '*' => ", the card's clock selected".to_string(),
+                Some(_) => ", the card's clock not selected".to_string(),
+                None => String::new(),
+            },
+            Err(_) => String::new(),
+        };
+        let reachable = match &r.readings.chrony_sources {
+            Ok(src) => format!(
+                ", {} NTP sources reachable",
+                src.iter()
+                    .filter(|s| !s.is_refclock() && s.reach != 0)
+                    .count()
+            ),
+            Err(_) => String::new(),
+        };
+        let _ = writeln!(
+            t,
+            "NTP       serving {} network{} ({}), {stratum}{gnss}{reachable}",
+            nets.len(),
+            if nets.len() == 1 { "" } else { "s" },
+            nets.join(", ")
+        );
+    }
     t.push('\n');
     for f in &r.findings {
         let _ = writeln!(t, "{:<5} {:<13} {}", f.level.word(), f.what, f.detail);
@@ -725,6 +849,7 @@ mod tests {
             leaps: None,
             leaps_refused: None,
             unix_now: 1_798_761_600,
+            ntp: None,
         }
     }
 
@@ -778,6 +903,101 @@ mod tests {
         assert_eq!(q.level, Level::Fail, "{q:?}");
         assert!(q.detail.contains("better than it can show"));
         assert_eq!(r.exit_code(), 2);
+    }
+
+    fn serving(rd: &mut Readings) -> Settings {
+        rd.ntp = Some(NtpReadings {
+            serverstats: Ok(
+                chrony::parse_serverstats(&fixture("chronyc-serverstats.csv")).unwrap(),
+            ),
+            clients: Ok(chrony::parse_clients(&fixture("chronyc-clients.csv")).unwrap()),
+        });
+        Settings::parse(
+            "profile = \"timehat\"\ninterface = \"eth1\"\ndomain = 110\n[gnss]\nreceiver_accuracy_ns = 0\n[ntp]\nserve = true\nallow = [\"192.0.2.0/24\"]\n",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn serving_ntp_at_stratum_1_while_locked_passes_and_counts_clients() {
+        let mut rd = readings("pmc-leading.txt", "ts2phc-journal.txt");
+        let s = serving(&mut rd);
+        let r = assess(&s, rd, Role::Auto, None);
+        assert_eq!(r.state, State::Locked);
+        let f = finding(&r, "ntp server");
+        assert_eq!(f.level, Level::Pass, "{f:?}");
+        assert!(f.detail.contains("stratum 1"), "{}", f.detail);
+        assert!(
+            f.detail.contains("3 clients (2 in the last hour)"),
+            "{}",
+            f.detail
+        );
+        assert!(
+            f.detail.contains("1520 requests, 12 rate-limited"),
+            "{}",
+            f.detail
+        );
+        let text = summary(&s, &r);
+        assert!(text.contains("NTP       serving 1 network"), "{text}");
+    }
+
+    #[test]
+    fn serving_stratum_1_without_a_gnss_lock_fails() {
+        let mut rd = readings("pmc-leading.txt", "ts2phc-journal-unlocked.txt");
+        let s = serving(&mut rd);
+        let r = assess(&s, rd, Role::Auto, None);
+        assert_ne!(r.state, State::Locked);
+        let f = finding(&r, "ntp server");
+        assert_eq!(f.level, Level::Fail, "{f:?}");
+        assert!(f.detail.contains("not locked"), "{}", f.detail);
+        assert_eq!(r.exit_code(), 2);
+    }
+
+    #[test]
+    fn serving_from_ntp_sources_or_unsynchronised() {
+        // Unlocked, chrony on an NTP server: stratum 3 is the truth.
+        let mut rd = readings("pmc-leading.txt", "ts2phc-journal-unlocked.txt");
+        rd.chrony = Ok(chrony::parse_tracking(&fixture("chronyc-tracking.csv")).unwrap());
+        let s = serving(&mut rd);
+        let r = assess(&s, rd.clone(), Role::Auto, None);
+        let f = finding(&r, "ntp server");
+        assert_eq!(f.level, Level::Pass, "{f:?}");
+        assert!(f.detail.contains("stratum 3"), "{}", f.detail);
+        // Locked but chrony not on the card yet (serve lifts noselect).
+        let mut locked = readings("pmc-leading.txt", "ts2phc-journal.txt");
+        locked.chrony = rd.chrony.clone();
+        locked.ntp = rd.ntp.clone();
+        let f2 = assess(&s, locked, Role::Auto, None);
+        assert_eq!(finding(&f2, "ntp server").level, Level::Warn);
+        // Unsynchronised: clients are told so.
+        rd.chrony = Ok(chrony::parse_tracking(&fixture("chronyc-tracking-unsynced.csv")).unwrap());
+        let r = assess(&s, rd.clone(), Role::Auto, None);
+        let f = finding(&r, "ntp server");
+        assert_eq!(f.level, Level::Warn);
+        assert!(f.detail.contains("not synchronised"), "{}", f.detail);
+        // Without root the counters are not read; the rest still is.
+        rd.chrony = Ok(chrony::parse_tracking(&fixture("chronyc-tracking.csv")).unwrap());
+        rd.ntp = Some(NtpReadings {
+            serverstats: Err("501 Not authorised".into()),
+            clients: Err("501 Not authorised".into()),
+        });
+        let r = assess(&s, rd, Role::Auto, None);
+        let f = finding(&r, "ntp server");
+        assert_eq!(f.level, Level::Pass);
+        assert!(f.detail.contains("clients not read"), "{}", f.detail);
+    }
+
+    #[test]
+    fn not_serving_says_nothing_about_ntp() {
+        let s = settings("timehat");
+        let r = assess(
+            &s,
+            readings("pmc-leading.txt", "ts2phc-journal.txt"),
+            Role::Auto,
+            None,
+        );
+        assert!(r.findings.iter().all(|f| f.what != "ntp server"));
+        assert!(!summary(&s, &r).contains("NTP       "));
     }
 
     #[test]

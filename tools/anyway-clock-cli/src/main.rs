@@ -100,7 +100,9 @@ fn since_lock(path: &Path) -> Option<Duration> {
 fn status(common: &Common) -> Result<ExitCode, String> {
     let s = common.settings()?;
     let pmc = pmc_for(&s);
-    let mut readings = status::read(&s, &pmc, &Programs::default());
+    let programs = Programs::default();
+    let mut readings = status::read(&s, &pmc, &programs);
+    readings.ntp = status::read_ntp(&s, &programs);
     readings.leaps = Some(status::read_leaps(&status::leapfile_path(&s)));
     let role = pin::read_role(&common.role_path()).unwrap_or(Role::Auto);
     // The alarms `serve` holds, so one pass agrees with it.
@@ -328,7 +330,7 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(code, ExitCode::SUCCESS);
-        for f in ["ptp4l.conf", "ts2phc.conf", "chrony.conf"] {
+        for f in ["ptp4l.conf", "ts2phc.conf", "chrony.conf", "ntp-allow.txt"] {
             assert!(dir.join(f).is_file(), "{f}");
         }
         let _ = std::fs::remove_dir_all(&dir);

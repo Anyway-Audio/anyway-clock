@@ -94,6 +94,17 @@ if [ -n "${SERVE_ARGS:-}" ]; then
 else
     rm -f "$dropin"
 fi
+# Serving NTP on timehat: `serve` lets chrony select the card's clock only
+# while GNSS is locked. When serve stops (or dies), put noselect back, so
+# chrony does not go on answering at stratum 1 on a card nobody watches.
+gate=/etc/systemd/system/anyway-clock.service.d/20-ntp-gate.conf
+if [ "$profile" = timehat ] && grep -qv '^[[:space:]]*\(#\|$\)' "$ETC_DIR/ntp-allow.txt" 2>/dev/null; then
+    install -d -m 0755 "$(dirname "$gate")"
+    printf '# Written by anyway-clock provision/06-ptp-services.sh: serving NTP, the\n# card is noselect whenever serve is not running.\n[Service]\nExecStopPost=-/usr/bin/chronyc selectopts GNSS +noselect\n' > "$tmp2"
+    install_if_changed 0644 "$tmp2" "$gate" && log "serving NTP: chrony gets noselect for the card whenever serve stops"
+else
+    rm -f "$gate"
+fi
 systemctl daemon-reload
 systemctl enable "${units[@]/%/.service}" chrony.service >/dev/null
 

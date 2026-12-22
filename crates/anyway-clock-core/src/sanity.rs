@@ -228,11 +228,14 @@ impl Verdict {
 
 /// NTP time less GNSS time, seconds, from `chronyc sources`: the median
 /// offset of the reachable NTP sources less the offset of the PHC
-/// reference clock. Err: why it cannot be measured.
+/// reference clock (reachable, selectable or not). Err: why it cannot be
+/// measured.
 pub fn ntp_offset(sources: &[Source], min_sources: usize) -> Result<(f64, usize), String> {
     let phc = sources
         .iter()
-        .find(|s| s.is_refclock() && s.reach != 0 && s.state != '?')
+        // `?` is kept for the reference clock: a `noselect` one (the card
+        // before GNSS lock, when serving NTP) shows it, and is measured.
+        .find(|s| s.is_refclock() && s.reach != 0)
         .ok_or("chrony has no reachable reference clock")?;
     let mut ntp: Vec<f64> = sources
         .iter()
@@ -680,6 +683,22 @@ mod tests {
         assert!(ntp_offset(&dead, 2)
             .unwrap_err()
             .contains("reference clock"));
+        // Serving NTP, the card's clock is noselect until GNSS is locked:
+        // `chronyc sources` marks it `?` but still measures it, and the
+        // check must still run (else a required check would keep class 6
+        // withheld, and so the card unselectable, for good).
+        let noselect: Vec<Source> = src
+            .iter()
+            .map(|s| {
+                let mut s = s.clone();
+                if s.is_refclock() {
+                    s.state = '?';
+                }
+                s
+            })
+            .collect();
+        let (d2, _) = ntp_offset(&noselect, 2).unwrap();
+        assert!((d2 - d).abs() < 1e-12);
     }
 
     #[test]

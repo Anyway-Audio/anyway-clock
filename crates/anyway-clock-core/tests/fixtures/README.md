@@ -19,6 +19,8 @@ leader), addresses are documentation ranges (RFC 5737).
 | `chronyc-tracking-phc.csv` | Synthetic, in the same format: chrony locked to a PHC reference clock. |
 | `chronyc-tracking-unsynced.csv` | Synthetic: chrony with no source selected. |
 | `chronyc-sources.csv` | Captured (`chronyc -c sources`), addresses replaced; the last line, a PHC reference clock, is synthetic. |
+| `chronyc-serverstats.csv` | Synthetic, in the field order of chrony 4.9's `chronyc -c serverstats` (read from its client.c; root only, so not captured here): NTP received, NTP dropped, then the command and NTS counters. |
+| `chronyc-clients.csv` | Synthetic, in the field order of chrony 4.9's `chronyc -c -n clients` (client.c): address, NTP hits, drops, interval, timeout interval, seconds since the last NTP request (4294967295: never), then the command columns. The intervals' "-" form is a guess; they are not read. |
 | `gpsd-no-device.jsonl` | Captured: `gpspipe -w` from gpsd 3.25 with no receiver attached. |
 | `gpsd-3d-fix.jsonl`, `gpsd-no-fix.jsonl` | Synthetic, in gpsd's JSON protocol (proto 3.15): a 3D fix with a SKY count and a made-up position (open sea, 0.5 N 30.25 W), and no fix with a satellite list. |
 | `ts2phc-journal.txt`, `ts2phc-journal-unlocked.txt` | Synthetic: `journalctl -o short-unix` lines (host "clock") carrying the message format of linuxptp 4.4's `ts2phc` (`%s offset %10ld s%d freq %+7.0f`, read from the binary's strings). Not yet captured on a TimeHAT. |

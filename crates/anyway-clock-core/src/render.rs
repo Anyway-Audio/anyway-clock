@@ -126,15 +126,32 @@ pub fn ts2phc(s: &Settings) -> Option<String> {
     Some(t)
 }
 
+/// The reference ID chrony.conf gives the card's clock: what NTP clients
+/// see as this server's reference, and what `chronyc selectopts` names.
+pub const GNSS_REFID: &str = "GNSS";
+
 /// chrony.conf
+///
+/// Serving NTP (`[ntp] serve`), chrony answers the listed networks at the
+/// stratum its own selection gives: 1 on the card's clock, one more than
+/// its NTP source otherwise, and "not synchronised" with none. chrony
+/// cannot tell a card that ts2phc keeps on GNSS from one that runs free,
+/// so on the TimeHAT the card's clock starts `noselect`, and
+/// `anyway-clock serve` lifts that only while GNSS is believed locked
+/// (class 6). No `local` line: chrony never claims a stratum on its own.
 pub fn chrony(s: &Settings) -> String {
+    let serving = !s.ntp.serving().is_empty();
     let mut t = String::from(HEADER);
     if s.profile == Profile::TimeHat {
         t.push_str("\n# The system clock follows the card's clock, which ts2phc keeps on GNSS\n# time. The card's clock runs on TAI; `tai` makes chrony subtract the\n# TAI-UTC offset (from leapsectz).\n");
+        if serving {
+            t.push_str("# Serving NTP: noselect until `anyway-clock serve` sees GNSS locked; it\n# puts noselect back when the lock goes (chronyc selectopts GNSS).\n");
+        }
         let _ = writeln!(
             t,
-            "refclock PHC {} poll 0 dpoll -2 tai prefer",
-            s.chrony.phc
+            "refclock PHC {} poll 0 dpoll -2 tai refid {GNSS_REFID} prefer{}",
+            s.chrony.phc,
+            if serving { " noselect" } else { "" }
         );
         t.push_str("\n# NTP: a cross-check, and the time before the first GNSS lock.\n");
     } else {
@@ -154,13 +171,26 @@ pub fn chrony(s: &Settings) -> String {
     t.push_str("driftfile /var/lib/chrony/chrony.drift\n");
     t.push_str("# Copy the system time to the real-time clock every 11 minutes.\n");
     t.push_str("rtcsync\n");
-    if s.chrony.allow.is_empty() {
-        t.push_str("\n# No `allow`: this clock answers NTP for nobody. List networks in the\n# settings file's [chrony] allow to serve them.\n");
-    } else {
-        t.push_str("\n# Networks that may ask this clock for NTP time.\n");
-        for a in &s.chrony.allow {
+    if serving {
+        t.push_str("\n# NTP for these networks ([ntp] allow); the firewall opens UDP 123 to\n# the same list. No `local`: unsynchronised, clients are told so.\n");
+        for a in s.ntp.serving() {
             let _ = writeln!(t, "allow {a}");
         }
+        t.push_str("# Per client address: on average one answer per 8 s after a burst of 8\n# (an iburst start fits); past that, one request in 4 is still answered.\n");
+        t.push_str("ratelimit interval 3 burst 8 leak 2\n");
+    } else {
+        t.push_str("\n# Not serving NTP: no `allow`, so chrony answers nobody. Set [ntp]\n# serve = true and allow in the settings to serve networks.\n");
+    }
+    t
+}
+
+/// ntp-allow.txt: the client networks served, one a line (none when not
+/// serving). Provisioning fills the firewall's NTP sets from it.
+pub fn ntp_allow(s: &Settings) -> String {
+    let mut t = String::from(HEADER);
+    t.push_str("# Networks allowed to ask this clock for NTP time (UDP 123), one a line.\n# None: not serving.\n");
+    for a in s.ntp.serving() {
+        let _ = writeln!(t, "{a}");
     }
     t
 }
@@ -180,6 +210,10 @@ pub fn files(s: &Settings) -> Vec<File> {
     out.push(File {
         name: "chrony.conf",
         text: chrony(s),
+    });
+    out.push(File {
+        name: "ntp-allow.txt",
+        text: ntp_allow(s),
     });
     out
 }
@@ -215,7 +249,7 @@ mod tests {
         let f = files(&s);
         assert_eq!(
             f.iter().map(|f| f.name).collect::<Vec<_>>(),
-            ["ptp4l.conf", "ts2phc.conf", "chrony.conf"]
+            ["ptp4l.conf", "ts2phc.conf", "chrony.conf", "ntp-allow.txt"]
         );
         golden("timehat", &f);
     }
@@ -226,7 +260,7 @@ mod tests {
         let f = files(&s);
         assert_eq!(
             f.iter().map(|f| f.name).collect::<Vec<_>>(),
-            ["ptp4l.conf", "chrony.conf"]
+            ["ptp4l.conf", "chrony.conf", "ntp-allow.txt"]
         );
         golden("plain-pi", &f);
     }
@@ -253,7 +287,7 @@ mod tests {
             assert!(p.contains(line), "missing {line:?} in\n{p}");
         }
         let c = chrony(&s);
-        assert!(c.contains("refclock PHC eth1 poll 0 dpoll -2 tai prefer\n"));
+        assert!(c.contains("refclock PHC eth1 poll 0 dpoll -2 tai refid GNSS prefer\n"));
         assert!(c.contains("pool pool.ntp.org iburst\n"));
         assert!(!c.contains("\nallow "));
         assert!(c.contains("\nrtcsync\n"));
@@ -267,9 +301,87 @@ mod tests {
             "profile = \"timehat\"\ninterface = \"eth1\"\n[chrony]\nphc = \"/dev/ptp-eth1\"\n",
         )
         .unwrap();
-        assert!(chrony(&s).contains("refclock PHC /dev/ptp-eth1 poll 0 dpoll -2 tai prefer\n"));
+        assert!(chrony(&s)
+            .contains("refclock PHC /dev/ptp-eth1 poll 0 dpoll -2 tai refid GNSS prefer\n"));
         // ptp4l and ts2phc keep the interface name.
         assert!(ptp4l(&s).contains("\n[eth1]\n"));
+    }
+
+    const SERVE: &str = "[ntp]\nserve = true\nallow = [\"192.0.2.0/24\", \"2001:db8::/32\"]\n";
+
+    fn lines(text: &str) -> Vec<&str> {
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect()
+    }
+
+    #[test]
+    fn a_timehat_serving_ntp_starts_with_gnss_unselectable() {
+        let s = Settings::parse(&format!(
+            "profile = \"timehat\"\ninterface = \"eth1\"\n{SERVE}"
+        ))
+        .unwrap();
+        let c = chrony(&s);
+        // anyway-clock serve lifts noselect only while GNSS is locked:
+        // chrony cannot tell a free-running card from a locked one.
+        assert!(
+            c.contains("refclock PHC eth1 poll 0 dpoll -2 tai refid GNSS prefer noselect\n"),
+            "{c}"
+        );
+        assert!(c.contains("\nallow 192.0.2.0/24\nallow 2001:db8::/32\n"));
+        assert!(c.contains("\nratelimit interval 3 burst 8 leak 2\n"));
+        assert_eq!(lines(&ntp_allow(&s)), ["192.0.2.0/24", "2001:db8::/32"]);
+    }
+
+    #[test]
+    fn a_plain_pi_serving_ntp_passes_on_its_own_stratum() {
+        let s = Settings::parse(&format!(
+            "profile = \"plain-pi\"\ninterface = \"eth0\"\n{SERVE}"
+        ))
+        .unwrap();
+        let c = chrony(&s);
+        assert!(!c.contains("refclock"));
+        assert!(c.contains("\nallow 192.0.2.0/24\n"));
+        assert!(c.contains("\nratelimit interval 3 burst 8 leak 2\n"));
+    }
+
+    #[test]
+    fn not_serving_answers_nobody_and_keeps_the_card_selectable() {
+        let s = Settings::parse(
+            "profile = \"timehat\"\ninterface = \"eth1\"\n[ntp]\nallow = [\"192.0.2.0/24\"]\n",
+        )
+        .unwrap();
+        let c = chrony(&s);
+        assert!(!c.contains("noselect"));
+        assert!(!lines(&c).iter().any(|l| l.starts_with("allow")));
+        assert!(!c.contains("ratelimit"));
+        assert!(lines(&ntp_allow(&s)).is_empty());
+    }
+
+    #[test]
+    fn no_config_claims_a_stratum_of_its_own() {
+        // `local` would let chrony answer at a stratum it set itself, with
+        // no reference behind it.
+        for profile in [
+            "profile = \"timehat\"\ninterface = \"eth1\"\n",
+            "profile = \"plain-pi\"\ninterface = \"eth0\"\n",
+        ] {
+            for extra in ["", SERVE] {
+                let s = Settings::parse(&format!("{profile}{extra}")).unwrap();
+                for l in lines(&chrony(&s)) {
+                    let word = l.split_whitespace().next().unwrap();
+                    assert!(
+                        !matches!(
+                            word,
+                            "local" | "orphan" | "manual" | "stratumweight" | "deny"
+                        ),
+                        "{l}"
+                    );
+                    assert!(!l.contains("stratum"), "{l}");
+                }
+            }
+        }
     }
 
     #[test]

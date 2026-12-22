@@ -33,12 +33,23 @@ fi
 systemctl enable --now chrony.service >/dev/null 2>&1 || warn "chrony could not be enabled"
 log "system clock: chrony"
 
-# Firewall, with the PTP managers from site.env. Syntax-check first; only
+# Firewall, with the PTP managers from site.env and the NTP clients from
+# clock.toml ([ntp] allow, when serve = true). Syntax-check first; only
 # then replace the live rules.
 nft_conf="$(mktemp)"
-trap 'rm -f "$nft_conf"' EXIT
-nft_with_managers "$FILES/nftables.conf" "${PTP_MANAGERS:-}" "$nft_conf" ||
+nft_mgrs="$(mktemp)"
+trap 'rm -f "$nft_conf" "$nft_mgrs"' EXIT
+nft_with_managers "$FILES/nftables.conf" "${PTP_MANAGERS:-}" "$nft_mgrs" ||
     die "PTP_MANAGERS in site.env: addresses or prefixes, separated by spaces"
+ntp_clients=""
+if bin="$(anyway_clock_bin)"; then
+    ntp_clients="$(ntp_clients_from_clock "$bin" "$SITE_CLOCK")" ||
+        warn "$bin could not render $SITE_CLOCK's [ntp] (older than [ntp]?): NTP stays closed"
+elif grep -q '^[[:space:]]*\[ntp\]' "$SITE_CLOCK" 2>/dev/null; then
+    warn "no anyway-clock program yet: NTP stays closed until a run that has one"
+fi
+nft_with_ntp_clients "$nft_mgrs" "$ntp_clients" "$nft_conf" ||
+    die "[ntp] allow in clock.toml: addresses or prefixes"
 nft -c -f "$nft_conf" || die "nftables.conf failed the syntax check"
 if ! cmp -s "$nft_conf" /etc/nftables.conf; then
     [ -f /etc/nftables.conf.anyway-clock.orig ] ||
@@ -50,3 +61,4 @@ systemctl enable nftables.service >/dev/null 2>&1
 systemctl restart nftables.service
 log "firewall on: in = SSH, PTP 319/320, mDNS, DHCP replies, ICMP, IGMP; the rest dropped"
 log "PTP management (messageType 13) only from: ${PTP_MANAGERS:-nobody}"
+log "NTP (UDP 123) only from: $(printf '%s' "$ntp_clients" | tr '\n' ' ' | sed 's/ $//' | grep . || echo nobody)"

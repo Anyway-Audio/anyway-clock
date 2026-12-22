@@ -145,6 +145,131 @@ pub fn selected(sources: &[Source]) -> Option<&Source> {
     sources.iter().find(|s| s.state == '*')
 }
 
+/// A reference clock by its refid (`GNSS`), if chrony lists it.
+pub fn reference<'a>(sources: &'a [Source], refid: &str) -> Option<&'a Source> {
+    sources.iter().find(|s| s.is_refclock() && s.name == refid)
+}
+
+/// What `chronyc -c serverstats` says (its first two fields).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerStats {
+    /// NTP requests received since chronyd started.
+    pub ntp_received: u64,
+    /// NTP requests dropped (rate limit), since chronyd started.
+    pub ntp_dropped: u64,
+}
+
+/// Reads `chronyc -c serverstats`.
+pub fn parse_serverstats(text: &str) -> Result<ServerStats, ParseError> {
+    let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let mut f = line.split(',');
+    Ok(ServerStats {
+        ntp_received: num(f.next(), line)?,
+        ntp_dropped: num(f.next(), line)?,
+    })
+}
+
+/// One line of `chronyc -c -n clients`: a host chronyd keeps a record of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Client {
+    /// Its address.
+    pub address: String,
+    /// NTP requests from it.
+    pub ntp_hits: u64,
+    /// Of those, dropped (rate limit).
+    pub ntp_drops: u64,
+    /// Seconds since its last NTP request (None: never).
+    pub last_ntp_ago_s: Option<u32>,
+}
+
+/// Reads `chronyc -c -n clients`.
+pub fn parse_clients(text: &str) -> Result<Vec<Client>, ParseError> {
+    let mut out = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let f: Vec<&str> = line.split(',').collect();
+        if f.len() < 6 {
+            return Err(ParseError(line.to_string()));
+        }
+        let ago: u32 = num(Some(f[5]), line)?;
+        out.push(Client {
+            address: f[0].to_string(),
+            ntp_hits: num(Some(f[1]), line)?,
+            ntp_drops: num(Some(f[2]), line)?,
+            last_ntp_ago_s: (ago != u32::MAX).then_some(ago),
+        });
+    }
+    Ok(out)
+}
+
+/// The NTP clients in chronyd's records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ClientCount {
+    /// Hosts that sent at least one NTP request.
+    pub seen: usize,
+    /// Of those, the ones heard within the window.
+    pub recent: usize,
+    /// NTP requests dropped across them.
+    pub dropped: u64,
+}
+
+/// Counts the NTP clients, and those heard within `window`.
+pub fn ntp_clients(clients: &[Client], window: Duration) -> ClientCount {
+    let mut n = ClientCount::default();
+    for c in clients.iter().filter(|c| c.ntp_hits > 0) {
+        n.seen += 1;
+        n.dropped += c.ntp_drops;
+        if c.last_ntp_ago_s
+            .is_some_and(|a| u64::from(a) <= window.as_secs())
+        {
+            n.recent += 1;
+        }
+    }
+    n
+}
+
+/// chronyc's arguments to make the reference clock `refid` selectable
+/// (`-noselect`) or not (`+noselect`). chrony 4.4 or later.
+pub fn selectopts_args(refid: &str, selectable: bool) -> [String; 3] {
+    [
+        "selectopts".into(),
+        refid.into(),
+        if selectable { "-noselect" } else { "+noselect" }.into(),
+    ]
+}
+
+/// Runs `chronyc selectopts <refid> -noselect|+noselect` (root: it is a
+/// command over chronyd's socket).
+pub fn set_selectable(
+    program: &str,
+    refid: &str,
+    selectable: bool,
+    timeout: Duration,
+) -> Result<(), String> {
+    let args = selectopts_args(refid, selectable);
+    Command::new(program, &args, timeout)
+        .output()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Runs `chronyc -c serverstats` (root).
+pub fn read_serverstats(program: &str, timeout: Duration) -> Result<ServerStats, String> {
+    let args = vec!["-c".to_string(), "serverstats".to_string()];
+    let out = Command::new(program, &args, timeout)
+        .output()
+        .map_err(|e| e.to_string())?;
+    parse_serverstats(&out).map_err(|e| e.to_string())
+}
+
+/// Runs `chronyc -c -n clients` (root).
+pub fn read_clients(program: &str, timeout: Duration) -> Result<Vec<Client>, String> {
+    let args = vec!["-c".to_string(), "-n".to_string(), "clients".to_string()];
+    let out = Command::new(program, &args, timeout)
+        .output()
+        .map_err(|e| e.to_string())?;
+    parse_clients(&out).map_err(|e| e.to_string())
+}
+
 /// Runs `chronyc -c tracking` (any user may).
 pub fn read_tracking(program: &str, timeout: Duration) -> Result<Tracking, String> {
     let args = vec!["-c".to_string(), "-n".to_string(), "tracking".to_string()];
@@ -209,6 +334,46 @@ mod tests {
         let phc = s.iter().find(|x| x.is_refclock()).unwrap();
         assert_eq!(phc.name, "PHC0");
         assert_eq!(phc.state, 'x');
+    }
+
+    #[test]
+    fn server_statistics() {
+        let s = parse_serverstats(&fixture("chronyc-serverstats.csv")).unwrap();
+        assert_eq!(s.ntp_received, 1520);
+        assert_eq!(s.ntp_dropped, 12);
+        assert!(parse_serverstats("").is_err());
+        assert!(parse_serverstats("1").is_err());
+    }
+
+    #[test]
+    fn clients_and_the_recent_ones() {
+        let c = parse_clients(&fixture("chronyc-clients.csv")).unwrap();
+        assert_eq!(c.len(), 4);
+        assert_eq!(c[0].address, "192.0.2.21");
+        assert_eq!(c[0].ntp_hits, 840);
+        assert_eq!(c[0].ntp_drops, 0);
+        assert_eq!(c[0].last_ntp_ago_s, Some(12));
+        // The local chronyc only: commands, no NTP.
+        assert_eq!(c[3].ntp_hits, 0);
+        assert_eq!(c[3].last_ntp_ago_s, None);
+        let n = ntp_clients(&c, Duration::from_secs(3600));
+        assert_eq!((n.seen, n.recent, n.dropped), (3, 2, 12));
+        assert!(parse_clients("192.0.2.1,x").is_err());
+    }
+
+    #[test]
+    fn the_gnss_reference_by_its_refid() {
+        let s = parse_sources(&fixture("chronyc-sources.csv")).unwrap();
+        assert!(reference(&s, "PHC0").is_some());
+        assert!(reference(&s, "GNSS").is_none());
+        assert_eq!(
+            selectopts_args("GNSS", true),
+            ["selectopts", "GNSS", "-noselect"]
+        );
+        assert_eq!(
+            selectopts_args("GNSS", false),
+            ["selectopts", "GNSS", "+noselect"]
+        );
     }
 
     #[test]

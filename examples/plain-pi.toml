@@ -11,4 +11,9 @@ kind = "xo"
 
 [chrony]
 servers = ["pool.ntp.org"]
+
+# NTP for these networks, at the stratum chrony's own sources give (one
+# more than its best NTP server).
+[ntp]
+serve = true
 allow = ["192.0.2.0/24"]

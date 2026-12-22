@@ -11,6 +11,14 @@ After=anyway-ptp4l.service
 Wants=anyway-ptp4l.service
 
 [Service]
+# serve tells systemd it is up, and pings it every pass (and every 5 s of
+# a long --interval). A pass reads pmc, journalctl, gpsd and chronyc, each
+# with a time limit of a few seconds; 60 s without a ping means it hung:
+# systemd kills it and Restart= starts it again (any ExecStopPost, such
+# as serving NTP's noselect, runs in between).
+Type=notify
+NotifyAccess=main
+WatchdogSec=60
 ExecStart=/usr/local/bin/anyway-clock serve --config /etc/anyway-clock/clock.toml --apply-quality
 Restart=always
 RestartSec=2

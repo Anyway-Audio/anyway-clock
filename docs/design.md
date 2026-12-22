@@ -131,6 +131,39 @@ Rust servo sit on the same library.
   unless its source is in `PTP_MANAGERS` (site.env), and those are
   limited to 20 a second (burst 40). `anyway-clock` uses ptp4l's local
   sockets, which the firewall does not touch.
+- **NTP from the same clock, at a stratum it can show** (`[ntp]`,
+  `render.rs`, `serve.rs`). Off by default. With `serve = true`, chrony
+  answers the networks in `[ntp] allow` (addresses or prefixes; no host
+  names, no prefix 0 or zero-padded prefix, no two that overlap; exact
+  repeats are dropped) with `ratelimit interval 3 burst 8 leak 2` per
+  client, and provisioning opens UDP 123 in the firewall to the same list
+  and no wider. chrony answers at its own tracking stratum: 1 while it
+  follows the card's clock (`refclock PHC ... refid GNSS`), one more than
+  its NTP source otherwise, and "not synchronised" (leap alarm) with no
+  source. chrony cannot see whether ts2phc holds the card on GNSS: a card
+  running free looks as good to it as a locked one, so its reach and
+  selection would go on giving stratum 1 after the antenna is lost. When
+  serving on the timehat profile, the card's refclock is therefore
+  rendered `noselect`, and `serve` lifts it with `chronyc selectopts GNSS
+  -noselect` only while the state is `locked` (class 6), and puts it back
+  at once otherwise. In holdover (class 7, honest for PTP) and while
+  doubted, NTP clients therefore get one more than the stratum of
+  chrony's upstream NTP sources, never 1. The gate runs right after each
+  pass's assessment, before the pmc SETs, and is sent again every 60 s,
+  because a restarted chronyd reads `noselect` from its config.
+  Provisioning adds `ExecStopPost=chronyc selectopts GNSS +noselect` to
+  `anyway-clock.service`, so a stopped or crashed `serve` leaves the card
+  unselectable; the unit is `Type=notify` with `WatchdogSec=60` (`serve`
+  pings each pass), so a hung `serve` is killed, the ExecStopPost runs,
+  and it starts again. `selectopts` is in chrony 4.4 and later
+  (Debian 13 has 4.6.1). No `local` line is ever rendered: chrony never
+  claims a stratum of its own. The GNSS-against-NTP sanity check reads a
+  `noselect` card too (`chronyc sources` marks it `?` but still measures
+  it). `status` gives the stratum served, the sources, and with root the
+  clients (`chronyc clients`: those heard in the last hour) and requests
+  dropped by the rate limit (`serve` never reads these); it fails when chrony answers at stratum 1
+  while GNSS is not locked. Not built: NTS (RFC 8915), which needs a
+  certificate the clients trust; few house clients speak it.
 - **Rank by quality; force with priority1 alone.** A TCXO or OCXO appliance
   takes 128 with or without GNSS lock: it is a better clock than an AVIO
   (249). No lock-dependent priority, no special case. A plain crystal takes

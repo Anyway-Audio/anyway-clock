@@ -93,12 +93,21 @@ degraded_class = "b"
 
 [chrony]
 servers = ["pool.ntp.org"]
-# Networks that may ask this clock for NTP time. None by default.
-allow = []
 # The card's clock for chrony's `refclock PHC`: a device path, or the
 # interface name (chrony 4.7 or later). Default: the interface.
 # Provisioning sets "/dev/ptp-<port>", a udev link it installs.
 # phc = "/dev/ptp-eth1"
+
+# NTP for other machines. Off by default. Serving, chrony answers the
+# networks in `allow` (addresses or prefixes, IPv4 or IPv6; never a host
+# name or everything), rate-limited per client, and the firewall opens UDP
+# 123 to the same list (provisioning). Stratum 1 only while GNSS is locked:
+# `anyway-clock serve` lets chrony select the card's clock only then;
+# otherwise chrony serves at its NTP source's stratum plus one, or says it
+# is not synchronised. Point clients at the address of the port they reach.
+[ntp]
+serve = false
+# allow = ["192.0.2.0/24", "2001:db8::/32"]
 
 # The ST 2059-2 SM TLV (ST 2059-2:2021 6.12): with sm_tlv = true,
 # `anyway-clock serve` sends it once a second while leading with

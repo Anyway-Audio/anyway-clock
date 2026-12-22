@@ -148,6 +148,15 @@ struct File {
     linuxptp: Option<LinuxptpFile>,
     #[serde(default)]
     st2059: Option<St2059File>,
+    #[serde(default)]
+    ntp: Option<NtpFile>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NtpFile {
+    serve: Option<bool>,
+    allow: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -247,8 +256,6 @@ pub struct Gnss {
 pub struct Chrony {
     /// NTP servers or pools, `pool` lines when the name says "pool".
     pub servers: Vec<String>,
-    /// Networks that may ask this clock for NTP time (none by default).
-    pub allow: Vec<String>,
     /// The time zone file chrony reads leap seconds from.
     pub leapsectz: String,
     /// The card's clock as chrony's `refclock PHC` names it: a device path
@@ -256,6 +263,111 @@ pub struct Chrony {
     /// interface name, which chrony accepts from 4.7 on. Default: the
     /// interface.
     pub phc: String,
+}
+
+/// This clock as an NTP server for other machines (`[ntp]`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Ntp {
+    /// Answer NTP requests from the networks in `allow`. Off by default.
+    pub serve: bool,
+    /// Client networks: IPv4 or IPv6 addresses, each with an optional
+    /// prefix length. Checked; never a host name and never everything.
+    pub allow: Vec<String>,
+}
+
+impl Ntp {
+    /// The networks served now: `allow` when serving, else none.
+    pub fn serving(&self) -> &[String] {
+        if self.serve {
+            &self.allow
+        } else {
+            &[]
+        }
+    }
+}
+
+/// Checks one client network: an IPv4 or IPv6 address, optionally
+/// `/prefix` (1 to 32, or 1 to 128, no leading zeros). A prefix of 0
+/// (every address) is refused: this is for a site's own networks.
+/// Returns the network's first address as bits and its prefix length.
+fn check_network(v: &str) -> Result<(bool, u128, u8), Error> {
+    let bad = |why: &str| Error(format!("ntp.allow {v:?}: {why}"));
+    let (addr, prefix) = match v.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (v, None),
+    };
+    let ip: std::net::IpAddr = addr
+        .parse()
+        .map_err(|_| bad("an IPv4 or IPv6 address, optionally with /prefix"))?;
+    let (v4, bits, max) = match ip {
+        std::net::IpAddr::V4(a) => (true, u128::from(u32::from(a)), 32u8),
+        std::net::IpAddr::V6(a) => (false, u128::from(a), 128u8),
+    };
+    let n = match prefix {
+        None => max,
+        Some(p) => p
+            .parse()
+            .ok()
+            .filter(|n| {
+                *n <= max
+                    && p.chars().all(|c| c.is_ascii_digit())
+                    && !(p.len() > 1 && p.starts_with('0'))
+            })
+            .ok_or_else(|| {
+                bad(&format!(
+                    "a prefix length 1 to {max}, without leading zeros"
+                ))
+            })?,
+    };
+    if n == 0 {
+        return Err(bad(
+            "prefix 0 would serve every address; name the site's networks",
+        ));
+    }
+    let host = u32::from(max - n);
+    let mask = if host >= 128 {
+        0
+    } else {
+        !((1u128 << host) - 1)
+    };
+    Ok((v4, bits & mask, n))
+}
+
+/// Checks the client networks and drops repeats (the same network written
+/// twice, or with host bits set). Overlapping networks are refused: nft
+/// would merge them, but chrony and a reader of the settings would see
+/// two rules for one host.
+fn check_networks(list: Vec<String>) -> Result<Vec<String>, Error> {
+    let mut seen: Vec<((bool, u128, u8), String)> = Vec::new();
+    let mut out = Vec::new();
+    for v in list {
+        let net = check_network(&v)?;
+        if seen.iter().any(|(n, _)| *n == net) {
+            continue;
+        }
+        let (v4, bits, len) = net;
+        let max = if v4 { 32 } else { 128 };
+        for ((v4b, bitsb, lenb), other) in &seen {
+            if *v4b != v4 {
+                continue;
+            }
+            let shorter = len.min(*lenb);
+            let host = u32::from(max - shorter);
+            let mask = if host >= 128 {
+                0
+            } else {
+                !((1u128 << host) - 1)
+            };
+            if bits & mask == bitsb & mask {
+                return Err(Error(format!(
+                    "ntp.allow: {v:?} overlaps {other:?}; list each network once"
+                )));
+            }
+        }
+        seen.push((net, v.clone()));
+        out.push(v);
+    }
+    Ok(out)
 }
 
 /// Where linuxptp is.
@@ -302,6 +414,8 @@ pub struct Settings {
     pub chrony: Chrony,
     /// linuxptp's paths.
     pub linuxptp: Linuxptp,
+    /// NTP for other machines.
+    pub ntp: Ntp,
 }
 
 /// A settings file that cannot be used.
@@ -547,14 +661,32 @@ impl Settings {
             leapsectz: None,
             phc: None,
         });
+        if c.allow.as_ref().is_some_and(|a| !a.is_empty()) {
+            return Err(Error(
+                "chrony.allow has moved: list the networks in [ntp] allow, with serve = true"
+                    .into(),
+            ));
+        }
         let chrony = Chrony {
             servers: c.servers.unwrap_or_else(|| vec!["pool.ntp.org".into()]),
-            allow: c.allow.unwrap_or_default(),
             leapsectz: c.leapsectz.unwrap_or_else(|| "right/UTC".into()),
             phc: c.phc.unwrap_or_else(|| f.interface.clone()),
         };
-        for s in chrony.servers.iter().chain(chrony.allow.iter()) {
+        for s in &chrony.servers {
             check_name("chrony entry", s)?;
+        }
+        let n = f.ntp.unwrap_or(NtpFile {
+            serve: None,
+            allow: None,
+        });
+        let ntp = Ntp {
+            serve: n.serve.unwrap_or(false),
+            allow: check_networks(n.allow.unwrap_or_default())?,
+        };
+        if ntp.serve && ntp.allow.is_empty() {
+            return Err(Error(
+                "ntp.serve = true needs the client networks in ntp.allow".into(),
+            ));
         }
         check_name("chrony.leapsectz", &chrony.leapsectz)?;
         check_name("chrony.phc", &chrony.phc)?;
@@ -606,6 +738,7 @@ impl Settings {
             gnss,
             chrony,
             linuxptp,
+            ntp,
         })
     }
 
@@ -638,7 +771,6 @@ mod tests {
         assert_eq!(g.baud, 38400);
         assert_eq!(g.pps_pin, 2);
         assert_eq!(s.chrony.servers, vec!["pool.ntp.org".to_string()]);
-        assert!(s.chrony.allow.is_empty());
         assert_eq!(s.linuxptp.uds_ro, "/var/run/ptp4l-ro");
         assert_eq!(s.policy.degradation, Degradation::B);
         assert!(s.sanity.enabled);
@@ -669,6 +801,52 @@ mod tests {
         // plain-pi has no receiver: the checks are off.
         let p = Settings::parse("profile = \"plain-pi\"\ninterface = \"eth0\"\n").unwrap();
         assert!(!p.sanity.enabled);
+    }
+
+    #[test]
+    fn ntp_serving_is_off_until_asked_and_names_its_networks() {
+        let s = Settings::parse("profile = \"timehat\"\ninterface = \"eth1\"\n").unwrap();
+        assert!(!s.ntp.serve);
+        assert!(s.ntp.allow.is_empty());
+        assert!(s.ntp.serving().is_empty());
+        let s = Settings::parse(
+            "profile = \"timehat\"\ninterface = \"eth1\"\n[ntp]\nserve = true\nallow = [\"192.0.2.0/24\", \"198.51.100.7\", \"2001:db8::/32\"]\n",
+        )
+        .unwrap();
+        assert!(s.ntp.serve);
+        assert_eq!(
+            s.ntp.serving(),
+            ["192.0.2.0/24", "198.51.100.7", "2001:db8::/32"]
+        );
+        // The same network twice (as written, or with host bits set) is
+        // kept once; nft would merge it, chrony would repeat it.
+        let s = Settings::parse(
+            "profile = \"timehat\"\ninterface = \"eth1\"\n[ntp]\nserve = true\nallow = [\"192.0.2.0/24\", \"192.0.2.0/24\", \"192.0.2.7/24\", \"198.51.100.0/24\"]\n",
+        )
+        .unwrap();
+        assert_eq!(s.ntp.serving(), ["192.0.2.0/24", "198.51.100.0/24"]);
+        // IPv4 and IPv6 never overlap; neighbours do not either.
+        assert!(Settings::parse(
+            "profile = \"timehat\"\ninterface = \"eth1\"\n[ntp]\nallow = [\"192.0.2.0/25\", \"192.0.2.128/25\", \"::ffff:192.0.2.0/120\"]\n"
+        )
+        .is_ok());
+        // Networks kept while serving is off: nothing is served.
+        let s = Settings::parse(
+            "profile = \"plain-pi\"\ninterface = \"eth0\"\n[ntp]\nallow = [\"192.0.2.0/24\"]\n",
+        )
+        .unwrap();
+        assert!(!s.ntp.serve);
+        assert!(s.ntp.serving().is_empty());
+        // The old place for the networks: an empty list is still read.
+        assert!(Settings::parse(
+            "profile = \"timehat\"\ninterface = \"eth1\"\n[chrony]\nallow = []\n"
+        )
+        .is_ok());
+        let e = Settings::parse(
+            "profile = \"timehat\"\ninterface = \"eth1\"\n[chrony]\nallow = [\"192.0.2.0/24\"]\n",
+        )
+        .unwrap_err();
+        assert!(e.0.contains("[ntp]"), "{e}");
     }
 
     #[test]
@@ -708,7 +886,22 @@ mod tests {
             "[oscillator]\nkind = \"rubidium\"\n",
             "[gnss]\npulse_width_ns = 0\n",
             "[gnss]\ntty = \"/dev/tty AMA0\"\n",
-            "[chrony]\nallow = [\"10.0.0.0/8\\nrogue\"]\n",
+            "[chrony]\nallow = [\"10.0.0.0/8\"]\n",
+            "[ntp]\nserve = true\n",
+            "[ntp]\nserve = true\nallow = []\n",
+            "[ntp]\nallow = [\"10.0.0.0/33\"]\n",
+            "[ntp]\nallow = [\"10.0.0.0/8\\nrogue\"]\n",
+            "[ntp]\nallow = [\"10.0.0.0/8 rogue\"]\n",
+            "[ntp]\nallow = [\"all\"]\n",
+            "[ntp]\nallow = [\"0.0.0.0/0\"]\n",
+            "[ntp]\nallow = [\"::/0\"]\n",
+            "[ntp]\nallow = [\"ntp.example\"]\n",
+            "[ntp]\nallow = [\"10.0.0.0/08\"]\n",
+            "[ntp]\nallow = [\"2001:db8::/032\"]\n",
+            "[ntp]\nallow = [\"198.51.100.0/24\", \"198.51.100.128/25\"]\n",
+            "[ntp]\nallow = [\"198.51.100.9\", \"198.51.100.0/24\"]\n",
+            "[ntp]\nallow = [\"2001:db8::/32\", \"2001:db8:1::/48\"]\n",
+            "[ntp]\nserve = true\nallow = [\"10.0.0.0/8\"]\nnts = true\n",
             "[chrony]\nphc = \"/tmp/ptp0\"\n",
             "[chrony]\nphc = \"/dev/ptp0 poll 9\"\n",
             "[gnss]\nlock_limit_ns = 0\n",
