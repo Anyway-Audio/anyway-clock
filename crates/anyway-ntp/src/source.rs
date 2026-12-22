@@ -402,9 +402,12 @@ impl Source {
     }
 
     /// One step longer, up to `maxpoll` (the system process asks when the
-    /// clock is steady). Not while a RATE kiss holds it higher.
+    /// clock is steady). Not while a RATE kiss holds it higher, nor while it
+    /// does not answer: a reference clock may keep the clock steady, and
+    /// the server is to be heard soon after it is back. (Its own back-off
+    /// is [`UNREACH`].)
     pub fn poll_up(&mut self) {
-        if self.poll < self.cfg.maxpoll {
+        if self.poll < self.cfg.maxpoll && self.reach != 0 {
             self.poll += 1;
         }
     }
@@ -435,6 +438,16 @@ impl Source {
         self.burst_left = 0;
         self.vars = None;
         self.poll = self.cfg.minpoll.max(self.rate_floor);
+    }
+
+    /// Makes its next request due at `now_s`, if that is not sooner than a
+    /// server may be asked: a shortest poll ([`MINPOLL`]) after the last,
+    /// and never against a RATE kiss.
+    pub fn ask_now(&mut self, now_s: f64) {
+        if self.rate_floor == i8::MIN && self.burst_left == 0 {
+            let soonest = now_s.max(self.asked_s + log2_seconds(MINPOLL));
+            self.next_s = self.next_s.min(soonest);
+        }
     }
 
     /// Polls in a row without an answer since the register emptied (up

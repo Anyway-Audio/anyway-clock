@@ -606,14 +606,18 @@ fn a_large_step_needs_three_servers_that_agree() {
         }
         peers.update(14.1, large)
     };
+    let agreed = LargeStep::Agreed {
+        servers: 3,
+        refclock: false,
+    };
     for n in [1, 2] {
-        let r = run(n, LargeStep::Agreed(3));
+        let r = run(n, agreed);
         assert!(
             matches!(r, Err(anyway_ntp::system::NoUpdate::Panic(_))),
             "{r:?}"
         );
     }
-    assert!(run(3, LargeStep::Agreed(3)).is_ok());
+    assert!(run(3, agreed).is_ok());
     assert!(run(1, LargeStep::Allow).is_ok());
     assert!(run(4, LargeStep::Refuse).is_err());
 }
@@ -659,4 +663,87 @@ fn a_late_wakeup_on_a_quiet_lan_still_steers() {
         }
     }
     assert!(updates > 40, "{updates}");
+}
+
+/// Asks every server due at `t`, each at stratum `stratum(id)`, `rate(id,
+/// t)` saying whether it answers with a RATE kiss for a poll of 13.
+fn round(
+    peers: &mut Peers,
+    t: f64,
+    nonce: &mut u64,
+    stratum: impl Fn(usize) -> u8,
+    rate: impl Fn(usize, f64) -> bool,
+) {
+    for (id, _) in peers.due(t) {
+        *nonce += 1;
+        let bits = nonce.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let req = peers.poll(id, t, Timestamp::from_bits(bits), ts(t));
+        let Some(req) = req else { continue };
+        let mut answer = reply(&req, ts(t + 0.001), &state(stratum(id), t), ts(t + 0.001)).unwrap();
+        if rate(id, t) {
+            answer.header.stratum = 0;
+            answer.header.leap = Leap::Unknown;
+            answer.header.reference_id = ReferenceId::from_ascii("RATE").unwrap();
+            answer.header.poll = 13;
+        }
+        peers.receive(id, &answer, ts(t + 0.002), t + 0.002);
+    }
+}
+
+/// The only stratum 1 server asks for a poll of over two hours: the other
+/// three go on giving updates at theirs.
+#[test]
+fn a_rate_kiss_from_the_system_peer_does_not_slow_the_updates() {
+    let mut peers = Peers::new(PeersConfig::default(), -20).unwrap();
+    for i in 0..4 {
+        peers.add_server(addr(i + 1), 0.0);
+    }
+    let (mut nonce, mut last, mut widest) = (1u64, None::<f64>, 0.0f64);
+    let kissed = std::cell::Cell::new(false);
+    for k in 0..60_000u32 {
+        let t = f64::from(k);
+        round(
+            &mut peers,
+            t,
+            &mut nonce,
+            |id| if id == 0 { 1 } else { 2 },
+            |id, t| id == 0 && t > 3000.0 && !kissed.replace(true),
+        );
+        let now = t + ANSWER_WAIT_S;
+        if peers.ready(now) && peers.update(now, LargeStep::Refuse).is_ok() {
+            if t > 3000.0 {
+                widest = widest.max(t - last.unwrap());
+            }
+            last = Some(t);
+        }
+    }
+    assert!(kissed.get());
+    // A poll and a half where a longer one begins.
+    assert!(widest <= 1536.0, "{widest} s without an update");
+}
+
+/// Two machines that start in the same second.
+#[test]
+fn machines_that_start_together_do_not_ask_in_step() {
+    let asked = |shift_s: f64| {
+        let mut peers = Peers::new(PeersConfig::default(), -20).unwrap();
+        peers.shift_grid(shift_s);
+        peers.add_server(addr(1), 0.0);
+        let (mut nonce, mut at) = (1u64, Vec::new());
+        for k in 0..20_000u32 {
+            let t = f64::from(k);
+            if !peers.due(t).is_empty() {
+                at.push(t);
+            }
+            round(&mut peers, t, &mut nonce, |_| 1, |_, _| false);
+            let _ = peers.update(t + ANSWER_WAIT_S, LargeStep::Refuse);
+        }
+        at
+    };
+    let (a, b) = (asked(0.0), asked(733.0));
+    assert_eq!((a[0], b[0]), (0.0, 0.0), "the first at once");
+    let near = |t: &f64| b.iter().any(|u| (t - u).abs() < 5.0);
+    let late: Vec<_> = a.iter().filter(|t| **t > 200.0).collect();
+    assert!(late.len() > 15);
+    assert!(!late.iter().any(|t| near(t)), "in step: {a:?} {b:?}");
 }

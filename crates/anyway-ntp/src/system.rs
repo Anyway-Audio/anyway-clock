@@ -158,6 +158,8 @@ pub enum NoUpdate {
     Stale,
     /// The offset, s, is past the panic threshold.
     Panic(f64),
+    /// So is a reference clock's, and the servers are to be heard first.
+    Held(f64),
 }
 
 /// The system process.

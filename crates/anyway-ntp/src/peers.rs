@@ -160,9 +160,15 @@ pub enum SteerOn {
 pub enum LargeStep {
     /// Never ([`NoUpdate::Panic`]).
     Refuse,
-    /// When it comes from a trusted reference clock, or this many servers
-    /// agree on it.
-    Agreed(usize),
+    /// When this many servers agree on it, or, with `refclock`, when it
+    /// comes from a trusted reference clock. Without, a reference clock's
+    /// is held back ([`NoUpdate::Held`]).
+    Agreed {
+        /// How many servers.
+        servers: usize,
+        /// Whether a reference clock may do it alone.
+        refclock: bool,
+    },
     /// Always: whoever runs it vouches for the sources.
     Allow,
 }
@@ -225,8 +231,21 @@ pub struct Peers {
     fresh_ref: bool,
     /// When the last update was given.
     last_update_s: Option<f64>,
-    /// The grid every source's polls are on: when the first was added.
+    /// The grid every source's polls are on: when the first was added,
+    /// and [`Peers::shift_grid`].
     grid_s: Option<f64>,
+    grid_shift_s: f64,
+}
+
+/// See [`Peers::first_bursts`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirstBursts {
+    /// A server has answered.
+    pub answered: bool,
+    /// Those that have are done with their burst.
+    pub in_full: bool,
+    /// And so are the others.
+    pub all: bool,
 }
 
 impl Peers {
@@ -248,6 +267,7 @@ impl Peers {
             fresh_ref: false,
             last_update_s: None,
             grid_s: None,
+            grid_shift_s: 0.0,
         })
     }
 
@@ -266,7 +286,7 @@ impl Peers {
     /// others' rounds.
     fn source(&mut self, now_s: f64) -> Source {
         let mut s = Source::new(self.cfg.source, self.precision, now_s).expect("checked");
-        s.set_grid(*self.grid_s.get_or_insert(now_s));
+        s.set_grid(*self.grid_s.get_or_insert(now_s + self.grid_shift_s));
         s
     }
 
@@ -661,12 +681,18 @@ impl Peers {
         let r = r.and_then(|u| {
             let may = match large {
                 LargeStep::Refuse => false,
-                LargeStep::Agreed(n) => trusted.is_some() || u.survivors.len() >= n,
+                LargeStep::Agreed { refclock, .. } if trusted.is_some() => refclock,
+                LargeStep::Agreed { servers, .. } => u.survivors.len() >= servers,
                 LargeStep::Allow => true,
             };
             if u.offset_s.abs() > PANICT && !may {
                 self.system = before.clone();
-                return Err(NoUpdate::Panic(u.offset_s));
+                let held = trusted.is_some() && matches!(large, LargeStep::Agreed { .. });
+                return Err(if held {
+                    NoUpdate::Held(u.offset_s)
+                } else {
+                    NoUpdate::Panic(u.offset_s)
+                });
             }
             Ok(u)
         });
@@ -689,16 +715,12 @@ impl Peers {
             // milliseconds apart: when the system peer changes between two
             // of them, the servo would take their difference for a huge
             // frequency error.
-            let interval_s = match self.entries.get(u.system_peer).and_then(Option::as_ref) {
-                Some(Entry {
-                    kind: Kind::Net(s), ..
-                }) => s.interval_s(),
-                Some(Entry {
-                    kind: Kind::Ref(r), ..
-                }) => r.config().interval_s,
-                None => 0.0,
-            };
+            // (Not after a reference clock: its last one was a second ago.)
+            let interval_s = self.interval_s(&u);
+            let taken_over = !self.is_refclock(u.system_peer)
+                && matches!(&self.last, Some((l, _)) if self.is_refclock(l.system_peer));
             if paced
+                && !taken_over
                 && self
                     .last_update_s
                     .is_some_and(|t| now_s - t < interval_s / 2.0)
@@ -711,7 +733,13 @@ impl Peers {
                 u.steer_offset_s = Some(u.offset_s);
                 return Ok(u);
             }
-            let newest = self.newest_at(u.system_peer);
+            // A new sample of any survivor will do: the system peer may be
+            // one that a RATE kiss has put on a poll of hours.
+            let newest = u
+                .survivors
+                .iter()
+                .filter_map(|id| self.newest_at(*id))
+                .reduce(f64::max);
             if newest.is_none_or(|t| self.last_peer_sample.is_some_and(|l| t <= l)) {
                 return Err(NoUpdate::Stale);
             }
@@ -753,6 +781,69 @@ impl Peers {
                     .iter()
                     .flatten()
                     .any(|e| matches!(&e.kind, Kind::Net(s) if s.reach() != 0 && s.waiting(now_s))))
+    }
+
+    /// How far apart the updates like `u` are, s: the shortest poll of its
+    /// survivors.
+    pub fn interval_s(&self, u: &Update) -> f64 {
+        let of = |id: &usize| match &self.entries.get(*id)?.as_ref()?.kind {
+            Kind::Net(s) => Some(s.interval_s()),
+            Kind::Ref(r) => Some(r.config().interval_s),
+        };
+        let all = self.cfg.steer_on == SteerOn::Newest;
+        let ids = if all {
+            &u.survivors[..]
+        } else {
+            std::slice::from_ref(&u.system_peer)
+        };
+        ids.iter().filter_map(of).reduce(f64::min).unwrap_or(0.0)
+    }
+
+    /// Whether the servers contradict reference clock `id`.
+    pub fn doubted(&self, id: usize) -> bool {
+        matches!(self.entries.get(id), Some(Some(e)) if e.doubted)
+    }
+
+    /// Whether any server has answered at `now_s`; whether every one that
+    /// has is done with its first burst; and whether the others have been
+    /// asked in full and waited for too.
+    pub fn first_bursts(&self, now_s: f64) -> FirstBursts {
+        let mut b = FirstBursts {
+            answered: false,
+            in_full: true,
+            all: true,
+        };
+        for e in self.entries.iter().flatten() {
+            let Kind::Net(s) = &e.kind else { continue };
+            if s.state() != SourceState::Active {
+                continue;
+            }
+            let done = s.stats().sent > 0 && !s.in_burst() && !s.waiting(now_s);
+            b.all &= done;
+            if s.reach() != 0 {
+                b.answered = true;
+                b.in_full &= done;
+            }
+        }
+        b
+    }
+
+    /// Asks every server now rather than at its next poll: what the clock
+    /// was led by has ended. See [`Source::ask_now`].
+    pub fn ask_now(&mut self, now_s: f64) {
+        for e in self.entries.iter_mut().flatten() {
+            if let Kind::Net(s) = &mut e.kind {
+                s.ask_now(now_s);
+            }
+        }
+    }
+
+    /// Moves the grid the polls are on by `by_s`, before any source is
+    /// added: the caller's random number. Machines that start together
+    /// (after a power cut) would otherwise ask in step for ever. The first
+    /// request of each goes out at once all the same.
+    pub fn shift_grid(&mut self, by_s: f64) {
+        self.grid_shift_s = by_s;
     }
 
     fn paced(&self) -> bool {

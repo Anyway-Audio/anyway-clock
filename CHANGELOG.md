@@ -67,7 +67,9 @@
   needs `bench_steer_system = true` too), where it
   takes the clock over only if no other program steers it. A reference
   clock is followed alone and the servers check it; a first step of more
-  than 1000 s needs it or three servers.
+  than 1000 s needs three servers, or it, once the servers configured
+  have answered or 120 s have passed; servers that contradict it later
+  can undo that step. When its grant ends the servers are asked at once.
   All sources are asked on one grid of time, and only samples of the
   round itself steer.
   `sources` and `tracking` queries; reference clock samples and grants
