@@ -35,7 +35,7 @@ use crate::clocks;
 use crate::config::{Config, Steer};
 use crate::control::{self, Request};
 use crate::devices::{self, DeviceConfig, RETRY_S, Read, Taken};
-use crate::discipline::{SteeredClock, VirtualClock, in_words};
+use crate::discipline::{SteeredClock, VirtualClock, contradicted_in_words, in_words};
 use crate::socket::StampedSocket;
 
 /// Control connections served side by side; one more drops the oldest.
@@ -59,6 +59,8 @@ struct Shared {
     kernel_stamps: AtomicU64,
     user_stamps: AtomicU64,
     send_errors: AtomicU64,
+    /// The reads of the reference clocks' devices, by name.
+    reads: Mutex<Vec<(String, Arc<devices::Under>)>>,
 }
 
 impl Shared {
@@ -219,8 +221,18 @@ impl Daemon {
         })?;
         let devices = cfg.client.iter().flat_map(|c| &c.devices);
         let daemon = devices.cloned().fold(daemon, |daemon, d| {
-            let device = d.device.clone();
-            daemon.reading(d, move || devices::open(&device))
+            let (device, name) = (d.device.clone(), d.reference_id.to_string());
+            let mut was: Option<String> = None;
+            daemon.reading(d, move || {
+                let read = devices::open(&device)?;
+                if let Some(is) = devices::name(&device) {
+                    if let Some(what) = devices::opened(&device, was.as_deref(), &is) {
+                        eprintln!("anyway-ntpd: refclock {name}: {what}");
+                    }
+                    was = Some(is);
+                }
+                Ok(read)
+            })
         });
         Ok(if steer == Some(Steer::System) {
             daemon.watching(LOOK_EVERY, || other_steerers().map(|(others, _)| others))
@@ -307,6 +319,7 @@ impl Daemon {
                 kernel_stamps: AtomicU64::new(0),
                 user_stamps: AtomicU64::new(0),
                 send_errors: AtomicU64::new(0),
+                reads: Mutex::default(),
             }),
             sockets,
             control,
@@ -439,6 +452,13 @@ impl Say {
 /// See [`Daemon::reading`].
 fn read_device(shared: &Shared, cfg: &DeviceConfig, mut open: OpenDevice) {
     let mut say = Say(cfg.reference_id.to_string(), None);
+    let under = Arc::new(devices::Under::default());
+    let entry = (cfg.reference_id.to_string(), Arc::clone(&under));
+    shared
+        .reads
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(entry);
     let stopped = || shared.stop.load(Ordering::Relaxed);
     let wait_until = |t: Instant| {
         while !stopped() && Instant::now() < t {
@@ -446,7 +466,7 @@ fn read_device(shared: &Shared, cfg: &DeviceConfig, mut open: OpenDevice) {
         }
     };
     while !stopped() {
-        let failed = open().and_then(|mut read| {
+        let failed = under.way(&mut open).and_then(|mut read| {
             let mut next = Instant::now();
             loop {
                 wait_until(next);
@@ -456,7 +476,7 @@ fn read_device(shared: &Shared, cfg: &DeviceConfig, mut open: OpenDevice) {
                 next = Instant::now().max(next + Duration::from_secs_f64(cfg.interval_s));
                 // The lock is not held here.
                 let before = clocks::read()?;
-                let taken = read()?;
+                let taken = under.way(&mut read)?;
                 let after = clocks::read()?;
                 let Some(taken) = taken else {
                     say.say("no pulse".into());
@@ -533,6 +553,16 @@ fn run_client(shared: &Shared) {
                 said = false;
                 let offer = shared.client().and_then(|mut c| c.pass(now));
                 apply_offer(shared, offer);
+                for (name, under) in shared
+                    .reads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                {
+                    if let Some(what) = under.news(Instant::now()) {
+                        eprintln!("anyway-ntpd: refclock {name}: {what}");
+                    }
+                }
             }
             Err(e) => {
                 if !said {
@@ -776,7 +806,10 @@ fn handle(shared: &Shared, request: Request) -> Value {
                     "clock_minus_system_s": c.clock_now().since(Timestamp::now()).to_seconds(),
                     "state": d.state.name(),
                     // The word is never to be shown alone.
-                    "summary": in_words(d.state, c.lock_window_s(), estimated_s, max_s),
+                    "summary": in_words(d.state, c.lock_window_s(), estimated_s, max_s)
+                        + &contradicted_in_words(c.contradiction_s()),
+                    // The reference clock it follows, by the others' word.
+                    "contradicted_by_s": c.contradiction_s(),
                     "estimated_error_s": estimated_s,
                     "max_error_s": max_s,
                     "readings_within_s": c.lock_window_s(),

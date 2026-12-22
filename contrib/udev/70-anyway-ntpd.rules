@@ -1,11 +1,20 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Chase Fiore
 #
-# The group of anyway-ntpd may read a card's clock and a pulse per second
-# (for anyway-ntpd-refclock.conf). To read only: the kernel sets a card's
-# clock only through a descriptor open for writing.
+# The user anyway-ntpd may read a card's clock and a pulse per second (for
+# anyway-ntpd-refclock.conf). By an access list, so that the devices keep
+# their owner, group and mode: systemd 258 and later gives /dev/ptp* to the
+# group "clock", and a ptp4l may run as a user of it. Needs setfacl
+# (package acl; without it the log of systemd-udevd says so, and the
+# daemon has no device).
+#
+# To read is not quite to leave alone. The kernel sets a card's clock only
+# through a descriptor open for writing, but older kernels (before 6.15,
+# about) let any descriptor change what the card's pins do. This daemon
+# does not.
+#
 # Install in /etc/udev/rules.d, after the sysusers file, and then
 #   udevadm control --reload
 #   udevadm trigger --action=change --subsystem-match=ptp --subsystem-match=pps
-SUBSYSTEM=="ptp", GROUP="anyway-ntpd", MODE="0640"
-SUBSYSTEM=="pps", GROUP="anyway-ntpd", MODE="0640"
+SUBSYSTEM=="ptp", RUN+="/usr/bin/setfacl -m u:anyway-ntpd:r $devnode"
+SUBSYSTEM=="pps", RUN+="/usr/bin/setfacl -m u:anyway-ntpd:r $devnode"

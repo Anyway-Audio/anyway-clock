@@ -134,6 +134,8 @@ struct Serving {
     made: ClockReading,
     until_s: f64,
     offered_s: f64,
+    /// How fast its dispersion grows, s/s.
+    rate: f64,
     /// The reference clock it rests on, if on one: it ends with its grant.
     reference: Option<usize>,
 }
@@ -216,6 +218,8 @@ pub struct ClientCore {
     nonce_errors: u64,
     /// The last update, its time, and what it did.
     pub last: Option<(Update, f64, Applied)>,
+    /// How fast the error stated grows since the last update, s/s.
+    rate: f64,
     /// When the servo last took a reading.
     last_reading_s: Option<f64>,
     /// The last reason there was no update.
@@ -231,6 +235,11 @@ pub struct ClientCore {
     serving: Option<Serving>,
     /// When this client started.
     started_s: f64,
+    /// Whether the clock has been set, or found right, since the start (or
+    /// since someone else set it).
+    set_once: bool,
+    /// Up to when the samples kept follow the steering.
+    accounted_s: f64,
     /// The reference clock it is led by.
     led_by: Option<usize>,
     /// The reference clock that stepped the clock, and by how much, s.
@@ -327,14 +336,23 @@ fn read_leaps(path: &Path) -> Option<LeapTable> {
 
 /// The leap second to act on and to serve: the table's while it has not
 /// expired, whatever the sources say; without one, what a reference clock
-/// or [`LEAP_SERVERS`] servers announce. On the last day of a month only.
-fn leap_of(table: Option<&LeapTable>, u: &Update, reference: bool, unix_s: i64) -> Leap {
+/// or [`LEAP_SERVERS`] servers announce (`by_servers`, also while a reference
+/// clock leads: a card's clock or a pulse knows of none, which is not the
+/// same as saying there is none). On the last day of a month only.
+fn leap_of(
+    table: Option<&LeapTable>,
+    u: &Update,
+    reference: bool,
+    by_servers: Option<Leap>,
+    unix_s: i64,
+) -> Leap {
     let said = match table.filter(|t| unix_s < t.expires_unix) {
         Some(t) => match t.due(unix_s) {
             utc_offset::Leap::Insert => Leap::Insert,
             utc_offset::Leap::Delete => Leap::Delete,
             utc_offset::Leap::None => Leap::None,
         },
+        None if reference && u.leap == Leap::None => by_servers.unwrap_or(Leap::None),
         None if reference || u.survivors.len() >= LEAP_SERVERS => u.leap,
         None => Leap::None,
     };
@@ -344,11 +362,11 @@ fn leap_of(table: Option<&LeapTable>, u: &Update, reference: bool, unix_s: i64) 
 impl Serving {
     fn offer(&self, now: &ClockReading) -> Offer {
         let mut state = self.state;
-        state.root_dispersion_s += PHI * (now.boot_s - self.made.boot_s).max(0.0);
+        state.root_dispersion_s += self.rate * (now.boot_s - self.made.boot_s).max(0.0);
         Offer {
             state,
             made: *now,
-            dispersion_rate: PHI,
+            dispersion_rate: self.rate,
             valid_for_s: (self.until_s - now.boot_s).clamp(1.0, MAX_OFFER_S),
         }
     }
@@ -419,6 +437,8 @@ impl ClientCore {
             poll_s,
             serving: None,
             started_s: now_s,
+            set_once: false,
+            accounted_s: now_s,
             led_by: None,
             set_by: None,
             undo: None,
@@ -434,6 +454,7 @@ impl ClientCore {
             nonce_errors: 0,
             last: None,
             last_reading_s: None,
+            rate: PHI,
             last_miss: None,
             stats: ClientStats::default(),
         })
@@ -444,10 +465,28 @@ impl ClientCore {
         self.cfg.steer
     }
 
-    /// The discipline's status at `now_s`.
+    /// How far the reference clock it is led by is from what the servers, or
+    /// another reference clock, say, s, if by more than they may be off.
+    pub fn contradiction_s(&self) -> Option<f64> {
+        self.peers.contradiction_s(self.led_by?)
+    }
+
+    /// The discipline's status at `now_s`. What the servo makes of its
+    /// readings cannot show that they are all wrong: what contradicts them
+    /// is in the estimated error, and may end "locked".
     pub fn discipline(&self, now_s: f64) -> anyway_clock_discipline::sys::SysStatus {
         let since = self.last_reading_s.map_or(0.0, |at| now_s - at);
-        self.discipline.status(since.max(0.0))
+        let mut status = self.discipline.status(since.max(0.0));
+        if let Some(off_s) = self.contradiction_s() {
+            let most_ns = anyway_clock_discipline::sys::SysConfig::ntp(64.0).locked_within_max_ns;
+            let e = status.estimated_error_ns.unwrap_or(0.0) + off_s * 1e9;
+            status.estimated_error_ns = Some(e);
+            use anyway_clock_discipline::sys::SysState;
+            if status.state == SysState::Locked && e > most_ns {
+                status.state = SysState::Locking;
+            }
+        }
+        status
     }
 
     /// The window the last readings have to be within for "locked", s.
@@ -482,7 +521,7 @@ impl ClientCore {
     /// The root distance now, s: what the steered clock is off by at most.
     pub fn root_distance_s(&self, now_s: f64) -> Option<f64> {
         let (u, at, _) = self.last.as_ref()?;
-        Some(u.root_distance_s() + PHI * (now_s - at).max(0.0))
+        Some(u.root_distance_s() + self.rate * (now_s - at).max(0.0))
     }
 
     /// Tells the kernel, if it is the system clock that is steered, how
@@ -649,6 +688,7 @@ impl ClientCore {
             self.serving = None;
             return Some(Serve::Withdraw);
         }
+        self.account_for_steering(now_s);
         self.resolve_names(now_s);
         self.send_due(now_s);
         self.receive(now_s);
@@ -658,8 +698,11 @@ impl ClientCore {
             .led_by
             .is_some_and(|id| !self.peers.refclock_usable(id, now_s))
         {
-            self.led_by = None;
+            let misled = self.led_by.take().is_some_and(|id| self.peers.doubted(id));
             self.peers.ask_now(now_s);
+            if let Err(e) = self.led_ended(misled) {
+                return Some(Serve::SteerFailed(e));
+            }
         }
         if self.peers.ready(now_s)
             && let Some(said) = self.update(now)
@@ -674,6 +717,18 @@ impl ClientCore {
             self.next_miss_s = Some(at + self.poll_s);
         }
         self.renew(&now)
+    }
+
+    /// The reference clock that led does so no more, or one does now. If it `misled`, the
+    /// servo has learnt from a clock that was wrong and would hold the
+    /// servers' word for outliers: it starts again, and may step the clock
+    /// back.
+    fn led_ended(&mut self, misled: bool) -> io::Result<()> {
+        if misled {
+            self.discipline.begin_again(self.clock.as_mut())
+        } else {
+            self.discipline.hand_over(self.clock.as_mut())
+        }
     }
 
     /// Whether the state served rests on a reference clock that may no
@@ -698,6 +753,7 @@ impl ClientCore {
         self.stats.breaks += 1;
         self.outstanding.clear();
         self.peers.after_step(now_s);
+        self.accounted_s = now_s;
         self.peers.revoke_all();
         self.discipline.restart();
         self.next_miss_s = None;
@@ -705,6 +761,7 @@ impl ClientCore {
         self.last = None;
         self.last_reading_s = None;
         (self.led_by, self.set_by, self.undo) = (None, None, None);
+        self.set_once = false;
     }
 
     /// The state served, offered again while the updates behind it are
@@ -765,6 +822,7 @@ impl ClientCore {
             return Err("old: not after the last sample".into());
         }
         self.last_sample_s.insert(id, made.boot_s);
+        self.account_for_steering(now.boot_s);
         self.peers
             .refclock_sample(id, offset_s, error_s, leap, made.boot_s);
         Ok(self.update(now))
@@ -903,9 +961,20 @@ impl ClientCore {
     /// is, set the clock to within PANICT of where it was; another date
     /// takes [`LARGE_STEP_SERVERS`], as any does.
     fn undo_step(&mut self, r: Result<Update, NoUpdate>, now_s: f64) -> Result<Update, NoUpdate> {
-        let Some((id, by_s)) = self.set_by.filter(|(id, _)| self.peers.doubted(*id)) else {
+        let Some((id, by_s)) = self.set_by else {
             return r;
         };
+        if !self.peers.doubted(id) {
+            // Once they have found it right, it was a good step.
+            if self.peers.apart(id).is_some_and(|a| !a.outside) {
+                self.set_by = None;
+            }
+            return r;
+        }
+        // Another reference clock's word is not theirs.
+        if matches!(&r, Ok(u) if self.peers.refclock_config(u.system_peer).is_some()) {
+            return r;
+        }
         let off_s = match &r {
             Ok(u) => u.steer_offset_s.unwrap_or(u.offset_s),
             Err(NoUpdate::Panic(o)) => *o,
@@ -941,8 +1010,23 @@ impl ClientCore {
         Ok(r)
     }
 
+    /// The clock has been steered since the last time this was called: what
+    /// was measured before goes with it.
+    fn account_for_steering(&mut self, now_s: f64) {
+        let for_s = now_s - self.accounted_s;
+        if for_s <= 0.0 {
+            return;
+        }
+        // (A clock whose adjustment cannot be read cannot be set either.)
+        if let Ok(rate) = self.discipline.slewing(self.clock.as_ref()) {
+            self.peers.slewed(rate * for_s);
+        }
+        self.accounted_s = now_s;
+    }
+
     fn update(&mut self, now: ClockReading) -> Option<Serve> {
         let now_s = now.boot_s;
+        self.account_for_steering(now_s);
         let unix_s = (self.clock.unix_ns() / 1_000_000_000) as i64;
         if near_month_end(unix_s, LEAP_MARGIN_S) {
             return None;
@@ -955,11 +1039,13 @@ impl ClientCore {
             (false, true) => LargeStep::Allow,
             (false, false) => LargeStep::Agreed {
                 servers: self.undo.unwrap_or(LARGE_STEP_SERVERS),
-                refclock: self.servers_heard(now_s),
+                // (Only at the start: not again after it was misled.)
+                refclock: !self.set_once && self.servers_heard(now_s),
             },
         };
         if decided {
             self.undo = None;
+            self.set_once = true;
         }
         let r = self.peers.update(now_s, large);
         let u = match self.undo_step(r, now_s) {
@@ -989,8 +1075,21 @@ impl ClientCore {
             .peers
             .refclock_config(u.system_peer)
             .map(|_| u.system_peer);
+        if self.led_by != reference && self.stats.updates > 1 {
+            let misled = self.led_by.is_some_and(|id| self.peers.doubted(id));
+            if let Err(e) = self.led_ended(misled) {
+                self.serving = None;
+                return Some(Serve::SteerFailed(e));
+            }
+        }
         self.led_by = reference;
-        let leap = leap_of(self.leaps.as_ref(), &u, reference.is_some(), unix_s);
+        let leap = leap_of(
+            self.leaps.as_ref(),
+            &u,
+            reference.is_some(),
+            self.peers.servers_leap(now_s, LEAP_SERVERS),
+            unix_s,
+        );
         self.poll_s = self.peers.interval_s(&u).max(1.0);
         let applied = match self
             .discipline
@@ -1043,13 +1142,18 @@ impl ClientCore {
         // the step that puts it right, and not from MAXDIST on, where a
         // client would refuse it.
         let wrong = u.root_distance_s() >= MAXDIST
-            || u.steer_offset_s
-                .is_some_and(|o| self.discipline.step_to_come(o));
+            || self
+                .discipline
+                .step_to_come(u.steer_offset_s.unwrap_or(u.offset_s));
         self.last = Some((u, now_s, applied));
+        self.rate = self.discipline.drift_rate(self.clock.as_ref());
         if self.cfg.steer != Steer::System {
             return None;
         }
-        if wrong {
+        // Led by a reference clock, what the servers have to say of it is
+        // waited for at the start, as before a large step: until then its
+        // word on itself is all there is.
+        if wrong || (reference.is_some() && !self.servers_heard(now_s)) {
             return self.serving.take().map(|_| Serve::Withdraw);
         }
         let serving = Serving {
@@ -1057,6 +1161,7 @@ impl ClientCore {
             made,
             until_s: made.boot_s + (3.0 * self.poll_s).max(16.0),
             offered_s: made.boot_s,
+            rate: self.rate,
             reference,
         };
         let offer = serving.offer(&made);
@@ -1187,13 +1292,16 @@ mod tests {
         // As if it came from servers, at 1024 s polls.
         s.reference = None;
         let first = s.state.root_dispersion_s;
+        // (Eight readings do not teach the frequency to PHI yet.)
+        let rate = s.rate;
+        assert!(rate >= PHI);
         c.next_miss_s = None;
         let (mut last, mut n) = (8.0, 0);
         for k in 9..3000 {
             if let Some(Serve::Offer(o)) = c.pass(at(f64::from(k))) {
                 assert!(o.check().is_ok());
                 assert!(f64::from(k) - last <= 31.0);
-                let grown = PHI * (f64::from(k) - 8.0);
+                let grown = rate * (f64::from(k) - 8.0);
                 assert!((o.state.root_dispersion_s - first - grown).abs() < 1e-9);
                 (last, n) = (f64::from(k), n + 1);
             }
@@ -1253,7 +1361,7 @@ mod tests {
         let mut c = core();
         assert!(served(&mut c));
         let (mut u, _, _) = c.last.clone().unwrap();
-        let on = |u: &Update, t: Option<&LeapTable>, r, at| leap_of(t, u, r, at);
+        let on = |u: &Update, t: Option<&LeapTable>, r, at| leap_of(t, u, r, None, at);
         assert_eq!(on(&u, Some(&table), false, last_day), Leap::Insert);
         assert_eq!(on(&u, Some(&table), false, last_day - 86_400), Leap::None);
         // The sources' word does not count beside it.
@@ -1271,6 +1379,34 @@ mod tests {
             assert_eq!(on(&u, t, false, last_day), Leap::None);
             u.survivors = vec![1, 2, 3];
             assert_eq!(on(&u, t, false, last_day), Leap::Delete);
+            // A reference clock that knows of none does not outvote them.
+            u.leap = Leap::None;
+            let by = Some(Leap::Insert);
+            assert_eq!(leap_of(t, &u, true, by, last_day), Leap::Insert);
+            assert_eq!(leap_of(t, &u, true, None, last_day), Leap::None);
+            u.leap = Leap::Delete;
+        }
+        u.leap = Leap::None;
+        let by = Some(Leap::Insert);
+        assert_eq!(
+            leap_of(Some(&table), &u, true, by, last_day - 86_400),
+            Leap::None
+        );
+    }
+
+    #[test]
+    fn three_servers_announce_a_leap_second_beside_a_card() {
+        for (n, announcing, said) in [(3, 3, true), (3, 2, true), (3, 1, false), (2, 2, false)] {
+            let mut servers = good(n, 0.005);
+            for s in &mut servers[..announcing] {
+                s.leap = Leap::Insert;
+            }
+            let mut w = World::of(0.0, servers, Some(0.0));
+            w.run_to(120, "a card and servers");
+            assert!(w.c.led_by.is_some());
+            let now_s = at(120.0).boot_s;
+            let by = w.c.peers.servers_leap(now_s, LEAP_SERVERS);
+            assert_eq!(by, said.then_some(Leap::Insert), "{announcing} of {n}");
         }
     }
 
@@ -1417,31 +1553,66 @@ mod tests {
         assert_eq!(handle.offset_ns(), 0.0);
     }
 
-    /// A client of GNSS and `n` servers, its clock `off_s` off at first,
-    /// its time made up.
+    /// A server of the [`World`].
+    #[derive(Clone, Copy, Debug)]
+    struct Peer {
+        /// Its error, s; `None`: it does not answer.
+        wrong_s: Option<f64>,
+        /// The way out and the way back, s, and what is added at random.
+        path_s: (f64, f64, f64),
+        /// The root dispersion it states, s.
+        stated_s: f64,
+        leap: Leap,
+    }
+
+    fn peer(wrong_s: Option<f64>) -> Peer {
+        Peer {
+            wrong_s,
+            path_s: (0.001, 0.001, 0.0),
+            stated_s: 1e-4,
+            leap: Leap::None,
+        }
+    }
+
+    /// A client of GNSS, a pulse and servers, in a closed loop on made-up
+    /// time: its clock runs `natural_ppb` off, and what it sets acts.
     struct World {
         c: ClientCore,
-        clock: VirtualClock,
-        nonce: u64,
-        /// Each server's error, s; `None`: it does not answer.
-        servers: Vec<Option<f64>>,
-        /// The receiver's error, s, while it is granted.
+        clock: Made,
+        t: u32,
+        natural_ppb: f64,
+        rng: u64,
+        servers: Vec<Peer>,
+        /// The receiver's error and the pulse's, s, while they are there.
         gnss: Option<f64>,
+        pulse: Option<f64>,
         /// Not synchronised, seconds, once it was.
         lost: u32,
     }
 
+    /// The true time of the [`World`] at its start, ns since 1970.
+    const TRUE_NS: i128 = 1_797_900_000_000_000_000;
+
     impl World {
         fn new(off_s: f64, servers: &[Option<f64>], gnss: Option<f64>) -> World {
+            Self::of(off_s, servers.iter().map(|w| peer(*w)).collect(), gnss)
+        }
+
+        fn of(off_s: f64, servers: Vec<Peer>, gnss: Option<f64>) -> World {
+            Self::shifted(off_s, servers, gnss, 300.0)
+        }
+
+        fn shifted(off_s: f64, servers: Vec<Peer>, gnss: Option<f64>, shift_s: f64) -> World {
             let names: Vec<String> = (1..=servers.len())
                 .map(|i| format!("\"192.0.2.{i}\""))
                 .collect();
             let cfg = Config::parse(&format!(
-                "[client]\nservers = [{}]\nsteer = \"system\"\nbench_steer_system = true\n[[refclock]]\nreference_id = \"GNSS\"\ninterval_s = 1\n",
+                "[client]\nservers = [{}]\nsteer = \"system\"\nbench_steer_system = true\n[[refclock]]\nreference_id = \"GNSS\"\n[[refclock]]\nreference_id = \"PPS\"\nkind = \"pps\"\ngated = false\n",
                 names.join(", ")
             ))
             .unwrap();
-            let clock = VirtualClock::new(off_s);
+            let start = TRUE_NS + (off_s * 1e9) as i128;
+            let clock = Made(std::sync::Arc::new(std::sync::Mutex::new((start, 0.0))));
             let mut c = ClientCore::new(
                 cfg.client.unwrap(),
                 Box::new(clock.clone()),
@@ -1450,8 +1621,10 @@ mod tests {
                 at(0.0),
             )
             .unwrap();
-            // No name lookups: those run in real time.
+            // No name lookups: those run in real time. And no random grid:
+            // a run is the same every time.
             c.pending_names.clear();
+            c.peers.shift_grid(shift_s);
             for i in 1..=servers.len() {
                 c.peers
                     .add_server(format!("192.0.2.{i}:123").parse().unwrap(), 1000.0);
@@ -1459,61 +1632,355 @@ mod tests {
             World {
                 c,
                 clock,
-                nonce: 0,
-                servers: servers.to_vec(),
+                t: 0,
+                natural_ppb: 0.0,
+                rng: 1,
+                servers,
                 gnss,
+                pulse: None,
                 lost: 0,
             }
         }
 
+        fn random(&mut self) -> f64 {
+            self.rng ^= self.rng >> 12;
+            self.rng ^= self.rng << 25;
+            self.rng ^= self.rng >> 27;
+            (self.rng.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
+        }
+
         fn off_s(&self) -> f64 {
-            self.clock.offset_ns() * 1e-9
+            let ns = self.clock.unix_ns() - TRUE_NS - i128::from(self.t) * 1_000_000_000;
+            ns as f64 * 1e-9
+        }
+
+        /// What is served: the largest error stated now, s.
+        fn stated_s(&self) -> Option<f64> {
+            self.c.serving.as_ref()?;
+            self.c.root_distance_s(at(f64::from(self.t)).boot_s)
+        }
+
+        /// (A step reads the machine's own clocks, which know nothing of
+        /// the made-up time.)
+        fn mend(&mut self, now: ClockReading) {
+            self.c.seen = now;
+            if let Some(s) = &mut self.c.serving
+                && s.made.broken_by(&now).is_some()
+            {
+                s.until_s += now.boot_s - s.made.boot_s;
+                (s.made, s.offered_s) = (now, now.boot_s);
+            }
         }
 
         /// One second, ending at `t`.
         fn second(&mut self, t: u32) {
             let now = at(f64::from(t));
+            self.t = t;
+            let ppb = self.natural_ppb + self.clock.frequency_ppb().unwrap();
+            self.clock.0.lock().unwrap().0 += 1_000_000_000 + ppb as i128;
+            // (As a pass does before it takes answers in.)
+            self.c.account_for_steering(now.boot_s);
             for (id, to) in self.c.peers.due(now.boot_s) {
-                self.nonce += 1;
-                let nonce = Timestamp::from_bits(self.nonce.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let nonce = Timestamp::from_bits((self.random() * 1e18) as u64 + 1);
                 let t1 = self.c.clock.now();
                 let req = self.c.peers.poll(id, now.boot_s, nonce, t1).unwrap();
                 let IpAddr::V4(ip) = to.ip() else { continue };
-                let Some(wrong_s) = self.servers[usize::from(ip.octets()[3]) - 1] else {
-                    continue;
-                };
+                let p = self.servers[usize::from(ip.octets()[3]) - 1];
+                let Some(wrong_s) = p.wrong_s else { continue };
+                let (out, back, more) = p.path_s;
+                let (out, back) = (out + more * self.random(), back + more * self.random());
                 let s = anyway_ntp::time::Interval::from_seconds;
-                let there = t1.add(s(wrong_s - self.off_s() + 0.001));
+                let there = t1.add(s(wrong_s - self.off_s() + out));
                 let state = ServerState {
-                    leap: Leap::None,
+                    leap: p.leap,
                     stratum: 1,
                     precision: -20,
                     root_delay_s: 0.0,
-                    root_dispersion_s: 1e-4,
+                    root_dispersion_s: p.stated_s,
                     reference_id: ReferenceId(*b"PPS\0"),
                     reference_time: there.add(s(-1.0)),
                 };
                 let answer = anyway_ntp::server::reply(&req, there, &state, there).unwrap();
                 self.c
                     .peers
-                    .receive(id, &answer, t1.add(s(0.002)), now.boot_s);
+                    .receive(id, &answer, t1.add(s(out + back)), now.boot_s);
             }
             self.c.pass(now);
-            // (A step reads the machine's own clocks, which know nothing
-            // of the made-up time.)
-            self.c.seen = now;
-            if let Some(wrong_s) = self.gnss {
-                let _ = self.c.grant(GNSS, 90.0, now, now);
+            self.mend(now);
+            for (name, wrong_s) in [(GNSS, self.gnss), (ReferenceId(*b"PPS\0"), self.pulse)] {
+                let Some(wrong_s) = wrong_s else { continue };
+                if name == GNSS {
+                    let _ = self.c.grant(GNSS, 90.0, now, now);
+                }
                 let off = wrong_s - self.off_s();
                 let _ = self
                     .c
-                    .refclock_sample(GNSS, off, 1e-7, Leap::None, now, now);
-                self.c.seen = now;
+                    .refclock_sample(name, off, 1e-5, Leap::None, now, now);
+                self.mend(now);
             }
             if self.c.stats.updates > 0 && self.c.serving.is_none() {
                 self.lost += 1;
             }
         }
+
+        /// Seconds up to `t`; the true error never past the error stated.
+        fn run_to(&mut self, t: u32, what: &str) {
+            for t in self.t + 1..=t {
+                self.second(t);
+                if let Some(most) = self.stated_s() {
+                    let off = self.off_s();
+                    assert!(
+                        off.abs() <= most,
+                        "{what}, at {t} s: {:.1} ms off, {:.1} ms stated",
+                        off * 1e3,
+                        most * 1e3
+                    );
+                }
+            }
+        }
+    }
+
+    /// Good servers on paths of `base_s` each way.
+    fn good(n: usize, base_s: f64) -> Vec<Peer> {
+        let p = Peer {
+            path_s: (base_s, base_s, base_s / 10.0),
+            ..peer(Some(0.0))
+        };
+        vec![p; n]
+    }
+
+    /// The review's cases: a pulse, or a card, some way off, and four good
+    /// servers near and far.
+    #[test]
+    fn a_reference_the_servers_contradict_states_it_or_does_not_lead() {
+        for base_s in [0.0002, 0.005, 0.03] {
+            for wrong_s in [0.04, -0.06, 0.09, 0.099] {
+                let what = format!("a pulse {wrong_s} s off, paths of {base_s} s");
+                let mut w = World::of(0.0, good(4, base_s), None);
+                w.pulse = Some(wrong_s);
+                w.run_to(6000, &what);
+                assert!(w.stated_s().is_some(), "{what}: not served");
+                if base_s < 0.03 {
+                    assert!(w.off_s().abs() < 0.006, "{what}: {} s", w.off_s());
+                }
+                let what = format!("a card {wrong_s} s off, paths of {base_s} s");
+                let mut w = World::of(0.0, good(4, base_s), Some(wrong_s));
+                w.run_to(6000, &what);
+                assert!(w.stated_s().is_some(), "{what}: not served");
+            }
+        }
+    }
+
+    /// Right for an hour, and then not.
+    #[test]
+    fn a_reference_that_goes_wrong_states_it_at_once() {
+        for wrong_s in [0.02, 0.06, 0.09, -0.3] {
+            for by_pulse in [false, true] {
+                let what = format!("{wrong_s} s off after an hour, by pulse {by_pulse}");
+                let mut w = World::of(0.0, good(4, 0.005), None);
+                let put = |w: &mut World, e| {
+                    *(if by_pulse { &mut w.pulse } else { &mut w.gnss }) = Some(e);
+                };
+                put(&mut w, 0.0);
+                w.run_to(3600, &what);
+                put(&mut w, wrong_s);
+                w.run_to(9000, &what);
+                // Gone for a while, and back wrong.
+                (w.pulse, w.gnss) = (None, None);
+                w.run_to(12_000, &what);
+                put(&mut w, -wrong_s);
+                w.run_to(15_000, &what);
+            }
+        }
+    }
+
+    /// The review's 90 ms pulse read "locked ... at most 5.0 ms".
+    #[test]
+    fn a_contradicted_reference_is_not_locked_on() {
+        for wrong_s in [0.09, 0.03, 0.0] {
+            let mut w = World::of(0.0, good(4, 0.005), Some(wrong_s));
+            w.run_to(3000, "a card off");
+            let now_s = at(3000.0).boot_s;
+            let d = w.c.discipline(now_s);
+            let e = d.estimated_error_ns.unwrap() * 1e-9;
+            let locked = d.state == anyway_clock_discipline::sys::SysState::Locked;
+            assert_eq!(locked, wrong_s == 0.0, "{wrong_s}: {:?}", d.state);
+            if locked {
+                assert_eq!(w.c.contradiction_s(), None);
+            } else {
+                assert!((e - wrong_s).abs() < 0.005, "{wrong_s}: {e}");
+                let said = w.c.contradiction_s().unwrap();
+                assert!((said - wrong_s).abs() < 0.002, "{wrong_s}: {said}");
+            }
+        }
+    }
+
+    /// The card contradicts the pulse, and stops.
+    #[test]
+    fn a_pulse_the_card_contradicted_does_not_lead_once_the_card_is_gone() {
+        let mut w = World::of(0.0, good(4, 0.005), Some(0.0));
+        w.pulse = Some(0.04);
+        w.run_to(3000, "with the card");
+        w.gnss = None;
+        w.run_to(9000, "without it");
+        assert!(w.off_s().abs() < 0.006, "{} s", w.off_s());
+        assert!(w.stated_s().is_some());
+    }
+
+    /// One server, whose last answer of the burst is slow: there is no
+    /// newest sample to steer by, but the clock is known to be off.
+    #[test]
+    fn a_step_to_come_is_known_from_the_filter_too() {
+        let mut w = World::of(0.5, vec![peer(Some(0.0))], None);
+        for t in 1..=400 {
+            w.servers[0].path_s = if (13..=20).contains(&t) {
+                (0.4, 0.4, 0.0)
+            } else {
+                (0.001, 0.001, 0.0)
+            };
+            w.second(t);
+            if w.stated_s().is_some() {
+                assert!(
+                    w.off_s().abs() < 0.125,
+                    "served {} s off at {t} s",
+                    w.off_s()
+                );
+            }
+        }
+        assert!(w.stated_s().is_some() && w.off_s().abs() < 0.01);
+    }
+
+    /// The rule this program stands on: the true error is never past the
+    /// error stated. Random servers, references, crystals, faults and
+    /// absences; returns where it does not hold.
+    ///
+    /// What it leaves out, since nobody could know: a reference that is
+    /// wrong with fewer than two right servers to show it, or a majority of
+    /// the servers wrong; and by as much as the right servers are off
+    /// themselves, their word on a wrong reference is off too.
+    fn random_run(seed: u64) -> Result<u32, String> {
+        let mut w = World::of(0.0, Vec::new(), None);
+        w.rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let log = |w: &mut World, low: f64, high: f64| {
+            let sign = if w.random() < 0.5 { -1.0 } else { 1.0 };
+            sign * low * (high / low).powf(w.random())
+        };
+        let n = 2 + (w.random() * 4.0) as usize;
+        let false_ones = (w.random() * ((n - 1) / 2 + 1) as f64) as usize;
+        let near = w.random() < 0.4;
+        let (mut servers, mut theirs) = (Vec::new(), 0.0f64);
+        for i in 0..n {
+            let base = if near {
+                0.0002
+            } else {
+                0.002 + 0.03 * w.random()
+            };
+            let (out, back) = (base * (1.0 + w.random()), base * (1.0 + w.random()));
+            let stated_s = 1e-4 + 0.003 * w.random();
+            let mut wrong_s = stated_s * (2.0 * w.random() - 1.0);
+            if i < false_ones {
+                wrong_s = log(&mut w, 0.02, 100.0);
+            }
+            // (A false one that is not far enough out to be noticed has its
+            // part in what they say together.)
+            if wrong_s.abs() < 0.1 {
+                theirs = theirs.max(wrong_s.abs() + (out - back).abs() / 2.0 + base * 0.1);
+            }
+            servers.push(Peer {
+                wrong_s: Some(wrong_s),
+                path_s: (out, back, 0.2 * base * w.random()),
+                stated_s,
+                leap: Leap::None,
+            });
+        }
+        let natural_ppb = 5e4 * (2.0 * w.random() - 1.0);
+        let off_s = log(&mut w, 1e-4, 2.0);
+        let shift_s = 1024.0 * w.random();
+        let mut w = World {
+            rng: w.rng,
+            natural_ppb,
+            ..World::shifted(off_s, servers.clone(), None, shift_s)
+        };
+        let what = format!(
+            "seed {seed}: {n} servers, {false_ones} false, near {near}, {natural_ppb:.0} ppb"
+        );
+        let mut served = 0;
+        let mut changes = String::new();
+        for t in 1..=12_000 {
+            // Something changes every quarter of an hour or so.
+            if t == 1 || w.random() < 1.0 / 900.0 {
+                // Servers fall silent and come back.
+                let mut there = [0, 0];
+                for i in 0..n {
+                    let answers = w.random() < 0.8;
+                    w.servers[i].wrong_s = servers[i].wrong_s.filter(|_| answers);
+                    there[usize::from(i < false_ones)] += usize::from(answers);
+                }
+                // The false ones never have the word to themselves.
+                if there[1] >= there[0] {
+                    w.servers[..false_ones]
+                        .iter_mut()
+                        .for_each(|p| p.wrong_s = None);
+                    there[1] = 0;
+                }
+                let shown = there[0] >= 2;
+                for by_pulse in [false, true] {
+                    let now = match (w.random() * 4.0) as u32 {
+                        0 => None,
+                        1 | 2 => Some(1e-5 * (2.0 * w.random() - 1.0)),
+                        // Shown by two right servers, or not to be known.
+                        _ if shown => Some(log(&mut w, 1e-3, 5000.0)),
+                        _ => Some(0.0),
+                    };
+                    changes +=
+                        &format!(" {t}:{}{now:.4?}", if by_pulse { "pulse" } else { "card" });
+                    *(if by_pulse { &mut w.pulse } else { &mut w.gnss }) = now;
+                }
+                changes += &format!(" ({there:?} answer)");
+            }
+            w.second(t);
+            if let Some(most) = w.stated_s() {
+                served += 1;
+                let off = w.off_s().abs();
+                if off > most + theirs {
+                    return Err(format!(
+                        "{what}: at {t} s {:.2} ms off, {:.2} ms stated, servers within {:.2};{changes}",
+                        off * 1e3,
+                        most * 1e3,
+                        theirs * 1e3
+                    ));
+                }
+            }
+        }
+        Ok(served)
+    }
+
+    #[test]
+    fn the_true_error_is_never_past_the_error_stated() {
+        // RUNS and FROM: more, and other, seeds than the usual.
+        let of = |name: &str, or: u64| {
+            let given = std::env::var(name).ok();
+            given.and_then(|n| n.parse().ok()).unwrap_or(or)
+        };
+        let (n, from) = (of("RUNS", 60), of("FROM", 1));
+        let (mut served, mut bad) = (0u64, Vec::new());
+        for seed in from..from + n {
+            match random_run(seed) {
+                Ok(s) => served += u64::from(s),
+                Err(e) => bad.push(e),
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "{} of {n}:\n{}",
+            bad.len(),
+            bad[..bad.len().min(12)].join("\n")
+        );
+        assert!(
+            served > n * 12_000 / 2,
+            "served {served} s of {}",
+            n * 12_000
+        );
     }
 
     const TEN_YEARS: f64 = 10.0 * 365.25 * 86_400.0;
@@ -1567,7 +2034,7 @@ mod tests {
                 w.second(t);
             }
             assert!((w.off_s() - wrong_s).abs() < 1.0, "{} s", w.off_s());
-            w.servers = vec![Some(0.0); 3];
+            w.servers = vec![peer(Some(0.0)); 3];
             for t in 201..=1200 {
                 w.second(t);
             }
@@ -1584,12 +2051,12 @@ mod tests {
         for t in 1..=200 {
             w.second(t);
         }
-        w.servers = vec![Some(2.0 * TEN_YEARS); 2];
+        w.servers = vec![peer(Some(2.0 * TEN_YEARS)); 2];
         for t in 201..=1200 {
             w.second(t);
         }
         assert!((w.off_s() - TEN_YEARS).abs() < 1.0, "{} s", w.off_s());
-        w.servers = vec![Some(0.0); 2];
+        w.servers = vec![peer(Some(0.0)); 2];
         for t in 1201..=4000 {
             w.second(t);
         }
@@ -1604,7 +2071,8 @@ mod tests {
         }
         let long = w.c.peers.report(21_000.0).iter().map(|r| r.poll).max();
         assert_eq!(long, Some(10));
-        assert!(w.lost <= 5, "{} s, at the start only", w.lost);
+        // (The burst.)
+        assert!(w.lost <= 16, "{} s, at the start only", w.lost);
         w.lost = 0;
         w.gnss = None;
         w.c.grant(GNSS, 0.0, at(20_000.5), at(20_000.5)).unwrap();
@@ -1659,7 +2127,8 @@ mod tests {
         assert!(first.estimated_ns > 0.0 && first.max_ns >= 1e3 * 0.1);
         c.state_errors(true, 1108.0).unwrap();
         let later = told.lock().unwrap().pop().unwrap().unwrap();
-        assert!((later.max_ns - first.max_ns - 1.5e6).abs() < 1.0, "PHI");
+        assert!((later.max_ns - first.max_ns - c.rate * 1e11).abs() < 1.0);
+        assert!(c.rate >= PHI);
         c.state_errors(false, 1108.0).unwrap();
         assert_eq!(told.lock().unwrap().pop(), Some(None));
         c.leave().unwrap();

@@ -43,9 +43,9 @@ use std::net::{IpAddr, SocketAddr};
 
 use crate::packet::{Packet, ReferenceId};
 use crate::pool::Pool;
-use crate::refclock::{PPS_LOCK_S, Refclock, RefclockConfig, RefclockKind};
-use crate::select::{Candidate, NMIN, cluster, combine, select};
-use crate::source::{ANSWER_WAIT_S, Received, Source, SourceConfig, SourceState, Unfit};
+use crate::refclock::{PPS_LOCK_S, Refclock, RefclockConfig, RefclockKind, STALE_INTERVALS};
+use crate::select::{Candidate, NMIN, cluster, combine, overlap, select};
+use crate::source::{ANSWER_WAIT_S, MAXDIST, Received, Source, SourceConfig, SourceState, Unfit};
 use crate::system::{NoUpdate, PANICT, PeerVars, System, SystemConfig, Update, reference_id_of};
 use crate::time::Timestamp;
 
@@ -84,6 +84,15 @@ pub const REFCLOCK_LIMIT_S: f64 = 0.1;
 /// (Anyway Clock's `ntp_min_sources`).
 pub const REFCLOCK_CHECKERS: usize = 2;
 
+/// The most the clock steered moves against the right time between two
+/// readings, s/s: 500 ppm set (the kernel's most), and its own error.
+const MOST_SLEW: f64 = 6e-4;
+/// More than a crystal drifts whose steering is accounted for
+/// ([`Peers::slewed`]), s/s.
+const MOST_DRIFT: f64 = 1e-4;
+/// Answers this close together are of one burst, s.
+const MINPOLL_S: f64 = 16.0;
+
 /// Where a source came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Origin {
@@ -109,6 +118,68 @@ struct Entry {
     /// A reference clock the servers contradict, or a pulse that one with
     /// a full time does.
     doubted: bool,
+    /// Of a server: how it stood to each reference clock at its last
+    /// answer.
+    against: Vec<Against>,
+    /// Of a reference clock: how the servers that agree stand to it, by
+    /// the last evidence there was. Kept when they fall silent.
+    check: Option<Check>,
+    /// Of a reference clock: when it (last) appeared or jumped, and its last
+    /// sample.
+    seen_s: Option<(f64, f64)>,
+    /// Of a reference clock: how far it has jumped since the servers last
+    /// said anything of it, s. It was wrong before that or is wrong now.
+    jumped_s: f64,
+    /// See [`Peers::disputed_s`].
+    disputed_s: f64,
+}
+
+/// One server against one reference clock. The difference of the two does
+/// not depend on the clock steered, which both were measured against: it
+/// holds whatever that has done since.
+#[derive(Clone, Copy, Debug)]
+struct Against {
+    id: usize,
+    /// The server less the reference, s, and how far that may be off. (To a
+    /// pulse, whole seconds too many: the same number for every server, as
+    /// long as the clock steered is not stepped.)
+    diff_s: f64,
+    distance_s: f64,
+    at_s: f64,
+}
+
+/// The servers' verdict on a reference clock, s: right time less the
+/// reference's, the interval they agree on and their combined word.
+#[derive(Clone, Copy, Debug)]
+struct Check {
+    low_s: f64,
+    high_s: f64,
+    middle_s: f64,
+    at_s: f64,
+}
+
+impl Check {
+    /// Whether the reference, right to `error_s`, is outside what they
+    /// agree on: then one side is wrong about itself.
+    fn outside(&self, error_s: f64) -> bool {
+        self.low_s > error_s || self.high_s < -error_s
+    }
+}
+
+/// How the servers that agree stand to the reference clock that leads.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Apart {
+    /// How far their combined word is from it, s.
+    pub apart_s: f64,
+    /// Whether it is outside what they, and it, state of themselves.
+    pub outside: bool,
+}
+
+fn whole_seconds_off(kind: RefclockKind, x_s: f64) -> f64 {
+    match kind {
+        RefclockKind::Time => x_s,
+        RefclockKind::Pps => x_s - x_s.round(),
+    }
 }
 
 /// Settings.
@@ -232,6 +303,8 @@ pub struct Peers {
     fresh_ref: bool,
     /// When the last update was given.
     last_update_s: Option<f64>,
+    /// When the clock steered was last known to be in the right second.
+    second_known_s: Option<f64>,
     /// The grid every source's polls are on: when the first was added,
     /// and [`Peers::shift_grid`].
     grid_s: Option<f64>,
@@ -267,6 +340,7 @@ impl Peers {
             fresh: false,
             fresh_ref: false,
             last_update_s: None,
+            second_known_s: None,
             grid_s: None,
             grid_shift_s: 0.0,
         })
@@ -313,6 +387,11 @@ impl Peers {
             kind: Kind::Net(Box::new(s)),
             false_in_a_row: 0,
             doubted: false,
+            against: Vec::new(),
+            check: None,
+            seen_s: None,
+            jumped_s: 0.0,
+            disputed_s: 0.0,
         })
     }
 
@@ -329,6 +408,11 @@ impl Peers {
             kind: Kind::Ref(Box::new(Refclock::new(cfg))),
             false_in_a_row: 0,
             doubted: false,
+            against: Vec::new(),
+            check: None,
+            seen_s: None,
+            jumped_s: 0.0,
+            disputed_s: 0.0,
         })
     }
 
@@ -399,6 +483,11 @@ impl Peers {
                     kind: Kind::Net(Box::new(s)),
                     false_in_a_row: 0,
                     doubted: false,
+                    against: Vec::new(),
+                    check: None,
+                    seen_s: None,
+                    jumped_s: 0.0,
+                    disputed_s: 0.0,
                 })
             })
             .collect()
@@ -479,7 +568,10 @@ impl Peers {
             return Received::Unexpected;
         };
         let r = s.receive(packet, received, now_s);
-        self.fresh |= matches!(r, Received::Sample(_));
+        if matches!(r, Received::Sample(_)) {
+            self.fresh = true;
+            self.weigh(id, now_s);
+        }
         if matches!(r, Received::Stopped(_)) {
             self.drop_pool_member(id, now_s);
         }
@@ -498,7 +590,143 @@ impl Peers {
         }
     }
 
+    /// Server `id` has answered: how it stands to each reference clock that
+    /// is there, and so what the servers together say of them.
+    fn weigh(&mut self, id: usize, now_s: f64) {
+        let Some(Some(Entry {
+            kind: Kind::Net(s), ..
+        })) = self.entries.get(id)
+        else {
+            return;
+        };
+        let (Some(n), Some(distance_s)) = (s.newest(), s.newest_distance_s(now_s)) else {
+            return;
+        };
+        let refs: Vec<(usize, Against)> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(id, e)| {
+                let Kind::Ref(r) = &e.as_ref()?.kind else {
+                    return None;
+                };
+                let (sample, cfg) = (r.newest()?, r.config());
+                let age_s = now_s - sample.at_s;
+                // Between the two the clock steered may have been slewed.
+                (age_s <= 2.0 * cfg.interval_s).then(|| {
+                    let a = Against {
+                        id,
+                        diff_s: n.offset_s - sample.offset_s,
+                        distance_s: distance_s + MOST_SLEW * age_s.abs(),
+                        at_s: now_s,
+                    };
+                    (id, a)
+                })
+            })
+            .collect();
+        for (r, new) in refs {
+            if let Some(Some(e)) = self.entries.get_mut(id) {
+                match e.against.iter_mut().find(|a| a.id == r) {
+                    // Of a burst, the answer that says most.
+                    Some(a) if now_s - a.at_s < MINPOLL_S && a.distance_s < new.distance_s => {}
+                    Some(a) => *a = new,
+                    None => e.against.push(new),
+                }
+            }
+            self.check(r, now_s);
+        }
+    }
+
+    /// Whether server `id` can be asked about a reference clock: it could be
+    /// used, but for the distance of its filter.
+    fn may_say(&self, id: usize, now_s: f64) -> bool {
+        matches!(self.entries.get(id), Some(Some(Entry { kind: Kind::Net(s), .. }))
+            if matches!(s.candidate(id, now_s, &self.own), Ok(_) | Err(Unfit::Distance(_))))
+    }
+
+    /// The leap second that most of the servers that can be used announce,
+    /// if there are at least `servers` of them.
+    pub fn servers_leap(&self, now_s: f64, servers: usize) -> Option<crate::packet::Leap> {
+        use crate::packet::Leap;
+        let said: Vec<Leap> = (0..self.entries.len())
+            .filter(|id| self.may_say(*id, now_s))
+            .filter_map(|id| match &self.entries[id].as_ref()?.kind {
+                Kind::Net(s) => Some(s.vars()?.leap),
+                Kind::Ref(_) => None,
+            })
+            .collect();
+        let most = |l: Leap| 2 * said.iter().filter(|s| **s == l).count() > said.len();
+        let announced = [Leap::Insert, Leap::Delete].into_iter().find(|l| most(*l));
+        announced.filter(|_| said.len() >= servers)
+    }
+
+    /// What the servers that can be used say of reference clock `r`: kept
+    /// as it was when fewer than [`REFCLOCK_CHECKERS`] of them, a majority,
+    /// agree.
+    fn check(&mut self, r: usize, now_s: f64) {
+        let Some(kind) = self.refclock_config(r).map(|c| c.kind) else {
+            return;
+        };
+        let said: Vec<Candidate> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(id, e)| {
+                let e = e.as_ref()?;
+                let Kind::Net(s) = &e.kind else { return None };
+                // (The filter's distance is seconds during a burst; the
+                // sample's own is what counts here.)
+                if !self.may_say(id, now_s) {
+                    return None;
+                }
+                let a = e.against.iter().find(|a| a.id == r)?;
+                let distance_s = a.distance_s + crate::PHI * (now_s - a.at_s).max(0.0);
+                (distance_s < MAXDIST).then(|| Candidate {
+                    id,
+                    offset_s: a.diff_s,
+                    root_distance_s: distance_s,
+                    jitter_s: s.estimate().map_or(distance_s, |e| e.jitter_s),
+                    stratum: s.vars().map_or(1, |v| v.stratum),
+                })
+            })
+            .collect();
+        // (On the full time, against a pulse too: a server wrong by any
+        // number of seconds and a bit would pass for right otherwise.)
+        let Some((agreed, (low_s, high_s))) = overlap(&said) else {
+            return;
+        };
+        if agreed.len() < REFCLOCK_CHECKERS {
+            return;
+        }
+        let (survivors, psi_s) = cluster(&agreed, NMIN);
+        let Some(all) = combine(&survivors, psi_s) else {
+            return;
+        };
+        // From here on, to the nearest second for a pulse.
+        let whole_s = all.offset_s - whole_seconds_off(kind, all.offset_s);
+        if whole_s.abs() > 0.5 {
+            // The clock is not in the second they say.
+            self.second_known_s = None;
+        }
+        if let Some(Some(e)) = self.entries.get_mut(r) {
+            e.check = Some(Check {
+                low_s: low_s - whole_s,
+                high_s: high_s - whole_s,
+                middle_s: all.offset_s - whole_s,
+                at_s: now_s,
+            });
+            e.jumped_s = 0.0;
+        }
+    }
+
     /// A sample of reference clock `id` (see [`Refclock::add`]).
+    ///
+    /// A jump between two samples, more than the clock steered can have
+    /// moved, is the reference's own: what is known of it is moved with it,
+    /// so that it counts at once and not at the servers' next poll. One
+    /// that appears (again) has to be looked at afresh: the servers are
+    /// asked now, and until they have answered it does not lead
+    /// ([`Peers::update`]).
     pub fn refclock_sample(
         &mut self,
         id: usize,
@@ -507,12 +735,55 @@ impl Peers {
         leap: crate::packet::Leap,
         now_s: f64,
     ) {
-        if let Some(Some(Entry {
-            kind: Kind::Ref(r), ..
-        })) = self.entries.get_mut(id)
-        {
-            r.add(offset_s, error_s, leap, now_s);
-            self.fresh_ref = true;
+        let Some(Some(e)) = self.entries.get_mut(id) else {
+            return;
+        };
+        let Kind::Ref(r) = &mut e.kind else { return };
+        let (kind, interval_s) = (r.config().kind, r.config().interval_s);
+        let before = r.newest();
+        r.add(offset_s, error_s, leap, now_s);
+        let gone = e
+            .seen_s
+            .is_none_or(|(_, last)| now_s - last > STALE_INTERVALS * interval_s);
+        self.fresh_ref = true;
+        let jump_s = before.filter(|_| !gone).and_then(|b| {
+            let by_s = whole_seconds_off(kind, offset_s - b.offset_s);
+            (by_s.abs() > 3.0 * MOST_DRIFT * (now_s - b.at_s).max(0.0) + 2.0 * error_s)
+                .then_some(by_s)
+        });
+        let since_s = match e.seen_s {
+            Some((since, _)) if !gone && jump_s.is_none() => since,
+            _ => now_s,
+        };
+        e.seen_s = Some((since_s, now_s));
+        if gone {
+            e.disputed_s = 0.0;
+        }
+        if let Some(by_s) = jump_s {
+            e.jumped_s += by_s;
+            if let Some(c) = &mut e.check {
+                c.low_s -= by_s;
+                c.high_s -= by_s;
+                c.middle_s -= by_s;
+            }
+            if kind == RefclockKind::Time {
+                // The clock was put in its second by one that was wrong, or
+                // is now.
+                self.second_known_s = None;
+            }
+            let all = self.entries.iter_mut().flatten();
+            for a in all.flat_map(|e| &mut e.against).filter(|a| a.id == id) {
+                a.diff_s -= by_s;
+            }
+        }
+        if gone {
+            // What the servers were to it before says nothing now.
+            for e in self.entries.iter_mut().flatten() {
+                e.against.retain(|a| a.id != id);
+            }
+        }
+        if gone || jump_s.is_some() {
+            self.ask_now(now_s);
         }
     }
 
@@ -555,9 +826,21 @@ impl Peers {
     }
 
     fn numbered(&self, now_s: f64) -> bool {
-        self.last
-            .as_ref()
-            .is_some_and(|(u, at)| now_s - at < PPS_UPDATE_AGE_S && u.offset_s.abs() < PPS_LOCK_S)
+        self.second_known_s
+            .is_some_and(|at| now_s - at < PPS_UPDATE_AGE_S)
+    }
+
+    /// What update `u` says of the second the clock steered is in. A pulse
+    /// says nothing of it, but keeps the clock there if it was known.
+    fn number(&mut self, u: &Update, now_s: f64) {
+        let by_pulse = matches!(self.entries.get(u.system_peer), Some(Some(Entry { kind: Kind::Ref(r), .. }))
+            if r.config().kind == RefclockKind::Pps);
+        if by_pulse {
+            self.second_known_s = self.second_known_s.map(|_| now_s);
+        } else {
+            let off_s = u.offset_s.abs().max(u.steer_offset_s.unwrap_or(0.0).abs());
+            self.second_known_s = (off_s < PPS_LOCK_S).then_some(now_s);
+        }
     }
 
     fn candidate(&self, id: usize, e: &Entry, now_s: f64) -> Result<Candidate, Unfit> {
@@ -575,72 +858,172 @@ impl Peers {
             if matches!(e.kind, Kind::Ref(_)) && self.candidate(id, e, now_s).is_ok())
     }
 
-    /// The servers check the reference clocks, `refs`: one is doubted when
-    /// at least [`REFCLOCK_CHECKERS`] of them, a majority, agree on a time
-    /// more than [`REFCLOCK_LIMIT_S`] from its own, further than the two
-    /// can be apart by their own distances. It is trusted again within
-    /// half of that. With fewer servers, or none agreeing, nothing changes.
-    fn check_refclocks(&mut self, refs: &[Candidate], servers: &[Candidate]) {
-        let Some((agreed, (low, high))) = select(servers) else {
-            return;
+    /// The servers check the reference clocks: what they said at their last
+    /// answers ([`Check`]), against each one's own stated error.
+    ///
+    /// One with a full time is doubted when they put it more than
+    /// [`REFCLOCK_LIMIT_S`] off, further than both sides allow, and
+    /// trusted again within half of that. Up to there it leads, and how
+    /// far they put it is added to the error stated ([`Peers::update`]).
+    ///
+    /// A pulse per second says nothing of which second it marks, nor
+    /// whether its edge is the right one, so less is excused: it is doubted
+    /// as soon as it is outside what the servers agree on, or further from
+    /// a usable full time than both their stated errors. Only one of those
+    /// that finds it right clears the doubt; that either has gone does not.
+    fn doubt(&mut self, refs: &[Candidate]) {
+        let of = |e: &Option<Entry>| match e {
+            Some(Entry {
+                kind: Kind::Ref(r),
+                check,
+                doubted,
+                ..
+            }) => Some((r.config().kind, r.stated_error_s()?, *check, *doubted)),
+            _ => None,
         };
-        if agreed.len() < REFCLOCK_CHECKERS {
-            return;
-        }
-        let (survivors, psi_s) = cluster(&agreed, NMIN);
-        let Some(ntp) = combine(&survivors, psi_s) else {
-            return;
-        };
+        let mut full: Option<(f64, f64)> = None;
         for c in refs {
-            let Some(Some(e)) = self.entries.get_mut(c.id) else {
+            let Some((RefclockKind::Time, error_s, check, mut doubted)) = of(&self.entries[c.id])
+            else {
                 continue;
             };
-            let apart = (c.offset_s - ntp.offset_s).abs();
-            let outside =
-                c.offset_s < low - c.root_distance_s || c.offset_s > high + c.root_distance_s;
-            if apart > REFCLOCK_LIMIT_S && outside {
-                e.doubted = true;
-            } else if apart < REFCLOCK_LIMIT_S / 2.0 {
-                e.doubted = false;
+            if let Some(k) = check {
+                if k.middle_s.abs() > REFCLOCK_LIMIT_S && k.outside(error_s) {
+                    doubted = true;
+                } else if k.middle_s.abs() < REFCLOCK_LIMIT_S / 2.0 {
+                    doubted = false;
+                }
+            }
+            if let Some(e) = &mut self.entries[c.id] {
+                // The second it had put the clock in is doubted with it.
+                if doubted && !e.doubted {
+                    self.second_known_s = None;
+                }
+                e.doubted = doubted;
+            }
+            if !doubted && full.is_none_or(|(_, best)| error_s < best) {
+                full = Some((c.offset_s, error_s));
+            }
+        }
+        for c in refs {
+            let Some((RefclockKind::Pps, error_s, check, doubted)) = of(&self.entries[c.id]) else {
+                continue;
+            };
+            let by_time = full.map(|(at_s, time_error_s)| {
+                whole_seconds_off(RefclockKind::Pps, c.offset_s - at_s).abs()
+                    > time_error_s + error_s
+            });
+            let by_servers = check.map(|k| k.outside(error_s));
+            let verdict = match (by_time, by_servers) {
+                (Some(true), _) | (_, Some(true)) => true,
+                (None, None) => doubted,
+                _ => false,
+            };
+            if let Some(e) = &mut self.entries[c.id] {
+                e.doubted = verdict;
             }
         }
     }
 
-    /// A pulse per second says nothing of which second it marks, nor
-    /// whether its edge is the right one. So while there is a reference
-    /// clock with a full time, a pulse is doubted unless the two agree to
-    /// within their stated errors. One that does may lead: it can be the
-    /// better of the two (a receiver's time over a serial line, say).
-    fn check_pulses(&mut self, refs: &[Candidate]) {
-        let clock = |id: usize| match &self.entries.get(id)?.as_ref()?.kind {
-            Kind::Ref(r) => Some((r.config().kind, r.stated_error_s()?)),
-            Kind::Net(_) => None,
+    /// Whether reference clock `id` appeared, or jumped, after the servers
+    /// last said anything of it, though there are enough of them to:
+    /// `servers` are those that may ([`Peers::may_say`]). Once every one of them has
+    /// answered since, or been asked and not answered, they have been heard, if only to disagree among
+    /// themselves.
+    fn unheard(&self, id: usize, servers: &[usize], now_s: f64) -> bool {
+        let Some(Some(Entry {
+            seen_s: Some((since, _)),
+            check,
+            ..
+        })) = self.entries.get(id)
+        else {
+            return false;
         };
-        let full = refs
-            .iter()
-            .filter(|c| !self.doubted(c.id))
-            .filter_map(|c| match clock(c.id)? {
-                (RefclockKind::Time, error_s) => Some((c.offset_s, error_s)),
-                _ => None,
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1));
-        let Some((time_s, time_error_s)) = full else {
-            return;
+        // (Not at the same moment: that answer may have come first.)
+        let heard = |id: &usize| {
+            self.newest_at(*id).is_some_and(|t| t > *since)
+                || matches!(self.entries.get(*id), Some(Some(Entry { kind: Kind::Net(s), .. }))
+                    if s.silent_since(*since, now_s))
         };
-        let pulses: Vec<(usize, bool)> = refs
-            .iter()
-            .filter_map(|c| match clock(c.id)? {
-                (RefclockKind::Pps, error_s) => {
-                    Some((c.id, (c.offset_s - time_s).abs() > time_error_s + error_s))
-                }
-                _ => None,
-            })
-            .collect();
-        for (id, doubted) in pulses {
-            if let Some(Some(e)) = self.entries.get_mut(id) {
-                e.doubted = doubted;
-            }
+        servers.len() >= REFCLOCK_CHECKERS
+            && check.is_none_or(|c| c.at_s <= *since)
+            && !servers.iter().all(heard)
+    }
+
+    /// How the servers stand to reference clock `id`, by the last they said;
+    /// or, if they never have, how far it has jumped.
+    pub fn apart(&self, id: usize) -> Option<Apart> {
+        match self.entries.get(id)?.as_ref()? {
+            Entry {
+                kind: Kind::Ref(r),
+                check: Some(c),
+                ..
+            } => Some(Apart {
+                apart_s: c.middle_s.abs(),
+                outside: c.outside(r.stated_error_s()?),
+            }),
+            Entry { jumped_s, .. } if *jumped_s != 0.0 => Some(Apart {
+                apart_s: jumped_s.abs(),
+                outside: true,
+            }),
+            _ => None,
         }
+    }
+
+    /// How far reference clock `id` is from what the servers say, or from
+    /// another reference clock, s, if by more than they may be off.
+    pub fn contradiction_s(&self, id: usize) -> Option<f64> {
+        let by_servers = self.apart(id).filter(|a| a.outside).map(|a| a.apart_s);
+        let by_other = match self.entries.get(id) {
+            Some(Some(e)) => e.disputed_s,
+            _ => 0.0,
+        };
+        Some(by_servers.unwrap_or(0.0).max(by_other)).filter(|s| *s > 0.0)
+    }
+
+    /// How far off `c` may be by another reference clock's word, s: kept
+    /// when that one falls silent, until the servers have settled it or the
+    /// two agree.
+    fn disputed_s(&mut self, c: &Candidate, refs: &[Candidate], settled: bool) -> f64 {
+        let now_s = self.contradicted_s(c, refs);
+        let Some(Some(e)) = self.entries.get_mut(c.id) else {
+            return 0.0;
+        };
+        if settled {
+            e.disputed_s = 0.0;
+        } else if refs.len() > 1 {
+            e.disputed_s = now_s;
+        }
+        e.disputed_s
+    }
+
+    /// How far another reference clock is from `c`, s, if by more than both
+    /// say they may be off: one of the two is wrong, and which of them is
+    /// for the servers to say.
+    fn contradicted_s(&self, c: &Candidate, refs: &[Candidate]) -> f64 {
+        let of = |id: usize| match self.entries.get(id) {
+            Some(Some(Entry {
+                kind: Kind::Ref(r), ..
+            })) => Some((r.config().kind, r.stated_error_s()?)),
+            _ => None,
+        };
+        let Some((kind, error_s)) = of(c.id) else {
+            return 0.0;
+        };
+        refs.iter()
+            .filter(|o| o.id != c.id)
+            .filter_map(|o| {
+                let (its_kind, its_error_s) = of(o.id)?;
+                let pulse = [kind, its_kind].contains(&RefclockKind::Pps);
+                let to = if pulse {
+                    RefclockKind::Pps
+                } else {
+                    RefclockKind::Time
+                };
+                let by_s = whole_seconds_off(to, o.offset_s - c.offset_s).abs();
+                (by_s > error_s + its_error_s).then_some(by_s)
+            })
+            .fold(0.0, f64::max)
     }
 
     fn undoubted(&self, id: usize, e: &Entry, now_s: f64) -> Result<Candidate, Unfit> {
@@ -683,7 +1066,9 @@ impl Peers {
     ///
     /// A usable reference clock is trusted for the time by itself: the
     /// servers only check it ([`REFCLOCK_LIMIT_S`]). They are never
-    /// averaged with it, and cannot outvote it by a delay they share.
+    /// averaged with it, and cannot outvote it by a delay they share. But
+    /// how far from it they put the time is added to the root dispersion:
+    /// one side is that wrong, and which is not known.
     pub fn update(&mut self, now_s: f64, large: LargeStep) -> Result<Update, NoUpdate> {
         let (refs, servers): (Vec<Candidate>, Vec<Candidate>) = self
             .entries
@@ -691,12 +1076,22 @@ impl Peers {
             .enumerate()
             .filter_map(|(id, e)| self.undoubted(id, e.as_ref()?, now_s).ok())
             .partition(|c| self.is_refclock(c.id));
-        self.check_refclocks(&refs, &servers);
-        self.check_pulses(&refs);
+        self.doubt(&refs);
+        let said_by: Vec<usize> = (0..self.entries.len())
+            .filter(|id| self.may_say(*id, now_s))
+            .collect();
+        // The one that leads goes on, unless another is much better: the
+        // servo starts afresh with each.
+        let leads = self.last.as_ref().map(|(u, _)| u.system_peer);
+        let rank = |c: &Candidate| {
+            let share = if leads == Some(c.id) { 0.25 } else { 1.0 };
+            c.root_distance_s * share
+        };
+        let all_refs = refs.clone();
         let trusted = refs
             .into_iter()
-            .filter(|c| !matches!(&self.entries[c.id], Some(e) if e.doubted))
-            .min_by(|a, b| a.root_distance_s.total_cmp(&b.root_distance_s));
+            .filter(|c| !self.doubted(c.id) && !self.unheard(c.id, &said_by, now_s))
+            .min_by(|a, b| rank(a).total_cmp(&rank(b)));
         let min = match trusted {
             Some(_) => 1,
             None => self.cfg.system.min_candidates,
@@ -717,7 +1112,13 @@ impl Peers {
             min,
         );
         self.system = system;
-        let r = r.and_then(|u| {
+        let r = r.and_then(|mut u| {
+            if let Some(c) = trusted {
+                let by_servers = self.apart(c.id);
+                let settled = by_servers.is_some_and(|a| !a.outside);
+                let disputed_s = self.disputed_s(&c, &all_refs, settled);
+                u.root_dispersion_s += by_servers.map_or(0.0, |a| a.apart_s).max(disputed_s);
+            }
             let may = match large {
                 LargeStep::Refuse => false,
                 LargeStep::Agreed { refclock, .. } if trusted.is_some() => refclock,
@@ -740,12 +1141,12 @@ impl Peers {
         let r = r.and_then(|mut u| {
             // A burst fills the filter; the clock waits for its last
             // answer (section 13.1) rather than steer on samples 2 s apart.
-            if let Some(Entry {
-                kind: Kind::Net(s), ..
-            }) = self.entries.get(u.system_peer).and_then(Option::as_ref)
-                && paced
-                && s.in_burst()
-            {
+            // Of any survivor: at two samples or three a false server's
+            // distance is still wide enough to pass for a right one's.
+            let in_burst = |id: &usize| {
+                matches!(self.entries.get(*id), Some(Some(Entry { kind: Kind::Net(s), .. })) if s.in_burst())
+            };
+            if paced && u.survivors.iter().any(in_burst) {
                 // Not used, so still new when the burst ends.
                 self.system = before;
                 return Err(NoUpdate::Stale);
@@ -785,6 +1186,26 @@ impl Peers {
             self.last_peer_sample = newest;
             self.last_update_s = Some(now_s);
             u.steer_offset_s = self.steer_offset(&u, now_s);
+            // The dispersion has the combined offset in it (section 11.2.3),
+            // which may be of samples from before the clock was last moved:
+            // what is still to be steered out counts, if it is more.
+            // The newest answers bound it all the same, when none is good
+            // enough to steer by or too few agree.
+            let (least_s, most_s) = self.newest_bounds_s(&u, now_s);
+            let now_off_s = match u.steer_offset_s {
+                Some(o) => o.abs().max(least_s),
+                None => most_s - u.root_distance_s(),
+            };
+            u.root_dispersion_s += (now_off_s - u.offset_s.abs()).max(0.0);
+            // The true time is in the interval the majority agrees on. That
+            // is not always within the system peer's own distance: a false
+            // server passes, and may lead, while the right ones have few
+            // answers in their filters and allow for a lot.
+            if !self.is_refclock(u.system_peer) {
+                let (low_s, high_s) = u.interval_s;
+                let most_s = low_s.abs().max(high_s.abs());
+                u.root_dispersion_s += (most_s - u.root_distance_s()).max(0.0);
+            }
             Ok(u)
         });
         self.housekeeping(now_s, r.as_ref().ok());
@@ -802,6 +1223,7 @@ impl Peers {
                 self.steady = 0;
                 self.each_net(Source::poll_down);
             }
+            self.number(u, now_s);
             self.last = Some((u.clone(), now_s));
         }
         r
@@ -857,7 +1279,7 @@ impl Peers {
             if s.state() != SourceState::Active {
                 continue;
             }
-            let done = s.stats().sent > 0 && !s.in_burst() && !s.waiting(now_s);
+            let done = s.asked_in_full(now_s);
             b.all &= done;
             if s.reach() != 0 {
                 b.answered = true;
@@ -898,6 +1320,28 @@ impl Peers {
 
     fn is_refclock(&self, id: usize) -> bool {
         matches!(self.entries.get(id), Some(Some(e)) if matches!(e.kind, Kind::Ref(_)))
+    }
+
+    /// How far off the clock is at least, and at most, by the survivors'
+    /// newest answers alone, however slow, s: the least that any of them
+    /// allows of each. The clock may have drifted since; at least so
+    /// far off it is only by those of this round.
+    fn newest_bounds_s(&self, u: &Update, now_s: f64) -> (f64, f64) {
+        let of = |id: &usize| match &self.entries.get(*id)?.as_ref()?.kind {
+            Kind::Net(s) => {
+                let n = s.newest()?;
+                let drift_s = MOST_DRIFT * (now_s - n.at_s).max(0.0);
+                let give_s = s.newest_distance_s(now_s)? + drift_s;
+                let off_s = n.offset_s.abs();
+                let least = (now_s - n.at_s <= ROUND_S).then(|| (off_s - give_s).max(0.0));
+                Some((least, off_s + give_s))
+            }
+            Kind::Ref(_) => None,
+        };
+        let all: Vec<(Option<f64>, f64)> = u.survivors.iter().filter_map(of).collect();
+        let least = all.iter().filter_map(|a| a.0).reduce(f64::min);
+        let most = all.iter().map(|a| a.1).reduce(f64::min);
+        (least.unwrap_or(0.0), most.unwrap_or(0.0))
     }
 
     /// The survivors' newest samples combined. They have not been through
@@ -1008,9 +1452,32 @@ impl Peers {
         }
     }
 
+    /// The clock was moved ahead by `by_s` by steering it, beyond what its
+    /// crystal does. The samples kept say how far off it was when they came
+    /// in: at 500 ppm that is wrong by 32 ms a minute later, which section
+    /// 10's PHI (15 ppm) does not allow for, and a new sample that is right
+    /// would be held to the interval of old ones that no longer are.
+    pub fn slewed(&mut self, by_s: f64) {
+        for e in self.entries.iter_mut().flatten() {
+            match &mut e.kind {
+                Kind::Net(s) => s.slewed(by_s),
+                Kind::Ref(r) => r.slewed(by_s),
+            }
+        }
+    }
+
     /// The clock was stepped: every source and the system start afresh
     /// (RFC 5905 section 11.2.3).
     pub fn after_step(&mut self, now_s: f64) {
+        let pulses: Vec<usize> = (0..self.entries.len())
+            .filter(|id| {
+                self.refclock_config(*id)
+                    .is_some_and(|c| c.kind == RefclockKind::Pps)
+            })
+            .collect();
+        for e in self.entries.iter_mut().flatten() {
+            e.against.retain(|a| !pulses.contains(&a.id));
+        }
         for e in self.entries.iter_mut().flatten() {
             match &mut e.kind {
                 Kind::Net(s) => s.reset(now_s),
@@ -1022,6 +1489,7 @@ impl Peers {
         self.last = None;
         self.last_peer_sample = None;
         self.last_update_s = None;
+        self.second_known_s = None;
         (self.fresh, self.fresh_ref) = (false, false);
     }
 

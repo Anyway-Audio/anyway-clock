@@ -76,7 +76,9 @@
   (`summary` in `tracking`), and stated to the kernel.
   It reads reference clocks itself (`phc`, `pps`, with `error_s`; a systemd
   drop-in and a udev rule give it the devices), and serves nothing while
-  the clock is about to be stepped or may be a second off.
+  the clock is about to be stepped or may be a second off. What the
+  servers, or another reference clock, say against the one that leads is
+  in the error stated, and "locked" is not said beyond 5 ms of it.
   `sources` and `tracking` queries; reference clock samples and grants
   over the control socket. Two departures from RFC 5905 are on by
   default, each with a setting for the RFC's rule (`steer_on`,

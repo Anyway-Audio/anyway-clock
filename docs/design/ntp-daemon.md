@@ -641,15 +641,53 @@ there.
   be right to half a second for that.
 - **A pulse says neither which second it marks nor whether its edge is the
   right one.** While a reference clock with a full time is usable, a pulse
-  that is further from it than both their stated errors is doubted. One
-  that agrees may lead, and goes on if the other ends. With servers alone
-  beside it, a pulse is only doubted past 100 ms, so a wrong edge of a
-  shorter pulse is not noticed: check the edge.
+  that is further from it than both their stated errors is doubted. With
+  servers alone beside it, a pulse is doubted as soon as it is outside the
+  interval they agree on: how small an error that shows depends on how
+  near they are, so check the edge all the same. A doubt lasts until a
+  full time, or servers whose interval holds the pulse, clear it; that the
+  other falls silent does not.
+- **What contradicts a reference is in the error stated.** On every answer
+  the client keeps what the server says less what the reference says,
+  which does not depend on the clock being steered. By how much the
+  servers together differ from the reference that leads is added to the
+  root dispersion, in full, also inside their interval: a fault there
+  would show in nothing else. The cost: beside internet servers whose
+  paths are uneven by some milliseconds, a right receiver states those
+  milliseconds. Two references that differ, with no servers to say which
+  is right, state their difference. A reference that contradicts the rest
+  is not "locked" on beyond 5 ms, and `tracking` says so
+  (`contradicted_by_s`).
+- **A reference that appears, comes back or jumps** has the servers asked
+  at once, and leads when they have answered or failed to.
+- **The rule for all of it: the true error is never past the error
+  stated.** `the_true_error_is_never_past_the_error_stated` holds it over
+  random clocks, servers, references and faults, on made-up time (`RUNS`
+  and `FROM` for more seeds than the usual 60). What it leaves out, since
+  no client can know it: false servers in the majority; a wrong reference
+  with fewer than two right servers answering; and servers' own errors
+  under 0.1 s, which are allowed for on top.
 - **The right to the devices** is not in `anyway-ntpd.service`, which hides
   them all. `anyway-ntpd-refclock.conf` allows the two kinds, to read, and
-  `contrib/udev/70-anyway-ntpd.rules` gives them to the daemon's group.
-  That cannot set a card's clock: the kernel wants a descriptor open for
-  writing for that.
+  `contrib/udev/70-anyway-ntpd.rules` gives the daemon's user the right by
+  an access list (package `acl`), so that a ptp4l which has the card
+  through the group `clock` (systemd 258 and later) keeps it. That cannot
+  set a card's clock: the kernel wants a descriptor open for writing for
+  that. Kernels before about 6.15 do let a read-only one change what the
+  card's pins do (UNVERIFIED for Raspberry Pi OS's 6.12); this daemon has
+  no code that does.
+- **A device is trusted by its path**, and `/dev/ptp0` can be another card
+  after a driver is loaded again. The log says what the kernel calls the
+  device when it is opened, and warns when that has changed. Better to
+  give a link that stays with the card: provisioning makes
+  `/dev/ptp-<port>`, and a udev rule with `SYMLINK+=` does it for any
+  other. If the driver is loaded after the daemon has started, restart
+  the daemon: systemd looks up the device numbers it allows at the start.
+- **A read that hangs in a driver** holds up nothing else; after 10 s the
+  log says so.
+- **A leap second** is not known to a card's clock or a pulse. While there
+  is no leap-second table in force, one that most of at least three
+  servers announce is taken from them, also while a reference clock leads.
 
 Before the first step, and while the root distance is a second or more,
 nothing is served and the kernel is not told "synchronized": a clock known

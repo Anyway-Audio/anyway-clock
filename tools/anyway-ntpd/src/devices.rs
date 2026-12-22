@@ -12,7 +12,8 @@
 
 use std::io;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyway_ntp::packet::ReferenceId;
 
@@ -78,6 +79,81 @@ pub enum Taken {
 /// Takes one reading; `None` when none came in time.
 pub type Read = Box<dyn FnMut() -> io::Result<Option<Taken>> + Send>;
 
+/// How long an open or a read may take before the log says so, s.
+pub const HUNG_S: u64 = 10;
+
+/// When the read (or open) of a device that is under way began. The thread
+/// that reads cannot say itself that it hangs.
+#[derive(Default)]
+pub struct Under(Mutex<(Option<Instant>, bool)>);
+
+impl Under {
+    fn state(&self) -> std::sync::MutexGuard<'_, (Option<Instant>, bool)> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Runs `read`, timed.
+    pub fn way<T>(&self, read: impl FnOnce() -> T) -> T {
+        self.state().0 = Some(Instant::now());
+        let r = read();
+        self.state().0 = None;
+        r
+    }
+
+    /// What to log at `now`: once when it has taken [`HUNG_S`], and once
+    /// when it is back.
+    pub fn news(&self, now: Instant) -> Option<String> {
+        let mut s = self.state();
+        let hung =
+            s.0.is_some_and(|t| now.saturating_duration_since(t).as_secs() >= HUNG_S);
+        if hung == s.1 {
+            return None;
+        }
+        s.1 = hung;
+        Some(if hung {
+            format!("the device has not answered for {HUNG_S} s: the read hangs in its driver")
+        } else {
+            "the device answers again".into()
+        })
+    }
+}
+
+/// What the kernel calls the device: a card's clock by its driver
+/// (`clock_name`), a pulse by its source (`name`).
+#[cfg(target_os = "linux")]
+pub fn name(device: &Device) -> Option<String> {
+    let (path, class, file) = match device {
+        Device::Phc { path, .. } => (path, "ptp", "clock_name"),
+        Device::Pps { path, .. } => (path, "pps", "name"),
+    };
+    let node = std::fs::canonicalize(path).ok()?;
+    let node = node.file_name()?.to_str()?;
+    let of = format!("/sys/class/{class}/{node}/{file}");
+    let name = std::fs::read_to_string(of).ok()?;
+    Some(name.trim().to_string())
+}
+
+/// What the kernel calls the device.
+#[cfg(not(target_os = "linux"))]
+pub fn name(_device: &Device) -> Option<String> {
+    None
+}
+
+/// What to log of a device that was opened: it is trusted by its path, and
+/// `/dev/ptp0` may be another card after a driver was loaded again.
+pub fn opened(device: &Device, before: Option<&str>, now: &str) -> Option<String> {
+    let (Device::Phc { path, .. } | Device::Pps { path, .. }) = device;
+    let path = path.display();
+    match before {
+        Some(b) if b == now => None,
+        None => Some(format!("{path} is \"{now}\"")),
+        Some(b) => Some(format!(
+            "WARNING: {path} is \"{now}\" now, and was \"{b}\". If that is not the \
+             reference, give a link that stays with the device"
+        )),
+    }
+}
+
 /// How long a pulse is waited for: two seconds less a little, so that one
 /// missing is noticed.
 const PULSE_WAIT: Duration = Duration::from_millis(1_900);
@@ -119,4 +195,38 @@ pub fn open(_device: &Device) -> io::Result<Read> {
         io::ErrorKind::Unsupported,
         "a refclock's device: Linux only",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_device_that_is_another_one_is_said() {
+        let d = Device::Phc {
+            path: "/dev/ptp0".into(),
+            samples: 5,
+            tai: true,
+        };
+        assert_eq!(opened(&d, None, "igc").unwrap(), "/dev/ptp0 is \"igc\"");
+        assert_eq!(opened(&d, Some("igc"), "igc"), None);
+        let said = opened(&d, Some("igc"), "KVM virtual PTP").unwrap();
+        assert!(said.starts_with("WARNING"), "{said}");
+    }
+
+    #[test]
+    fn a_read_that_hangs_is_said_once_and_so_is_its_end() {
+        let u = Under::default();
+        let t = Instant::now();
+        let later = |s| Instant::now() + Duration::from_secs(s);
+        assert_eq!(u.news(later(60)), None, "nothing under way");
+        u.way(|| {
+            assert_eq!(u.news(t), None);
+            assert_eq!(u.news(later(HUNG_S - 1)), None);
+            assert!(u.news(later(HUNG_S)).unwrap().contains("hangs"));
+            assert_eq!(u.news(later(60)), None);
+        });
+        assert!(u.news(later(61)).unwrap().contains("again"));
+        assert_eq!(u.news(later(62)), None);
+    }
 }

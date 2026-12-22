@@ -243,14 +243,94 @@ pub fn in_words(
     words
 }
 
+/// What is added when the reference clock followed is contradicted by
+/// `off_s`.
+pub fn contradicted_in_words(off_s: Option<f64>) -> String {
+    off_s.map_or(String::new(), |s| {
+        format!(
+            "; its reference is {:.1} ms from what the other sources say",
+            s * 1e3
+        )
+    })
+}
+
+/// The servo may steer this much away from a reading, ppb.
+const MOST_AWAY_PPB: f64 = 20_000.0;
+/// How far a crystal of which nothing is known yet may be off, s/s.
+const UNLEARNT_RATE: f64 = 100e-6;
+
 /// Readings after which the frequency learnt is better than none.
 pub const LEARNT_READINGS: u32 = 8;
+
+/// The adjustment at which the clock would neither gain nor lose, from what
+/// two readings in a row say and what was set between them. (The servo has
+/// a better one, which it does not show.)
+struct Crystal {
+    ppb: f64,
+    /// Its variance, ppb².
+    var: f64,
+    /// The last reading: when (the steered clock's time), the offset, s, and
+    /// the adjustment set from it on. `None` when that was not kept to.
+    last: Option<(i64, f64, f64)>,
+}
+
+impl Crystal {
+    /// How far the adjustment found may be from the right one, ppb.
+    const FOUND_STD_PPB: f64 = 20_000.0;
+    /// What a crystal wanders in 1000 s (its temperature), ppb.
+    const WANDER_PPB: f64 = 1000.0;
+    /// A reading's noise is never taken for less, s.
+    const LEAST_NOISE_S: f64 = 10e-6;
+
+    fn new(ppb: f64) -> Crystal {
+        Crystal {
+            ppb,
+            var: Self::FOUND_STD_PPB.powi(2),
+            last: None,
+        }
+    }
+
+    /// How far the right adjustment may be from `ppb`: three deviations.
+    fn give_ppb(&self) -> f64 {
+        3.0 * self.var.sqrt() + 1000.0
+    }
+
+    /// A reading of `offset_s` at `now_ns`, its noise `std_s`; `set_ppb` is
+    /// set from here on.
+    fn reading(&mut self, now_ns: i64, offset_s: f64, std_s: f64, set_ppb: f64) {
+        if let Some((then_ns, before_s, ppb)) = self.last {
+            let dt_s = (now_ns - then_ns) as f64 * 1e-9;
+            if dt_s >= 1.0 {
+                self.var += Self::WANDER_PPB.powi(2) * dt_s / 1000.0;
+                let seen_ppb = ppb + (offset_s - before_s) * 1e9 / dt_s;
+                let noise_ppb = std_s.max(Self::LEAST_NOISE_S) * 1e9 / dt_s;
+                let seen_var = 2.0 * noise_ppb.powi(2);
+                // (Held to three of its deviations: two readings may be of
+                // different servers.)
+                let most = 3.0 * (self.var + seen_var).sqrt();
+                let gain = self.var / (self.var + seen_var);
+                self.ppb += gain * (seen_ppb - self.ppb).clamp(-most, most);
+                self.var *= 1.0 - gain;
+            }
+        }
+        self.last = Some((now_ns, offset_s, set_ppb));
+    }
+}
 
 /// The discipline. See the module documentation.
 pub struct Discipline {
     sync: SysSync,
     /// Readings the servo has taken since it started or was restarted.
     readings: u32,
+    /// Which servo, to start another.
+    servo: ServoKind,
+    /// Whether it ever took [`LEARNT_READINGS`] in a row.
+    learnt: bool,
+    /// Whether the last update had nothing to steer by.
+    blind: bool,
+    /// Whether the servo has made its first decision, to step or not.
+    decided: bool,
+    crystal: Crystal,
     leap: Leap,
 }
 
@@ -269,13 +349,18 @@ impl Discipline {
             ),
             leap: Leap::None,
             readings: 0,
+            servo,
+            learnt: false,
+            blind: false,
+            decided: false,
+            crystal: Crystal::new(freq_ppb),
         }
     }
 
     /// Whether the servo has made its first decision, to step or not: on
     /// its second reading.
     pub fn decided(&self) -> bool {
-        self.readings >= 2
+        self.decided
     }
 
     /// Whether the clock is about to be stepped by an offset of `offset_s`:
@@ -294,9 +379,19 @@ impl Discipline {
         leap: Leap,
         clock: &mut dyn SteeredClock,
     ) -> io::Result<Applied> {
+        // The servo takes a holdover to have begun at the last reading. It
+        // begins some polls later, and until then the clock was steered: by
+        // tens of milliseconds, if a large offset was being steered out. It
+        // would hold a right reading for an outlier, and go the wrong way.
+        if self.sync.status().state == SysState::Holdover {
+            let ppb = self.of_a_crystal(clock.frequency_ppb()?);
+            let may_step = !self.decided;
+            self.begin(ppb, may_step);
+        }
         if (self.sync.interval_s() - poll_s).abs() > 1e-9 {
             self.sync.set_interval(poll_s);
         }
+        self.blind = update.steer_offset_s.is_none();
         let Some(offset_s) = update.steer_offset_s else {
             return Ok(Applied {
                 step_ns: None,
@@ -315,6 +410,8 @@ impl Discipline {
             freq_ppb: 0.0,
         };
         self.readings = self.readings.saturating_add(1);
+        self.decided |= self.readings >= 2;
+        self.learnt |= self.readings >= LEARNT_READINGS;
         // How noisy the readings are: the filters' jitter, which for the
         // first reading is the burst's, 14 s of samples that no movement of
         // the clock has touched.
@@ -334,6 +431,25 @@ impl Discipline {
                 }
             }
         }
+        // Away from where the reading says: the servo has learnt from a
+        // source that was wrong, or two that differ, and holds this one for
+        // an outlier. (Its own estimate may differ from one reading by the
+        // noise.)
+        let by_ppb = applied.freq_ppb - self.crystal.ppb;
+        let clear = offset_s.abs() > 4.0 * update.jitter_s;
+        if by_ppb.abs() > self.crystal.give_ppb().max(MOST_AWAY_PPB)
+            && (applied.step_ns.is_some() || (clear && by_ppb * offset_s < 0.0))
+        {
+            let ppb = self.crystal.ppb;
+            self.begin(ppb, false);
+            clock.set_frequency_ppb(ppb)?;
+            applied.freq_ppb = ppb;
+        }
+        self.crystal
+            .reading(sys_ns, offset_s, update.jitter_s, applied.freq_ppb);
+        if applied.step_ns.is_some() {
+            self.crystal.last = None;
+        }
         if leap != self.leap {
             clock.set_leap(leap)?;
             self.leap = leap;
@@ -341,11 +457,63 @@ impl Discipline {
         Ok(applied)
     }
 
+    /// What it was led by has ended, or something else leads now: the
+    /// clock goes on at the frequency learnt, without the part that was
+    /// steering an offset out, which nobody would now stop in time; and the
+    /// servo starts afresh there. The two leaders differ by some constant,
+    /// which it would take for a drift of the clock.
+    pub fn hand_over(&mut self, clock: &mut dyn SteeredClock) -> io::Result<()> {
+        let ppb = self.best_ppb();
+        self.begin(ppb, false);
+        clock.set_frequency_ppb(ppb)
+    }
+
+    /// What it was led by was wrong: the servo starts afresh at the
+    /// crystal's frequency, and its next decision may be a step.
+    pub fn begin_again(&mut self, clock: &mut dyn SteeredClock) -> io::Result<()> {
+        let ppb = self.crystal.ppb;
+        self.begin(ppb, true);
+        clock.set_frequency_ppb(ppb)
+    }
+
+    /// The frequency to go on at with nobody to follow.
+    fn best_ppb(&mut self) -> f64 {
+        if self.readings < LEARNT_READINGS {
+            return self.crystal.ppb;
+        }
+        let ppb = self.sync.leave();
+        self.of_a_crystal(ppb)
+    }
+
+    /// `ppb` as the crystal's frequency; or what is known of that, when
+    /// `ppb` is too far from it: learnt from a source that was wrong, or
+    /// while a large offset was being steered out.
+    fn of_a_crystal(&self, ppb: f64) -> f64 {
+        if (ppb - self.crystal.ppb).abs() > self.crystal.give_ppb() {
+            self.crystal.ppb
+        } else {
+            ppb
+        }
+    }
+
+    fn begin(&mut self, ppb: f64, may_step: bool) {
+        let mut c = SysConfig::ntp(self.sync.interval_s());
+        c.servo = self.servo;
+        if !may_step {
+            c.steps.first_step_threshold_ns = 0.0;
+        }
+        self.sync = SysSync::new(c, ppb);
+        self.crystal.last = None;
+        self.decided &= !may_step;
+        self.readings = 0;
+    }
+
     /// The clock was set by someone else, or the machine slept: the next
     /// decision is a first one again; the frequency learnt is kept.
     pub fn restart(&mut self) {
         self.sync.restart();
-        self.readings = 0;
+        self.crystal.last = None;
+        (self.readings, self.decided) = (0, false);
     }
 
     /// The frequency to leave the clock on when the client stops, set on
@@ -353,11 +521,7 @@ impl Discipline {
     /// out; or `before`, what it had at the start, when too few readings
     /// have been taken to have learnt one.
     pub fn leave(&mut self, before: f64, clock: &mut dyn SteeredClock) -> io::Result<f64> {
-        let ppb = if self.readings >= LEARNT_READINGS {
-            self.sync.leave()
-        } else {
-            before
-        };
+        let ppb = if self.learnt { self.best_ppb() } else { before };
         clock.set_frequency_ppb(ppb)?;
         Ok(ppb)
     }
@@ -367,7 +531,8 @@ impl Discipline {
     pub fn failed(&mut self, now_s: f64, clock: &mut dyn SteeredClock) -> io::Result<()> {
         for a in self.sync.failed(now_s) {
             if let Action::SetFrequency(f) = a {
-                clock.set_frequency_ppb(f)?;
+                clock.set_frequency_ppb(self.of_a_crystal(f))?;
+                self.crystal.last = None;
             }
         }
         Ok(())
@@ -376,7 +541,42 @@ impl Discipline {
     /// The discipline's status, `elapsed_s` seconds after the last update:
     /// the estimated error grows, and "locked" ends with it.
     pub fn status(&self, elapsed_s: f64) -> SysStatus {
-        self.sync.status_after(elapsed_s)
+        let mut status = self.sync.status_after(elapsed_s);
+        // A servo that starts afresh in the middle of a run: until its
+        // first reading nobody is followed.
+        if self.decided && status.state == SysState::Starting {
+            status.state = SysState::Holdover;
+        }
+        status
+    }
+
+    /// How fast the clock is being moved, s/s: what its frequency
+    /// adjustment is beyond what its crystal needs.
+    pub fn slewing(&self, clock: &dyn SteeredClock) -> io::Result<f64> {
+        Ok((clock.frequency_ppb()? - self.crystal.ppb) * 1e-9)
+    }
+
+    /// How fast the clock may leave the right time from now on, s/s: PHI,
+    /// or more while the servo does not know the frequency to that. (Three
+    /// of its standard deviations, over a minute.)
+    /// And what is being steered, if nothing says any more to what end.
+    pub fn drift_rate(&self, clock: &dyn SteeredClock) -> f64 {
+        let blind = if self.blind {
+            self.slewing(clock).unwrap_or(0.0).abs()
+        } else {
+            0.0
+        };
+        blind + self.unknown_rate()
+    }
+
+    fn unknown_rate(&self) -> f64 {
+        const OVER_S: f64 = 64.0;
+        let at = |s| self.sync.estimated_error_ns(s);
+        match (at(0.0), at(OVER_S)) {
+            (Some(now), Some(then)) => ((then - now) * 1e-9 / OVER_S).max(anyway_ntp::PHI),
+            _ if self.servo == ServoKind::Pi => anyway_ntp::PHI,
+            _ => UNLEARNT_RATE,
+        }
     }
 
     /// The window the last readings have to be within for "locked", s.

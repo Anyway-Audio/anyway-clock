@@ -172,6 +172,8 @@ pub struct Source {
     filter: ClockFilter,
     outstanding: Option<Request>,
     asked_s: f64,
+    /// Whether it was asked since it was last reset.
+    asked: bool,
     /// Polls fall on this moment and whole intervals from it.
     grid_s: f64,
     /// When the last burst started.
@@ -205,6 +207,7 @@ impl Source {
             },
             outstanding: None,
             asked_s: f64::NEG_INFINITY,
+            asked: false,
             grid_s: now_s,
             burst_s: f64::NEG_INFINITY,
             silent: 0,
@@ -292,6 +295,7 @@ impl Source {
         let (request, packet) = Request::new(nonce, sent, self.poll);
         self.outstanding = Some(request);
         self.asked_s = now_s;
+        self.asked = true;
         self.stats.sent += 1;
         Some(packet)
     }
@@ -431,6 +435,7 @@ impl Source {
             self.next_s = now_s.max(rested.min(now_s + log2_seconds(self.cfg.minpoll)));
         }
         self.silent = 0;
+        self.asked = false;
         self.filter.clear();
         self.outstanding = None;
         self.reach = 0;
@@ -494,6 +499,19 @@ impl Source {
         self.burst_left > 0
     }
 
+    /// Whether it has been asked in full since the start or the last reset,
+    /// and waited for.
+    pub fn asked_in_full(&self, now_s: f64) -> bool {
+        self.asked && !self.in_burst() && !self.waiting(now_s)
+    }
+
+    /// Whether it has been asked after `since_s`, and has not answered.
+    pub fn silent_since(&self, since_s: f64, now_s: f64) -> bool {
+        self.asked_s > since_s
+            && self.asked_in_full(now_s)
+            && self.newest().is_none_or(|n| n.at_s <= since_s)
+    }
+
     /// The reach register.
     pub fn reach(&self) -> u8 {
         self.reach
@@ -512,6 +530,11 @@ impl Source {
     /// The filter's last estimate.
     pub fn estimate(&self) -> Option<Estimate> {
         self.filter.estimate()
+    }
+
+    /// The clock was moved ahead by `by_s` by steering it.
+    pub fn slewed(&mut self, by_s: f64) {
+        self.filter.slewed(by_s);
     }
 
     /// The newest sample, if the newest stage holds one.
