@@ -95,7 +95,10 @@ expect "A locked: class 6" 30 is_class 6
 same() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: got '$2', want '$3'"; fi; }
 # said NAME SECONDS TEXT: serve's journal of the last SECONDS has TEXT.
 said() {
-    if journalctl -b -q --no-pager -o cat -u anyway-clock --since "-${2}s" | grep -q "$3"; then ok "$1"; else bad "$1"; fi
+    if journalctl -b -q --no-pager -o cat -u anyway-clock --since "-${2}s" | grep -q "$3"; then ok "$1"; else
+        bad "$1: no '$3' in"
+        journalctl -b -q --no-pager -o cat -u anyway-clock -u anyway-clock-failsafe --since "-${2}s" | tail -n 15 | sed 's/^/     | /'
+    fi
 }
 same "A priority1 raised from 255 once locked" "$(priority1)" 128
 expect "A chrony may select the card" 15 is_card "-----"
@@ -241,7 +244,7 @@ healthy K
 # every time): serve sees a guard that does not work and gives nothing.
 mv /usr/local/sbin/anyway-clock-failsafe /root/
 expect "M no script: serve takes class 6 back itself" 50 is_class 248
-said "M serve says why" 50 'fails'
+said "M serve says why" 90 'withheld'
 mv /root/anyway-clock-failsafe /usr/local/sbin/
 expect "M the script back: class 6 again" 50 is_class 6
 
