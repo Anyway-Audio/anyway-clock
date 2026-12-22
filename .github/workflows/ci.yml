@@ -175,6 +175,13 @@ jobs:
         run: shellcheck --version
       - name: Tests
         run: scripts/test-provision.sh
+      # The fail-safe guard against a stand-in pmc and systemctl: stop,
+      # crash loop, reboot, a stale or forged heartbeat, a deaf ptp4l.
+      # Under dash too: the Pi's /bin/sh.
+      - name: Fail-safe guard
+        run: scripts/test-failsafe.sh
+      - name: Fail-safe guard under dash
+        run: ANYWAY_TEST_SH=dash scripts/test-failsafe.sh
       # The firewall's PTP management rules, loaded in a private network
       # namespace and sent PTP-shaped packets over a veth pair. sudo only
       # because the runner's AppArmor refuses unprivileged user namespaces;

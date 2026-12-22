@@ -3,14 +3,40 @@
 #
 # ts2phc: steers the TimeHAT i226's clock to the GNSS pulse (timehat
 # profile only). The interface comes from the config's section.
+#
+# Confined like ptp4l, with less: it sets the card's clock (SYS_TIME),
+# asks the port which clock is its own (NET_ADMIN), and reads the
+# receiver's serial port. It opens no network port. The devices are not
+# limited here: the serial port's name is the site's (gnss.tty).
 [Unit]
 Description=GNSS to network card clock (ts2phc, configured by anyway-clock)
 Before=anyway-ptp4l.service
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=/usr/sbin/ts2phc -f /etc/anyway-clock/ts2phc.conf -s nmea
 Restart=always
 RestartSec=2
+CapabilityBoundingSet=CAP_SYS_TIME CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service @clock
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target

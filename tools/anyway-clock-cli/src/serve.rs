@@ -25,7 +25,7 @@ use anyway_clock_core::render::GNSS_REFID;
 use anyway_clock_core::sanity::{self, Tracker};
 use anyway_clock_core::settings::Settings;
 use anyway_clock_core::sm::LeapTable;
-use anyway_clock_core::status::{self, Programs, Report};
+use anyway_clock_core::status::{self, Report};
 use anyway_clock_core::ts2phc;
 
 use crate::{http, smtx};
@@ -585,7 +585,7 @@ pub fn run(
         domain: settings.domain,
         timeout: Duration::from_secs(3),
     };
-    let programs = Programs::default();
+    let programs = crate::clock::programs();
     let mut memory_restore = None;
     let mut leaps = LeapCache::new(status::leapfile_path(settings));
     let held_path = last_lock_path.with_file_name("sanity-held");

@@ -176,7 +176,7 @@ not use pmc's default socket.
 1. On the clock: `sudo ptp4l -v` (record the version), and
    `sudo systemctl stop anyway-clock` (`serve` would put priority1 back
    within a second and hide a change). Read priority1:
-   `sudo pmc -u -b 0 -s /var/run/ptp4l -d D 'GET PRIORITY1'`.
+   `sudo pmc -u -b 0 -s /run/anyway-ptp4l/ptp4l -d D 'GET PRIORITY1'`.
 2. **Firewall, B not listed.** On B:
    `sudo pmc -u -b 1 -d D 'SET PRIORITY1 99'`. B's own priority1 becomes
    99 (it answers for itself; so it did on linuxptp 4.4); set it back

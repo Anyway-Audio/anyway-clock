@@ -56,6 +56,11 @@ lock_limit_ns = 100
 # a 96 kHz period (AES67-2023 A.2.2); with no holdover_drift_ppb stated
 # there is no budget to show, and the clock goes straight past 7.
 holdover_s = 300
+# After a reboot ptp4l starts at priority1 255: the card's clock is not
+# set until ts2phc locks. serve raises it to priority1 above once GNSS has
+# locked in this boot, or this long after boot with no lock (the class,
+# 248, then says what the clock is).
+first_lock_wait_s = 300
 # The class once out of holdover: "b" announces 187 (IEEE 1588-2008
 # 7.6.2.4's default); "aes67" announces AES67 Table A.2's 150 when
 # oscillator.tolerance_ppm is 1 or less, 158 when 10 or less, else 166
@@ -93,6 +98,9 @@ degraded_class = "b"
 
 [chrony]
 servers = ["pool.ntp.org"]
+# Servers asked with NTS (RFC 8915: authenticated time), by name. chrony
+# as a client only; this clock does not answer with NTS.
+# nts_servers = ["time.cloudflare.com"]
 # The card's clock for chrony's `refclock PHC`: a device path, or the
 # interface name (chrony 4.7 or later). Default: the interface.
 # Provisioning sets "/dev/ptp-<port>", a udev link it installs.

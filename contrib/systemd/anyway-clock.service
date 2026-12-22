@@ -2,41 +2,74 @@
 # Copyright (C) 2026 Chase Fiore
 #
 # anyway-clock serve: applies the pinned role, announces the honest quality,
-# serves /metrics. Root: SETs need ptp4l's read-write socket, and the
-# ts2phc journal needs root or the systemd-journal group.
+# serves /metrics. Not root: the user anyway-clock (contrib/sysusers.d),
+# whose group ptp4l's read-write socket is open to, with the
+# systemd-journal group for ts2phc's journal, and no capability.
 # Add `--metrics <address>:<port>` to serve metrics (off by default).
 [Unit]
 Description=Anyway Clock (role, honest quality, metrics)
 After=anyway-ptp4l.service
-Wants=anyway-ptp4l.service
+Wants=anyway-ptp4l.service anyway-clock-failsafe.timer
+# A settings file serve refuses, or a bad program, fails at once and for
+# ever: keep trying (each failure runs ExecStopPost), never give up.
+StartLimitIntervalSec=0
 
 [Service]
-# serve tells systemd it is up, and pings it every pass (and every 5 s of
-# a long --interval). A pass reads pmc, journalctl, gpsd and chronyc, each
-# with a time limit of a few seconds; 60 s without a ping means it hung:
-# systemd kills it and Restart= starts it again (any ExecStopPost, such
-# as serving NTP's noselect, runs in between).
+# serve tells systemd it is up, and again after every pass (and every 5 s
+# of a long --interval). A pass reads pmc, journalctl, gpsd and chronyc,
+# each with a time limit of a few seconds, about 20 s when all are
+# reached; 30 s without a word means it hung: systemd kills it and
+# Restart= starts it again, with ExecStopPost in between.
 Type=notify
 NotifyAccess=main
-WatchdogSec=60
+WatchdogSec=30
+User=anyway-clock
+Group=anyway-clock
+SupplementaryGroups=systemd-journal
+# pmc's own socket is made group-writable: ptp4l, in this group, answers
+# to it.
+UMask=0007
 ExecStart=/usr/local/bin/anyway-clock serve --config /etc/anyway-clock/clock.toml --apply-quality
+# Whenever serve is not running, ptp4l must not go on announcing the last
+# class serve gave it. This runs after every stop: by hand, a crash, the
+# watchdog, a settings file serve refused. As root ("+"): it SETs on
+# ptp4l's socket and may restart ptp4l.
+ExecStopPost=+/usr/local/sbin/anyway-clock-failsafe stop
+# The stop hook's own note (the ptp4l it had to restart), and pmc's socket
+# beside ptp4l's.
+ReadWritePaths=-/run/anyway-clock-failsafe -/run/anyway-ptp4l
 Restart=always
 RestartSec=2
 StateDirectory=anyway-clock
 RuntimeDirectory=anyway-clock
+RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
+ProtectHostname=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
 # pmc binds its own socket and ptp4l answers to that path, from outside
-# this unit's private /tmp: keep it in /run, which both see.
+# this unit's private /tmp: it goes in /run/anyway-clock, which both see
+# and only this unit writes.
 Environment=XDG_RUNTIME_DIR=/run/anyway-clock
-ReadWritePaths=/run
 
 [Install]
 WantedBy=multi-user.target

@@ -25,8 +25,10 @@ log "$(/usr/local/bin/anyway-clock version)"
 # that changes nothing restarts nothing (a restart drops the grandmaster
 # and starts it again at class 248).
 fingerprint() {
-    cat /usr/local/bin/anyway-clock "$ETC_DIR"/clock.toml "$ETC_DIR"/ptp4l.conf \
+    cat /usr/local/bin/anyway-clock /usr/local/sbin/anyway-clock-failsafe \
+        "$ETC_DIR"/clock.toml "$ETC_DIR"/ptp4l.conf \
         "$ETC_DIR"/ts2phc.conf /etc/systemd/system/anyway-*.service \
+        /etc/systemd/system/anyway-clock-failsafe.timer \
         /etc/systemd/system/anyway-clock.service.d/*.conf 2>/dev/null | sha256sum
 }
 before="$(fingerprint)"
@@ -74,11 +76,27 @@ fi
 chrony_changed=0
 install_if_changed 0644 "$ETC_DIR/chrony.conf" /etc/chrony/chrony.conf && chrony_changed=1
 
+# The user `serve` runs as, and the group ptp4l's read-write socket is
+# open to. Before the units: they name both.
+install_if_changed 0644 "$REPO_ROOT/contrib/sysusers.d/anyway-clock.conf" /etc/sysusers.d/anyway-clock.conf &&
+    log "sysusers: anyway-clock"
+systemd-sysusers /etc/sysusers.d/anyway-clock.conf
+if ! getent passwd anyway-clock >/dev/null || ! getent group anyway-clock >/dev/null; then
+    die "the user and group anyway-clock were not made (systemd-sysusers)"
+fi
+
+# The fail-safe: class 248 whenever serve is not running and healthy. A
+# shell script on purpose: it works with a bad anyway-clock or clock.toml.
+install_if_changed 0755 "$REPO_ROOT/contrib/failsafe/anyway-clock-failsafe" /usr/local/sbin/anyway-clock-failsafe &&
+    log "fail-safe installed: /usr/local/sbin/anyway-clock-failsafe"
+
 units=(anyway-ptp4l anyway-clock)
 [ "$profile" = timehat ] && units=(anyway-ts2phc "${units[@]}")
 for u in "${units[@]}"; do
     install -m 0644 "$UNITS/$u.service" "/etc/systemd/system/$u.service"
 done
+install -m 0644 "$UNITS/anyway-clock-failsafe.service" /etc/systemd/system/anyway-clock-failsafe.service
+install -m 0644 "$UNITS/anyway-clock-failsafe.timer" /etc/systemd/system/anyway-clock-failsafe.timer
 
 # SERVE_ARGS from site.env: a drop-in that adds them to `serve`.
 dropin=/etc/systemd/system/anyway-clock.service.d/10-site.conf
@@ -100,13 +118,19 @@ fi
 gate=/etc/systemd/system/anyway-clock.service.d/20-ntp-gate.conf
 if [ "$profile" = timehat ] && grep -qv '^[[:space:]]*\(#\|$\)' "$ETC_DIR/ntp-allow.txt" 2>/dev/null; then
     install -d -m 0755 "$(dirname "$gate")"
-    printf '# Written by anyway-clock provision/06-ptp-services.sh: serving NTP, the\n# card is noselect whenever serve is not running.\n[Service]\nExecStopPost=-/usr/bin/chronyc selectopts GNSS +noselect\n' > "$tmp2"
+    # chronyd takes `selectopts` only on its Unix socket, in a folder open
+    # to root and its own user (chronyc(1)). serve is neither, so, serving
+    # NTP only, it may pass file permissions (DAC_OVERRIDE) and write that
+    # one folder; the rest of its confinement stands. The stop hook runs
+    # as root ("+").
+    printf '# Written by anyway-clock provision/06-ptp-services.sh: serving NTP, the\n# card is noselect whenever serve is not running.\n[Service]\nAmbientCapabilities=CAP_DAC_OVERRIDE\nCapabilityBoundingSet=CAP_DAC_OVERRIDE\nReadWritePaths=/run/chrony\nExecStopPost=-+/usr/bin/chronyc selectopts GNSS +noselect\n' > "$tmp2"
     install_if_changed 0644 "$tmp2" "$gate" && log "serving NTP: chrony gets noselect for the card whenever serve stops"
 else
     rm -f "$gate"
 fi
 systemctl daemon-reload
-systemctl enable "${units[@]/%/.service}" chrony.service >/dev/null
+systemctl enable "${units[@]/%/.service}" chrony.service anyway-clock-failsafe.timer >/dev/null
+systemctl start anyway-clock-failsafe.timer
 
 if "$(dirname "$0")/04-nic-check.sh" >/dev/null 2>&1; then
     after="$(fingerprint)"

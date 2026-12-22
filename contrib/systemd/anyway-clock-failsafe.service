@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+#
+# The fail-safe's regular check (contrib/failsafe/anyway-clock-failsafe):
+# ptp4l is returned to class 248 unless `anyway-clock serve` wrote its
+# heartbeat within its lease. Root: it SETs on ptp4l's socket and may
+# restart ptp4l. It needs neither the anyway-clock program nor its
+# settings file.
+[Unit]
+Description=Anyway Clock fail-safe: class 248 unless serve is healthy
+After=anyway-ptp4l.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/anyway-clock-failsafe check
+# What it says (only when it acts) is a warning; the start and finish
+# lines of a unit run every 10 s are not kept.
+SyslogLevel=warning
+LogLevelMax=notice
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+# pmc binds its own socket beside ptp4l's (missing while ptp4l is stopped).
+ReadWritePaths=-/run/anyway-ptp4l
+# Where it notes the ptp4l it restarted, so a ptp4l that stays silent is
+# restarted once and not every 10 s.
+RuntimeDirectory=anyway-clock-failsafe
+RuntimeDirectoryPreserve=yes

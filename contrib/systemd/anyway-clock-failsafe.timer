@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+#
+# The fail-safe's check every 10 seconds. With serve's heartbeat standing
+# for its pass interval plus 30 s, a good class outlives a dead or hung
+# serve by at most about 41 s at the default interval of 1 s (when the
+# stop hook of anyway-clock.service did not already lower it at once).
+[Unit]
+Description=Anyway Clock fail-safe check every 10 seconds
+
+[Timer]
+OnBootSec=20
+OnUnitActiveSec=10
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

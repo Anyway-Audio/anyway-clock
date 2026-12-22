@@ -119,10 +119,13 @@ pub fn parse_uptime(text: &str) -> Option<f64> {
     (t.is_finite() && t >= 0.0).then_some(t)
 }
 
-/// Seconds since boot, from `/proc/uptime` (proc(5)). It counts time
-/// asleep, which the journal's monotonic stamps do not: on a machine that
-/// has slept since boot every sample reads older than it is, which is the
-/// safe side (no lock). A clock appliance does not sleep.
+/// Seconds since boot, from `/proc/uptime` (proc(5)): for "how long has
+/// this machine been up". It counts time asleep, which the journal's
+/// monotonic stamps do not, so as the clock for sample ages
+/// ([`read_journal`]) it makes every sample of a machine that has slept
+/// read older than it is: the safe side (no lock), but wrong. The
+/// program passes CLOCK_MONOTONIC instead; this is the stand-in where
+/// that is not to hand.
 pub fn uptime() -> Result<f64, String> {
     let text = std::fs::read_to_string("/proc/uptime").map_err(|e| format!("/proc/uptime: {e}"))?;
     parse_uptime(&text).ok_or_else(|| "/proc/uptime: not a number of seconds".into())
@@ -148,19 +151,22 @@ pub fn journal_args(unit: &str) -> Vec<String> {
 }
 
 /// Reads the last servo sample of the systemd unit `unit` from this
-/// boot's journal (its last 64 lines), within the last `window`. See
-/// [`from_journal`].
+/// boot's journal (its last 64 lines), within the last `window`. `now`
+/// gives the time on the journal's own clock: CLOCK_MONOTONIC, seconds
+/// (sd_journal_get_monotonic_usec(3)). See [`from_journal`].
 pub fn read_journal(
     journalctl: &str,
     unit: &str,
     window: Duration,
     timeout: Duration,
+    now: fn() -> Result<f64, String>,
 ) -> Result<Option<Sample>, String> {
     let args = journal_args(unit);
     let out = Command::new(journalctl, &args, timeout)
         .output()
         .map_err(|e| e.to_string())?;
-    from_journal(&out, uptime()?, window)
+    // Read after journalctl returns: a sample cannot be stamped later.
+    from_journal(&out, now()?, window)
 }
 
 #[cfg(test)]
@@ -275,6 +281,38 @@ mod tests {
         assert_eq!(parse_uptime("261966.82 2835960.75\n"), Some(261_966.82));
         assert_eq!(parse_uptime(""), None);
         assert_eq!(parse_uptime("-5 1"), None);
+    }
+
+    #[test]
+    fn the_journal_is_read_against_the_clock_given() {
+        use std::os::unix::fs::PermissionsExt;
+        // A stand-in journalctl that prints one locked sample stamped
+        // 100 s after boot.
+        let dir = std::env::temp_dir().join(format!("anyway-clock-jctl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("journalctl");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\necho '[  100.000000] clock ts2phc[1]: /dev/ptp1 offset 3 s2 freq -1'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run = |now: fn() -> Result<f64, String>| {
+            read_journal(
+                fake.to_str().unwrap(),
+                "anyway-ts2phc",
+                Duration::from_secs(20),
+                Duration::from_secs(5),
+                now,
+            )
+        };
+        assert_eq!(run(|| Ok(101.0)).unwrap().unwrap().age_ms, 1000);
+        // The clock says the sample is not yet: refused.
+        assert_eq!(run(|| Ok(99.0)), Ok(None));
+        // No clock to compare with: not readable, never a lock.
+        assert!(run(|| Err("no clock".into())).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -156,7 +156,7 @@ enable_uart=1' || true
     for name in clock anyway-clock-1 a 0a "$(printf 'a%.0s' $(seq 63))"; do
         if valid_hostname "$name"; then ok "hostname '$name' is taken"; else bad "hostname '$name' is taken"; fi
     done
-    for name in "" -clock clock- Clock "clock.lan" "a b" 'x/;s/.*/pwned/' 'a\tb' "a&b" "$(printf 'a%.0s' $(seq 64))"; do
+    for name in "" -clock clock- Clock "clock.example" "a b" 'x/;s/.*/pwned/' 'a\tb' "a&b" "$(printf 'a%.0s' $(seq 64))"; do
         if valid_hostname "$name"; then bad "hostname '$name' is refused"; else ok "hostname '$name' is refused"; fi
     done
 

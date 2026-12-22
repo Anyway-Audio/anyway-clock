@@ -58,7 +58,11 @@ unselectable whenever `serve` is not running
 
 ```ini
 [Service]
-ExecStopPost=-/usr/bin/chronyc selectopts GNSS +noselect
+# chrony's command socket is its own: serve is not root.
+AmbientCapabilities=CAP_DAC_OVERRIDE
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+ReadWritePaths=/run/chrony
+ExecStopPost=-+/usr/bin/chronyc selectopts GNSS +noselect
 ```
 
 Provisioning does both.
@@ -66,13 +70,29 @@ Provisioning does both.
 ## 5. Services
 
 ```sh
-sudo install -m 644 contrib/systemd/*.service /etc/systemd/system/
+# The user serve runs as.
+sudo install -D -m 644 contrib/sysusers.d/anyway-clock.conf /etc/sysusers.d/anyway-clock.conf
+sudo systemd-sysusers /etc/sysusers.d/anyway-clock.conf
+# The guard that lowers ptp4l's class when serve is not there to judge it.
+sudo install -m 755 contrib/failsafe/anyway-clock-failsafe /usr/local/sbin/
+sudo install -m 644 contrib/systemd/*.service contrib/systemd/*.timer /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now anyway-ts2phc anyway-ptp4l anyway-clock
+sudo systemctl enable --now anyway-clock-failsafe.timer anyway-ts2phc anyway-ptp4l anyway-clock
 sudo systemctl restart chrony
 ```
 
 plain-pi: skip `anyway-ts2phc`.
+
+Do not leave out the guard: without it a stopped or broken `serve` leaves
+ptp4l announcing the last class it was given (see
+[design.md](design.md), "No stale claim"). ptp4l's management socket is
+`/run/anyway-ptp4l/ptp4l` (root and the group `anyway-clock`); for a
+manual `pmc`, use sudo and add `-s /run/anyway-ptp4l/ptp4l`.
+
+On the timehat profile ptp4l starts at priority1 255 and `serve` raises
+it to your value once GNSS has locked (or after `gnss.first_lock_wait_s`,
+300 s since boot): until ts2phc has set the card's clock it holds no time
+worth leading with.
 
 ## 6. Check
 

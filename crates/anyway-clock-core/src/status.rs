@@ -99,6 +99,11 @@ pub struct Programs {
     pub gpsd: SocketAddr,
     /// The time limit of each.
     pub timeout: Duration,
+    /// The journal's clock now: CLOCK_MONOTONIC, seconds. ts2phc's sample
+    /// ages are measured on it. The default reads `/proc/uptime`, which
+    /// agrees on a machine that has not slept ([`ts2phc::uptime`]); the
+    /// program gives the clock itself.
+    pub monotonic: fn() -> Result<f64, String>,
 }
 
 impl Default for Programs {
@@ -108,6 +113,7 @@ impl Default for Programs {
             chronyc: "chronyc".into(),
             gpsd: SocketAddr::from(([127, 0, 0, 1], 2947)),
             timeout: Duration::from_secs(3),
+            monotonic: ts2phc::uptime,
         }
     }
 }
@@ -120,6 +126,7 @@ pub fn read(settings: &Settings, management: &dyn Management, programs: &Program
             &settings.linuxptp.ts2phc_unit,
             Duration::from_secs(20),
             programs.timeout,
+            programs.monotonic,
         )
     });
     Readings {

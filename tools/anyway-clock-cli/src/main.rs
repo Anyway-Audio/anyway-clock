@@ -4,6 +4,7 @@
 //! `anyway-clock`: set-up, health and control for a Raspberry Pi PTP
 //! grandmaster run by linuxptp, chrony and gpsd.
 
+mod clock;
 mod http;
 mod serve;
 mod smtx;
@@ -100,7 +101,7 @@ fn since_lock(path: &Path) -> Option<Duration> {
 fn status(common: &Common) -> Result<ExitCode, String> {
     let s = common.settings()?;
     let pmc = pmc_for(&s);
-    let programs = Programs::default();
+    let programs = clock::programs();
     let mut readings = status::read(&s, &pmc, &programs);
     readings.ntp = status::read_ntp(&s, &programs);
     readings.leaps = Some(status::read_leaps(&status::leapfile_path(&s)));
@@ -160,7 +161,7 @@ fn pin_command(common: &Common, role: Role) -> Result<ExitCode, String> {
     pin::write_role(&common.role_path(), role)?;
     println!("role kept: {role} ({})", common.role_path().display());
     let pmc = pmc_for(&s);
-    let readings = status::read(&s, &pmc, &Programs::default());
+    let readings = status::read(&s, &pmc, &clock::programs());
     let report = status::assess(&s, readings, role, since_lock(&common.last_lock_path()));
     match report.action {
         None => {
