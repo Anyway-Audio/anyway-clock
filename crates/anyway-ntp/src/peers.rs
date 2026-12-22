@@ -24,10 +24,10 @@
 //! least-delay sample, which can be up to eight polls old. A servo that
 //! takes each offset as of now corrects again what it has corrected
 //! since: in `anyway-ntpd`'s closed-loop simulation the newest samples do
-//! 4 times better or more with the same servo, tuned for each. So, a
+//! several times better on quiet paths, and no worse on noisy ones. So, a
 //! departure ([`SteerOn`]), the update also carries
 //! [`Update::steer_offset_s`]: the survivors' newest samples, each taken
-//! only if it arrived within its last poll interval and its delay exceeds
+//! only if it is of this round ([`ROUND_S`]) and its delay exceeds
 //! the filter's least delay by no more than [`STEER_DELAY_GATE`] jitters
 //! or [`STEER_DELAY_SHARE`] of that delay, whichever is more (a sample
 //! delayed in a queue is left out), combined with the same weights. The
@@ -44,7 +44,7 @@ use crate::packet::{Packet, ReferenceId};
 use crate::pool::Pool;
 use crate::refclock::{PPS_LOCK_S, Refclock, RefclockConfig};
 use crate::select::Candidate;
-use crate::source::{Received, Source, SourceConfig, SourceState, Unfit};
+use crate::source::{ANSWER_WAIT_S, Received, Source, SourceConfig, SourceState, Unfit};
 use crate::system::{NoUpdate, PeerVars, System, SystemConfig, Update, reference_id_of};
 use crate::time::Timestamp;
 
@@ -61,6 +61,10 @@ pub const STEER_DELAY_GATE: f64 = 3.0;
 /// offset jitter can be far smaller than the delay's spread (loopback,
 /// a quiet LAN), and a gate on it alone would pass nothing.
 pub const STEER_DELAY_SHARE: f64 = 0.25;
+
+/// Samples this close to an update are of its round, s: a round's requests
+/// go out together, and an answer is waited for [`ANSWER_WAIT_S`].
+pub const ROUND_S: f64 = ANSWER_WAIT_S + 1.0;
 
 /// A pulse per second is numbered only while the last update is this
 /// recent, s.
@@ -193,6 +197,8 @@ pub struct Peers {
     fresh_ref: bool,
     /// When the last update was given.
     last_update_s: Option<f64>,
+    /// The grid every source's polls are on: when the first was added.
+    grid_s: Option<f64>,
 }
 
 impl Peers {
@@ -213,6 +219,7 @@ impl Peers {
             fresh: false,
             fresh_ref: false,
             last_update_s: None,
+            grid_s: None,
         })
     }
 
@@ -227,9 +234,17 @@ impl Peers {
         self.entries.len() - 1
     }
 
+    /// A new source, asked at `now_s` for the first time and then in the
+    /// others' rounds.
+    fn source(&mut self, now_s: f64) -> Source {
+        let mut s = Source::new(self.cfg.source, self.precision, now_s).expect("checked");
+        s.set_grid(*self.grid_s.get_or_insert(now_s));
+        s
+    }
+
     /// Adds a server, first polled at `now_s`.
     pub fn add_server(&mut self, addr: SocketAddr, now_s: f64) -> usize {
-        let s = Source::new(self.cfg.source, self.precision, now_s).expect("checked");
+        let s = self.source(now_s);
         self.push(Entry {
             origin: Origin::Server(addr),
             kind: Kind::Net(Box::new(s)),
@@ -300,7 +315,7 @@ impl Peers {
         added
             .into_iter()
             .map(|a| {
-                let s = Source::new(self.cfg.source, self.precision, now_s).expect("checked");
+                let s = self.source(now_s);
                 self.push(Entry {
                     origin: Origin::Pool(pool, SocketAddr::new(a, self.cfg.pool_port)),
                     kind: Kind::Net(Box::new(s)),
@@ -635,7 +650,10 @@ impl Peers {
             let (Some(n), Some(est), Some(lambda)) = (newest, est, lambda) else {
                 continue;
             };
-            if now_s - n.at_s > interval_s + 1.0
+            // Of this round: the clock has been moved since any older one,
+            // which would only say where it was. (A reference clock sends
+            // its samples when it likes, one interval apart.)
+            if now_s - n.at_s > interval_s.min(ROUND_S)
                 || n.delay_s
                     > est.delay_s
                         + (STEER_DELAY_GATE * est.jitter_s).max(STEER_DELAY_SHARE * est.delay_s)

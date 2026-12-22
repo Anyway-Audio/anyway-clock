@@ -172,6 +172,8 @@ pub struct Source {
     filter: ClockFilter,
     outstanding: Option<Request>,
     asked_s: f64,
+    /// Polls fall on this moment and whole intervals from it.
+    grid_s: f64,
     /// When the last burst started.
     burst_s: f64,
     /// Polls (a burst is one) since the last good answer.
@@ -201,12 +203,28 @@ impl Source {
             },
             outstanding: None,
             asked_s: f64::NEG_INFINITY,
+            grid_s: now_s,
             burst_s: f64::NEG_INFINITY,
             silent: 0,
             vars: None,
             precision,
             stats: SourceStats::default(),
         })
+    }
+
+    /// Puts its polls on the grid through `grid_s`: sources that share it
+    /// are asked in one round, whenever each was added or last burst, and
+    /// those on a longer interval in every second or fourth of the rounds.
+    pub fn set_grid(&mut self, grid_s: f64) {
+        self.grid_s = grid_s;
+    }
+
+    /// Seconds to the next poll: the point of the grid nearest to an
+    /// interval from now.
+    fn next_poll_in(&self, now_s: f64) -> f64 {
+        let i = self.interval_s();
+        let next = ((now_s + i - self.grid_s) / i).round() * i + self.grid_s;
+        next - now_s
     }
 
     /// Whether a request is due at `now_s`.
@@ -232,7 +250,7 @@ impl Source {
                 + if self.burst_left > 0 {
                     BURST_SPACING_S
                 } else {
-                    self.interval_s()
+                    self.next_poll_in(now_s)
                 };
         } else {
             self.silent = self.silent.saturating_add(1);
@@ -265,7 +283,7 @@ impl Source {
                 + if self.burst_left > 0 {
                     BURST_SPACING_S
                 } else {
-                    self.interval_s()
+                    self.next_poll_in(now_s)
                 };
         }
         let (request, packet) = Request::new(nonce, sent, self.poll);
@@ -309,7 +327,11 @@ impl Source {
                         let asked = packet.header.poll.clamp(MINPOLL, RATE_MAX_POLL);
                         self.poll = (self.poll + 1).max(asked).min(RATE_MAX_POLL);
                         self.burst_left = 0;
-                        self.next_s = now_s + self.interval_s();
+                        // Never sooner than it asked for.
+                        self.next_s = now_s + self.next_poll_in(now_s);
+                        if self.next_s - now_s < self.interval_s() {
+                            self.next_s += self.interval_s();
+                        }
                         Received::Slowed(self.poll)
                     }
                     _ => {
@@ -716,7 +738,8 @@ mod tests {
             ask(&mut s, t).unwrap();
             t = s.next_s();
         }
-        assert!(t - first < 14.0 + 64.0 + 1.0, "a burst of eight");
+        // The next poll on the grid is at most one and a half away.
+        assert!(t - first < 14.0 + 96.0 + 1.0, "a burst of eight");
     }
 
     #[test]
@@ -738,10 +761,38 @@ mod tests {
             exchange(&mut s, t, 0.0, 0.001, &state());
         }
         assert!(
-            s.next_s() - back < 14.0 + 64.0 + 1.0,
+            s.next_s() - back < 14.0 + 96.0 + 1.0,
             "{}",
             s.next_s() - back
         );
         assert!(s.root_distance_s(s.next_s()).unwrap() < 1.0);
+    }
+
+    #[test]
+    fn sources_on_one_grid_are_asked_together_whatever_came_between() {
+        let mut a = Source::new(SourceConfig::default(), -20, 100.0).unwrap();
+        // Added 23.7 s later, so that its burst ends at another moment.
+        let mut b = Source::new(SourceConfig::default(), -20, 123.7).unwrap();
+        for s in [&mut a, &mut b] {
+            s.set_grid(100.0);
+            for _ in 0..12 {
+                let t = s.next_s();
+                exchange(s, t, 0.0, 0.001, &state());
+            }
+        }
+        let phase = |s: &Source| (s.next_s() - 100.0) % 64.0;
+        assert!(
+            phase(&a) < 1e-6 && phase(&b) < 1e-6,
+            "{} {}",
+            phase(&a),
+            phase(&b)
+        );
+        // A longer interval: every second round, and at least most of an
+        // interval after the last.
+        b.poll_up();
+        let t = b.next_s();
+        exchange(&mut b, t, 0.0, 0.001, &state());
+        assert!((b.next_s() - 100.0) % 128.0 < 1e-6);
+        assert!((64.0..=192.0).contains(&(b.next_s() - t)));
     }
 }

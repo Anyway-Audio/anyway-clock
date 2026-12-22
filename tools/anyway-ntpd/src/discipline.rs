@@ -248,6 +248,10 @@ impl Discipline {
             freq_ppb: 0.0,
         };
         self.readings = self.readings.saturating_add(1);
+        // How noisy the readings are: the filters' jitter, which for the
+        // first reading is the burst's, 14 s of samples that no movement of
+        // the clock has touched.
+        self.sync.set_noise(update.jitter_s * 1e9);
         for a in self.sync.reading(reading) {
             match a {
                 Action::Step(by) => {
