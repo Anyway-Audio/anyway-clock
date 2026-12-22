@@ -225,9 +225,18 @@ fn run(sc: &Scenario, seed: u64, how: Loop) -> Figures {
     let mut nonce = 1u64;
     let (mut locked, mut beyond, mut beyond_by_s) = (0usize, 0usize, 0.0f64);
     let mut t = 0.0;
+    // As the daemon does: the samples kept follow the steering.
+    let mut accounted = 0.0;
+    macro_rules! account {
+        () => {{
+            peers.slewed(disc.slewing(&clock).unwrap() * (clock.t - accounted));
+            accounted = clock.t;
+        }};
+    }
     macro_rules! take_update {
         () => {{
             let back = clock.t;
+            account!();
             if let Ok(u) = peers.update(back, LargeStep::Refuse) {
                 updates += 1;
                 let poll_s = peers
@@ -276,6 +285,7 @@ fn run(sc: &Scenario, seed: u64, how: Loop) -> Figures {
             let answer = reply(&req, ntp(at + skew), &st, ntp(at + skew + 0.00002)).unwrap();
             let back = at + 0.00002 + up;
             clock.advance(back, &mut rng, 3e-9);
+            account!();
             peers.receive(id, &answer, ntp(clock.local_s()), back);
             // The daemon asks all of a round at once, so it has no update
             // before the last answer, except under the RFC's rule alone.
@@ -307,8 +317,11 @@ fn run(sc: &Scenario, seed: u64, how: Loop) -> Figures {
                 untruthful += usize::from(!covers);
                 if let Some((at, _)) = served {
                     let st = disc.status(s - at);
-                    if st.state == SysState::Locked {
-                        let e = st.estimated_error_ns.unwrap() * 1e-9;
+                    // (The PI servo makes no estimate.)
+                    if st.state == SysState::Locked
+                        && let Some(e_ns) = st.estimated_error_ns
+                    {
+                        let e = e_ns * 1e-9;
                         locked += 1;
                         let over = clock.err_s.abs() - e - sc.path.asym_s / 2.0;
                         beyond += usize::from(over > 0.0);

@@ -969,6 +969,19 @@ impl Peers {
         }
     }
 
+    /// The clock was moved ahead by `by_s` by steering it, beyond what its
+    /// crystal does. The samples kept say how far off it was when they came
+    /// in: at 500 ppm that is wrong by 32 ms a minute later, which section
+    /// 10's PHI (15 ppm) does not allow for, and a new sample that is right
+    /// would be held to the interval of old ones that no longer are.
+    pub fn slewed(&mut self, by_s: f64) {
+        for e in self.entries.iter_mut().flatten() {
+            match &mut e.kind {
+                Kind::Net(s) => s.slewed(by_s),
+                Kind::Ref(r) => r.slewed(by_s),
+            }
+        }
+    }
     /// The clock was stepped: every source and the system start afresh
     /// (RFC 5905 section 11.2.3).
     pub fn after_step(&mut self, now_s: f64) {

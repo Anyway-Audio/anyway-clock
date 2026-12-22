@@ -230,6 +230,8 @@ pub struct ClientCore {
     serving: Option<Serving>,
     /// When this client started.
     started_s: f64,
+    /// Up to when the samples kept follow the steering.
+    accounted_s: f64,
     /// The reference clock it is led by.
     led_by: Option<usize>,
     /// The reference clock that stepped the clock, and by how much, s.
@@ -382,6 +384,7 @@ impl ClientCore {
             poll_s,
             serving: None,
             started_s: now_s,
+            accounted_s: now_s,
             led_by: None,
             set_by: None,
             undo: None,
@@ -587,6 +590,7 @@ impl ClientCore {
             self.serving = None;
             return Some(Serve::Withdraw);
         }
+        self.account_for_steering(now_s);
         self.resolve_names(now_s);
         self.send_due(now_s);
         self.receive(now_s);
@@ -636,6 +640,7 @@ impl ClientCore {
         self.stats.breaks += 1;
         self.outstanding.clear();
         self.peers.after_step(now_s);
+        self.accounted_s = now_s;
         self.peers.revoke_all();
         self.discipline.restart();
         self.next_miss_s = None;
@@ -703,6 +708,7 @@ impl ClientCore {
             return Err("old: not after the last sample".into());
         }
         self.last_sample_s.insert(id, made.boot_s);
+        self.account_for_steering(now.boot_s);
         self.peers
             .refclock_sample(id, offset_s, error_s, leap, made.boot_s);
         Ok(self.update(now))
@@ -820,8 +826,23 @@ impl ClientCore {
         Ok(r)
     }
 
+    /// The clock has been steered since the last time this was called: what
+    /// was measured before goes with it.
+    fn account_for_steering(&mut self, now_s: f64) {
+        let for_s = now_s - self.accounted_s;
+        if for_s <= 0.0 {
+            return;
+        }
+        // (A clock whose adjustment cannot be read cannot be set either.)
+        if let Ok(rate) = self.discipline.slewing(self.clock.as_ref()) {
+            self.peers.slewed(rate * for_s);
+        }
+        self.accounted_s = now_s;
+    }
+
     fn update(&mut self, now: ClockReading) -> Option<Serve> {
         let now_s = now.boot_s;
+        self.account_for_steering(now_s);
         let unix_s = (self.clock.unix_ns() / 1_000_000_000) as i64;
         if near_month_end(unix_s, LEAP_MARGIN_S) {
             return None;
@@ -1360,6 +1381,8 @@ mod tests {
                 let mut c = self.clock.0.lock().unwrap();
                 c.0 += 1_000_000_000 + c.1 as i128;
             }
+            // (As a pass does before it takes answers in.)
+            self.c.account_for_steering(now.boot_s);
             for (id, to) in self.c.peers.due(now.boot_s) {
                 self.nonce += 1;
                 let nonce = Timestamp::from_bits(self.nonce.wrapping_mul(0x9E37_79B9_7F4A_7C15));
@@ -1430,6 +1453,32 @@ mod tests {
                     }
                     assert!(w.off_s().abs() < 0.002, "{what}: {} s", w.off_s());
                 }
+            }
+        }
+    }
+
+    /// While a large offset is being steered out, the servers do not all
+    /// answer every time: the answers kept of the silent ones are from when
+    /// the clock was further off.
+    #[test]
+    fn a_new_answer_is_not_held_to_old_ones_from_before_the_steering() {
+        for off_s in [0.12, -0.12] {
+            for (alone, shift_s) in [(0, 0.0), (1, 21.0), (2, 45.0)] {
+                let what = format!("{off_s} s off, server {alone} alone, {shift_s}");
+                let mut w = World::shifted(off_s, &[Some(0.0); 3], None, shift_s);
+                for t in 1..=2000 {
+                    if t == 40 {
+                        w.servers = (0..3).map(|i| (i == alone).then_some(0.0)).collect();
+                    }
+                    w.second(t);
+                    let off = w.off_s() / off_s;
+                    assert!(
+                        (-0.1..1.01).contains(&off),
+                        "{what}: at {t} s {} s",
+                        w.off_s()
+                    );
+                }
+                assert!(w.off_s().abs() < 0.002, "{what}: {} s", w.off_s());
             }
         }
     }

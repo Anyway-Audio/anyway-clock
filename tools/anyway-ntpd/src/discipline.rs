@@ -252,6 +252,56 @@ const STEADY_OFFSET_S: f64 = 1e-3;
 /// Readings after which the frequency learnt is better than none.
 pub const LEARNT_READINGS: u32 = 8;
 
+/// The adjustment at which the clock would neither gain nor lose, from what
+/// two readings in a row say and what was set between them. (The servo has
+/// a better one, which it does not show.)
+struct Crystal {
+    ppb: f64,
+    /// Its variance, ppb².
+    var: f64,
+    /// The last reading: when (the steered clock's time), the offset, s, and
+    /// the adjustment set from it on. `None` when that was not kept to.
+    last: Option<(i64, f64, f64)>,
+}
+
+impl Crystal {
+    /// How far the adjustment found may be from the right one, ppb.
+    const FOUND_STD_PPB: f64 = 20_000.0;
+    /// What a crystal wanders in 1000 s (its temperature), ppb.
+    const WANDER_PPB: f64 = 1000.0;
+    /// A reading's noise is never taken for less, s.
+    const LEAST_NOISE_S: f64 = 10e-6;
+
+    fn new(ppb: f64) -> Crystal {
+        Crystal {
+            ppb,
+            var: Self::FOUND_STD_PPB.powi(2),
+            last: None,
+        }
+    }
+
+    /// A reading of `offset_s` at `now_ns`, its noise `std_s`; `set_ppb` is
+    /// set from here on.
+    fn reading(&mut self, now_ns: i64, offset_s: f64, std_s: f64, set_ppb: f64) {
+        if let Some((then_ns, before_s, ppb)) = self.last {
+            let dt_s = (now_ns - then_ns) as f64 * 1e-9;
+            if dt_s >= 1.0 {
+                self.var += Self::WANDER_PPB.powi(2) * dt_s / 1000.0;
+                let seen_ppb = ppb + (offset_s - before_s) * 1e9 / dt_s;
+                let noise_ppb = std_s.max(Self::LEAST_NOISE_S) * 1e9 / dt_s;
+                let seen_var = 2.0 * noise_ppb.powi(2);
+                // (Held to three of its deviations: two readings may be of
+                // different servers.)
+                let most = 3.0 * (self.var + seen_var).sqrt();
+                let gain = self.var / (self.var + seen_var);
+                self.ppb += gain * (seen_ppb - self.ppb).clamp(-most, most);
+                self.var *= 1.0 - gain;
+            }
+        }
+        self.last = Some((now_ns, offset_s, set_ppb));
+    }
+}
+
 /// The discipline. See the module documentation.
 pub struct Discipline {
     sync: SysSync,
@@ -266,6 +316,7 @@ pub struct Discipline {
     steady_ppb: f64,
     /// Whether the servo has made its first decision, to step or not.
     decided: bool,
+    crystal: Crystal,
     /// Readings in a row with a small offset.
     calm: u32,
     leap: Leap,
@@ -290,6 +341,7 @@ impl Discipline {
             found_ppb: freq_ppb,
             steady_ppb: freq_ppb,
             decided: false,
+            crystal: Crystal::new(freq_ppb),
             calm: 0,
         }
     }
@@ -315,7 +367,7 @@ impl Discipline {
         // tens of milliseconds, if a large offset was being steered out. It
         // would hold a right reading for an outlier, and go the wrong way.
         if self.sync.status().state == SysState::Holdover {
-            let ppb = self.crystal(clock.frequency_ppb()?);
+            let ppb = self.of_a_crystal(clock.frequency_ppb()?);
             self.begin(ppb);
         }
         if (self.sync.interval_s() - poll_s).abs() > 1e-9 {
@@ -369,6 +421,11 @@ impl Discipline {
         if self.calm >= LEARNT_READINGS {
             self.steady_ppb = applied.freq_ppb;
         }
+        self.crystal
+            .reading(sys_ns, offset_s, update.jitter_s, applied.freq_ppb);
+        if applied.step_ns.is_some() {
+            self.crystal.last = None;
+        }
         if leap != self.leap {
             clock.set_leap(leap)?;
             self.leap = leap;
@@ -379,7 +436,7 @@ impl Discipline {
     /// `ppb` as the crystal's frequency; or the last steady one, when it was
     /// learnt while a large offset was being steered out and is too far
     /// from that to be a crystal's.
-    fn crystal(&self, ppb: f64) -> f64 {
+    fn of_a_crystal(&self, ppb: f64) -> f64 {
         if self.calm < LEARNT_READINGS && (ppb - self.steady_ppb).abs() > MOST_CHANGE_PPB {
             self.steady_ppb
         } else {
@@ -396,6 +453,7 @@ impl Discipline {
             c.steps.first_step_threshold_ns = 0.0;
         }
         self.sync = SysSync::new(c, ppb);
+        self.crystal.last = None;
         (self.readings, self.calm, self.steady_ppb) = (0, 0, ppb);
     }
 
@@ -403,6 +461,7 @@ impl Discipline {
     /// decision is a first one again; the frequency learnt is kept.
     pub fn restart(&mut self) {
         self.sync.restart();
+        self.crystal.last = None;
         (self.readings, self.calm, self.decided) = (0, 0, false);
     }
 
@@ -413,7 +472,7 @@ impl Discipline {
     pub fn leave(&mut self, before: f64, clock: &mut dyn SteeredClock) -> io::Result<f64> {
         let ppb = if self.readings >= LEARNT_READINGS {
             let ppb = self.sync.leave();
-            self.crystal(ppb)
+            self.of_a_crystal(ppb)
         } else if self.steady_ppb == self.found_ppb {
             before
         } else {
@@ -428,10 +487,17 @@ impl Discipline {
     pub fn failed(&mut self, now_s: f64, clock: &mut dyn SteeredClock) -> io::Result<()> {
         for a in self.sync.failed(now_s) {
             if let Action::SetFrequency(f) = a {
-                clock.set_frequency_ppb(self.crystal(f))?;
+                clock.set_frequency_ppb(self.of_a_crystal(f))?;
+                self.crystal.last = None;
             }
         }
         Ok(())
+    }
+
+    /// How fast the clock is being moved, s/s: what its frequency
+    /// adjustment is beyond what its crystal needs.
+    pub fn slewing(&self, clock: &dyn SteeredClock) -> io::Result<f64> {
+        Ok((clock.frequency_ppb()? - self.crystal.ppb) * 1e-9)
     }
 
     /// The discipline's status, `elapsed_s` seconds after the last update:
