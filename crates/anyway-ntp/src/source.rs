@@ -393,8 +393,7 @@ impl Source {
         // It answers again after all: a burst fills its filter, which is
         // empty, or has dummies in it since the third poll without an
         // answer, and would take hours at long polls.
-        let missed =
-            set || self.silent > DUMMY_POLLS || (self.unreach > 0 && self.filter.valid() == 0);
+        let missed = self.silent > DUMMY_POLLS || (self.unreach > 0 && self.filter.valid() == 0);
         self.refill = (self.refill && self.filter.valid() < FULL) || missed;
         if self.refill && self.cfg.iburst && self.rate_floor == i8::MIN && self.burst_left == 0 {
             if now_s - self.burst_s >= BURST_REST_S {
