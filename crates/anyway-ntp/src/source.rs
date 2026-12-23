@@ -41,6 +41,8 @@ use crate::{MAXDISP, MAXPOLL, MAXSTRAT, MINPOLL, PHI};
 pub const UNREACH: u32 = 24;
 /// Requests in a burst (RFC 5905 Figure 29, BCOUNT).
 pub const BCOUNT: u8 = 8;
+/// Requests when it is asked out of turn ([`Source::ask_now`]).
+const ASK_COUNT: u8 = 4;
 /// Seconds between the requests of a burst (section 13.2).
 pub const BURST_SPACING_S: f64 = 2.0;
 /// The highest poll exponent a RATE kiss raises the poll to: 13, two
@@ -452,6 +454,24 @@ impl Source {
         if self.rate_floor == i8::MIN && self.burst_left == 0 {
             let soonest = now_s.max(self.asked_s + log2_seconds(MINPOLL));
             self.next_s = self.next_s.min(soonest);
+            // (Four times, 2 s apart, if its last burst has rested: one lost
+            // answer must not pass for having nothing to say.)
+            if self.cfg.iburst && now_s - self.burst_s >= BURST_REST_S {
+                self.burst_left = ASK_COUNT;
+                self.burst_s = now_s;
+            }
+        }
+    }
+
+    /// The poll starts at its shortest again, from now on: after a gap in
+    /// the answers there is an offset to steer out.
+    pub fn poll_shortest(&mut self, now_s: f64) {
+        let shortest = self.cfg.minpoll.max(self.rate_floor);
+        if self.poll > shortest && self.poll <= self.cfg.maxpoll {
+            self.poll = shortest;
+            if self.burst_left == 0 {
+                self.next_s = self.next_s.min(now_s + self.next_poll_in(now_s));
+            }
         }
     }
 
@@ -532,9 +552,10 @@ impl Source {
         self.filter.estimate()
     }
 
-    /// The clock was moved ahead by `by_s` by steering it.
-    pub fn slewed(&mut self, by_s: f64) {
-        self.filter.slewed(by_s);
+    /// The clock was moved ahead by `by_s` by steering it, give
+    /// or take `within_s`.
+    pub fn slewed(&mut self, by_s: f64, within_s: f64) {
+        self.filter.slewed(by_s, within_s);
     }
 
     /// The newest sample, if the newest stage holds one.

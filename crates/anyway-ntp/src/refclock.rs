@@ -136,9 +136,10 @@ impl Refclock {
         Some(self.error_s + self.estimate()?.jitter_s.min(1e-3))
     }
 
-    /// The clock was moved ahead by `by_s` by steering it.
-    pub fn slewed(&mut self, by_s: f64) {
-        self.filter.slewed(by_s);
+    /// The clock was moved ahead by `by_s` by steering it, give
+    /// or take `within_s`.
+    pub fn slewed(&mut self, by_s: f64, within_s: f64) {
+        self.filter.slewed(by_s, within_s);
     }
 
     /// The newest sample, if the newest stage holds one.

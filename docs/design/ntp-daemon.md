@@ -601,6 +601,16 @@ is done.
 - **Nothing spins**: a request that cannot be sent waits for the next
   poll, clocks that cannot be read are tried once a second, and one
   request's socket is read 16 datagrams a pass, 64 in all.
+- **A gap in the answers.** When what the last reading said has been
+  steered out and the next is overdue, the steering stops there and the
+  clock keeps the crystal's frequency; the servo alone would go on for two
+  and a half polls and run as far past the right time again. The same when
+  an update has nothing to steer by. When the answers are back the servo
+  starts afresh and the polls are short again.
+- **The crystal's frequency** is estimated beside the servo, with how far
+  it may be off: what a servo has learnt from a source that was wrong, or
+  in the middle of steering, is held to it. Until it is known, the error
+  stated grows by as much more, and so does that of the samples kept.
 - **Leap seconds** come from the leap table while it has not expired.
   Without one, a reference clock or three servers must announce it.
 
@@ -678,16 +688,21 @@ there.
   at once, and leads when they have answered or failed to.
 - **The rule for all of it: the true error is never past the error
   stated.** `the_true_error_is_never_past_the_error_stated` holds it over
-  random clocks, servers, references and faults, on made-up time (`RUNS`
-  and `FROM` for more seeds than the usual 60). What it leaves out, since
+  random clocks (up to 100 ppm off), servers, references and faults, with
+  either servo, noisy paths, up to 60 % of the answers lost and the
+  network down for up to 4000 s, on made-up time (`RUNS` and `FROM` for
+  more seeds than the usual 60). What it leaves out, since
   no client can know it: false servers in the majority; a wrong reference
-  with fewer than two right servers answering; and servers' own errors
-  under 0.1 s, which are allowed for on top.
+  with fewer than two right servers answering, or while the network is
+  down; and servers' own errors under 0.1 s and the unevenness of their
+  paths, which are allowed for on top.
 - **The right to the devices** is not in `anyway-ntpd.service`, which hides
   them all. `anyway-ntpd-refclock.conf` allows the two kinds, to read, and
   `contrib/udev/70-anyway-ntpd.rules` gives the daemon's user the right by
   an access list (package `acl`), so that a ptp4l which has the card
-  through the group `clock` (systemd 258 and later) keeps it. That cannot
+  through the group `clock` (systemd 258 and later) keeps it (run with
+  systemd 262 and KVM's card: a user of `clock` can still open it for
+  writing, the daemon's only for reading). That cannot
   set a card's clock: the kernel wants a descriptor open for writing for
   that. Kernels before about 6.15 do let a read-only one change what the
   card's pins do (UNVERIFIED for Raspberry Pi OS's 6.12); this daemon has

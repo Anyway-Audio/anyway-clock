@@ -599,7 +599,16 @@ impl Peers {
         else {
             return;
         };
-        let (Some(n), Some(distance_s)) = (s.newest(), s.newest_distance_s(now_s)) else {
+        // (With its last answers lost, what its filter holds.)
+        let newest = s
+            .newest()
+            .map(|n| n.offset_s)
+            .zip(s.newest_distance_s(now_s));
+        let kept = s
+            .estimate()
+            .map(|e| e.offset_s)
+            .zip(s.root_distance_s(now_s));
+        let Some((its_offset_s, distance_s)) = newest.or(kept) else {
             return;
         };
         let refs: Vec<(usize, Against)> = self
@@ -616,7 +625,7 @@ impl Peers {
                 (age_s <= 2.0 * cfg.interval_s).then(|| {
                     let a = Against {
                         id,
-                        diff_s: n.offset_s - sample.offset_s,
+                        diff_s: its_offset_s - sample.offset_s,
                         distance_s: distance_s + MOST_SLEW * age_s.abs(),
                         at_s: now_s,
                     };
@@ -658,6 +667,13 @@ impl Peers {
         let most = |l: Leap| 2 * said.iter().filter(|s| **s == l).count() > said.len();
         let announced = [Leap::Insert, Leap::Delete].into_iter().find(|l| most(*l));
         announced.filter(|_| said.len() >= servers)
+    }
+
+    /// Whether server `id` is one that has not been reached (lately): it may
+    /// have come back.
+    fn may_answer(&self, id: usize, now_s: f64) -> bool {
+        matches!(self.entries.get(id), Some(Some(Entry { kind: Kind::Net(s), .. }))
+            if matches!(s.candidate(id, now_s, &self.own), Err(Unfit::Unreachable)))
     }
 
     /// What the servers that can be used say of reference clock `r`: kept
@@ -780,6 +796,13 @@ impl Peers {
             // What the servers were to it before says nothing now.
             for e in self.entries.iter_mut().flatten() {
                 e.against.retain(|a| a.id != id);
+            }
+        }
+        if gone {
+            // They have said where the clock was, and that has been kept up
+            // with it: enough for a first look.
+            for id in 0..self.entries.len() {
+                self.weigh(id, now_s);
             }
         }
         if gone || jump_s.is_some() {
@@ -970,6 +993,16 @@ impl Peers {
         }
     }
 
+    /// Whether the servers have said anything of reference clock `id` since
+    /// it last appeared or jumped.
+    fn checked_since(&self, id: usize) -> bool {
+        matches!(self.entries.get(id), Some(Some(Entry {
+            seen_s: Some((since, _)),
+            check: Some(c),
+            ..
+        })) if c.at_s > *since)
+    }
+
     /// How far reference clock `id` is from what the servers say, or from
     /// another reference clock, s, if by more than they may be off.
     pub fn contradiction_s(&self, id: usize) -> Option<f64> {
@@ -1078,7 +1111,7 @@ impl Peers {
             .partition(|c| self.is_refclock(c.id));
         self.doubt(&refs);
         let said_by: Vec<usize> = (0..self.entries.len())
-            .filter(|id| self.may_say(*id, now_s))
+            .filter(|id| self.may_say(*id, now_s) || self.may_answer(*id, now_s))
             .collect();
         // The one that leads goes on, unless another is much better: the
         // servo starts afresh with each.
@@ -1115,7 +1148,7 @@ impl Peers {
         let r = r.and_then(|mut u| {
             if let Some(c) = trusted {
                 let by_servers = self.apart(c.id);
-                let settled = by_servers.is_some_and(|a| !a.outside);
+                let settled = by_servers.is_some_and(|a| !a.outside) && self.checked_since(c.id);
                 let disputed_s = self.disputed_s(&c, &all_refs, settled);
                 u.root_dispersion_s += by_servers.map_or(0.0, |a| a.apart_s).max(disputed_s);
             }
@@ -1204,6 +1237,7 @@ impl Peers {
             if !self.is_refclock(u.system_peer) {
                 let (low_s, high_s) = u.interval_s;
                 let most_s = low_s.abs().max(high_s.abs());
+                let most_s = most_s.max(self.others_s(&u));
                 u.root_dispersion_s += (most_s - u.root_distance_s()).max(0.0);
             }
             Ok(u)
@@ -1299,6 +1333,11 @@ impl Peers {
         }
     }
 
+    /// After a gap in the answers: every poll starts at its shortest again.
+    pub fn poll_shortest(&mut self, now_s: f64) {
+        self.each_net(|s| s.poll_shortest(now_s));
+    }
+
     /// Moves the grid the polls are on by `by_s`, before any source is
     /// added: the caller's random number. Machines that start together
     /// (after a power cut) would otherwise ask in step for ever. The first
@@ -1342,6 +1381,34 @@ impl Peers {
         let least = all.iter().filter_map(|a| a.0).reduce(f64::min);
         let most = all.iter().map(|a| a.1).reduce(f64::min);
         (least.unwrap_or(0.0), most.unwrap_or(0.0))
+    }
+
+    /// When no more than half of the servers that have answered lately are
+    /// behind the update, the others lacking only answers enough: how far
+    /// off those put the clock, s. A false server can be the only one left
+    /// where answers are lost.
+    fn others_s(&self, u: &Update) -> f64 {
+        let (mut all, mut most_s) = (0, 0.0f64);
+        for (id, e) in self.entries.iter().enumerate() {
+            let Some(Entry {
+                kind: Kind::Net(s), ..
+            }) = e
+            else {
+                continue;
+            };
+            let Some(est) = s.estimate().filter(|_| s.reach() != 0) else {
+                continue;
+            };
+            all += 1;
+            if !u.survivors.contains(&id) && !u.falsetickers.contains(&id) {
+                most_s = most_s.max(est.offset_s.abs());
+            }
+        }
+        if 2 * u.survivors.len() <= all {
+            most_s
+        } else {
+            0.0
+        }
     }
 
     /// The survivors' newest samples combined. They have not been through
@@ -1422,7 +1489,7 @@ impl Peers {
         Some((held[(n - 1) / 2] + held[n / 2]) / 2.0)
     }
 
-    fn each_net(&mut self, f: fn(&mut Source)) {
+    fn each_net(&mut self, f: impl Fn(&mut Source)) {
         for e in self.entries.iter_mut().flatten() {
             if let Kind::Net(s) = &mut e.kind {
                 f(s);
@@ -1457,11 +1524,13 @@ impl Peers {
     /// in: at 500 ppm that is wrong by 32 ms a minute later, which section
     /// 10's PHI (15 ppm) does not allow for, and a new sample that is right
     /// would be held to the interval of old ones that no longer are.
-    pub fn slewed(&mut self, by_s: f64) {
+    /// How far the crystal may have taken it beyond PHI, while its frequency
+    /// is not known to that, is `within_s`.
+    pub fn slewed(&mut self, by_s: f64, within_s: f64) {
         for e in self.entries.iter_mut().flatten() {
             match &mut e.kind {
-                Kind::Net(s) => s.slewed(by_s),
-                Kind::Ref(r) => r.slewed(by_s),
+                Kind::Net(s) => s.slewed(by_s, within_s),
+                Kind::Ref(r) => r.slewed(by_s, within_s),
             }
         }
     }

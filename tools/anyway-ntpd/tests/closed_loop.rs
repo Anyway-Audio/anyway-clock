@@ -229,7 +229,10 @@ fn run(sc: &Scenario, seed: u64, how: Loop) -> Figures {
     let mut accounted = 0.0;
     macro_rules! account {
         () => {{
-            peers.slewed(disc.slewing(&clock).unwrap() * (clock.t - accounted));
+            let dt = clock.t - accounted;
+            let by = disc.slewing(&clock).unwrap() * dt;
+            peers.slewed(by, disc.unsure_rate() * dt);
+            disc.slewed(by, dt, &mut clock).unwrap();
             accounted = clock.t;
         }};
     }

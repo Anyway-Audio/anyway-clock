@@ -125,13 +125,16 @@ impl ClockFilter {
     }
 
     /// The clock was moved ahead by `by_s` by steering it: every offset kept
-    /// is that much less now.
-    pub fn slewed(&mut self, by_s: f64) {
+    /// is that much less now, give or take `within_s` more than PHI allows
+    /// for.
+    pub fn slewed(&mut self, by_s: f64, within_s: f64) {
         for s in self.stages.iter_mut().filter(|s| s.valid) {
             s.offset_s -= by_s;
+            s.dispersion_s += within_s;
         }
         if let Some(e) = &mut self.estimate {
             e.offset_s -= by_s;
+            e.dispersion_s += within_s;
         }
     }
 

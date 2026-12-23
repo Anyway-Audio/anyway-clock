@@ -1017,9 +1017,14 @@ impl ClientCore {
         if for_s <= 0.0 {
             return;
         }
-        // (A clock whose adjustment cannot be read cannot be set either.)
+        // (A clock whose adjustment cannot be read cannot be set either: the
+        // next update says so.)
         if let Ok(rate) = self.discipline.slewing(self.clock.as_ref()) {
-            self.peers.slewed(rate * for_s);
+            self.peers
+                .slewed(rate * for_s, self.discipline.unsure_rate() * for_s);
+            let _ = self
+                .discipline
+                .slewed(rate * for_s, for_s, self.clock.as_mut());
         }
         self.accounted_s = now_s;
     }
@@ -1101,6 +1106,9 @@ impl ClientCore {
                 return Some(Serve::SteerFailed(e));
             }
         };
+        if applied.after_gap {
+            self.peers.poll_shortest(now_s);
+        }
         if u.steer_offset_s.is_some() {
             self.last_reading_s = Some(now_s);
             self.next_miss_s = Some(now_s + self.poll_s + ANSWER_TIMEOUT_S);
@@ -1146,7 +1154,7 @@ impl ClientCore {
                 .discipline
                 .step_to_come(u.steer_offset_s.unwrap_or(u.offset_s));
         self.last = Some((u, now_s, applied));
-        self.rate = self.discipline.drift_rate(self.clock.as_ref());
+        self.rate = self.discipline.drift_rate();
         if self.cfg.steer != Steer::System {
             return None;
         }
@@ -1588,6 +1596,10 @@ mod tests {
         pulse: Option<f64>,
         /// Not synchronised, seconds, once it was.
         lost: u32,
+        /// The share of answers lost.
+        loss: f64,
+        /// The network is down until this second.
+        silent_until: u32,
     }
 
     /// The true time of the [`World`] at its start, ns since 1970.
@@ -1603,11 +1615,21 @@ mod tests {
         }
 
         fn shifted(off_s: f64, servers: Vec<Peer>, gnss: Option<f64>, shift_s: f64) -> World {
+            Self::with_servo(off_s, servers, gnss, shift_s, "kalman")
+        }
+
+        fn with_servo(
+            off_s: f64,
+            servers: Vec<Peer>,
+            gnss: Option<f64>,
+            shift_s: f64,
+            servo: &str,
+        ) -> World {
             let names: Vec<String> = (1..=servers.len())
                 .map(|i| format!("\"192.0.2.{i}\""))
                 .collect();
             let cfg = Config::parse(&format!(
-                "[client]\nservers = [{}]\nsteer = \"system\"\nbench_steer_system = true\n[[refclock]]\nreference_id = \"GNSS\"\n[[refclock]]\nreference_id = \"PPS\"\nkind = \"pps\"\ngated = false\n",
+                "[client]\nservers = [{}]\nservo = \"{servo}\"\nsteer = \"system\"\nbench_steer_system = true\n[[refclock]]\nreference_id = \"GNSS\"\n[[refclock]]\nreference_id = \"PPS\"\nkind = \"pps\"\ngated = false\n",
                 names.join(", ")
             ))
             .unwrap();
@@ -1639,6 +1661,8 @@ mod tests {
                 gnss,
                 pulse: None,
                 lost: 0,
+                loss: 0.0,
+                silent_until: 0,
             }
         }
 
@@ -1687,6 +1711,9 @@ mod tests {
                 let IpAddr::V4(ip) = to.ip() else { continue };
                 let p = self.servers[usize::from(ip.octets()[3]) - 1];
                 let Some(wrong_s) = p.wrong_s else { continue };
+                if t < self.silent_until || self.random() < self.loss {
+                    continue;
+                }
                 let (out, back, more) = p.path_s;
                 let (out, back) = (out + more * self.random(), back + more * self.random());
                 let s = anyway_ntp::time::Interval::from_seconds;
@@ -1893,16 +1920,32 @@ mod tests {
                 leap: Leap::None,
             });
         }
-        let natural_ppb = 5e4 * (2.0 * w.random() - 1.0);
+        let natural_ppb = 1e5 * (2.0 * w.random() - 1.0);
         let off_s = log(&mut w, 1e-4, 2.0);
         let shift_s = 1024.0 * w.random();
+        // Some paths are noisy, and some lose a lot.
+        if w.random() < 0.3 {
+            let more = log(&mut w, 0.0005, 0.02).abs();
+            servers
+                .iter_mut()
+                .for_each(|p: &mut Peer| p.path_s.2 += more);
+            // (Uneven by so much at the most, and nobody can see it.)
+            theirs += more / 2.0;
+        }
+        let loss = if w.random() < 0.3 {
+            0.6 * w.random()
+        } else {
+            0.0
+        };
+        let servo = if w.random() < 0.3 { "pi" } else { "kalman" };
         let mut w = World {
             rng: w.rng,
             natural_ppb,
-            ..World::shifted(off_s, servers.clone(), None, shift_s)
+            loss,
+            ..World::with_servo(off_s, servers.clone(), None, shift_s, servo)
         };
         let what = format!(
-            "seed {seed}: {n} servers, {false_ones} false, near {near}, {natural_ppb:.0} ppb"
+            "seed {seed}: {n} servers, {false_ones} false, near {near}, {natural_ppb:.0} ppb, {servo}, lost {loss:.2}"
         );
         let mut served = 0;
         let mut changes = String::new();
@@ -1929,7 +1972,7 @@ mod tests {
                         0 => None,
                         1 | 2 => Some(1e-5 * (2.0 * w.random() - 1.0)),
                         // Shown by two right servers, or not to be known.
-                        _ if shown => Some(log(&mut w, 1e-3, 5000.0)),
+                        _ if shown && t >= w.silent_until => Some(log(&mut w, 1e-3, 5000.0)),
                         _ => Some(0.0),
                     };
                     changes +=
@@ -1937,6 +1980,14 @@ mod tests {
                     *(if by_pulse { &mut w.pulse } else { &mut w.gnss }) = now;
                 }
                 changes += &format!(" ({there:?} answer)");
+            }
+            // The network goes down, also in the first minutes, while an
+            // offset is being steered out.
+            // (While both references are right: nobody could know otherwise.)
+            let right = [w.gnss, w.pulse].iter().flatten().all(|e| e.abs() < 1e-4);
+            if w.random() < if t < 600 { 1.0 / 300.0 } else { 1.0 / 2000.0 } && right {
+                w.silent_until = t + log(&mut w, 20.0, 4000.0).abs() as u32;
+                changes += &format!(" {t}:down-{}", w.silent_until);
             }
             w.second(t);
             if let Some(most) = w.stated_s() {
@@ -2011,6 +2062,50 @@ mod tests {
                         );
                     }
                     assert!(w.off_s().abs() < 0.002, "{what}: {} s", w.off_s());
+                }
+            }
+        }
+    }
+
+    /// The second review's points: in a gap the steering stops at the right
+    /// time and the clock then keeps the crystal's frequency, with either
+    /// servo and a crystal 80 ppm off; and when the answers are back the
+    /// polls are short again.
+    #[test]
+    fn in_a_gap_it_neither_runs_past_nor_drifts_away() {
+        for servo in ["kalman", "pi"] {
+            for natural_ppb in [80_000.0, -30_000.0] {
+                // After so many updates; an offset of 0.1 s takes some 200 s
+                // to steer out.
+                for (after, off_s) in [(2, 0.1), (3, -0.1), (5, 0.06), (20, 0.0), (40, 0.0)] {
+                    let what = format!("{servo}, {natural_ppb} ppb, {off_s} s, {after} updates");
+                    let mut w = World::with_servo(off_s, good(3, 0.001), None, 0.0, servo);
+                    w.natural_ppb = natural_ppb;
+                    while w.c.stats.updates < after {
+                        w.run_to(w.t + 1, &what);
+                    }
+                    let from = w.t;
+                    w.silent_until = from + 4900;
+                    w.run_to(from + 600, &what);
+                    let set_ppm = w.clock.frequency_ppb().unwrap() / 1e3;
+                    let past = -w.off_s() * f64::signum(off_s);
+                    // (Of that up to 80 ppm of a crystal not known yet.)
+                    assert!(set_ppm.abs() < 100.0, "{what}: still {set_ppm} ppm");
+                    assert!(past < 0.04, "{what}: {past} s past");
+                    let then = w.off_s();
+                    w.run_to(from + 4900, &what);
+                    let ppm = (w.off_s() - then) / 4300.0 * 1e6;
+                    let most = if after < 20 { 90.0 } else { 5.0 };
+                    assert!(ppm.abs() < most, "{what}: {ppm} ppm in the gap");
+                    // The first answer, and the polls after it.
+                    let updates = w.c.stats.updates;
+                    while w.c.stats.updates < updates + 2 {
+                        w.run_to(w.t + 1, &what);
+                    }
+                    let poll_s = w.c.poll_s;
+                    assert!(poll_s <= 64.0, "{what}: polls of {poll_s} s after the gap");
+                    w.run_to(w.t + 1600, &what);
+                    assert!(w.off_s().abs() < 0.005, "{what}: {} s", w.off_s());
                 }
             }
         }
