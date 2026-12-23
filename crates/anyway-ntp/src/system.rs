@@ -29,12 +29,12 @@ use std::net::IpAddr;
 
 use md5::{Digest, Md5};
 
+use crate::MAXSTRAT;
 pub use crate::leap::{civil_date, effective_leap, is_last_day_of_month};
 use crate::packet::{Leap, ReferenceId};
 use crate::select::{Candidate, NMIN, cluster, combine, select};
 use crate::source::MINDISP;
 use crate::time::Timestamp;
-use crate::{MAXSTRAT, PHI};
 
 /// The panic threshold PANICT, s (RFC 5905 section 11.2.3).
 pub const PANICT: f64 = 1000.0;
@@ -193,18 +193,17 @@ impl System {
         self.last_at_s = None;
     }
 
-    /// Runs the mitigation algorithms at `now_s` over `candidates`, with
-    /// `vars(id)` giving a candidate's variables. `allow_panic` lets an
+    /// Runs the mitigation algorithms over `candidates`, with `vars(id)`
+    /// giving a candidate's variables now. `allow_panic` lets an
     /// offset past PANICT through (a cold start the caller vouches for).
     pub fn update(
         &mut self,
         candidates: &[Candidate],
         vars: impl Fn(usize) -> PeerVars,
-        now_s: f64,
         allow_panic: bool,
     ) -> Result<Update, NoUpdate> {
         let min = self.cfg.min_candidates;
-        self.update_with(candidates, vars, now_s, allow_panic, true, min)
+        self.update_with(candidates, vars, allow_panic, true, min)
     }
 
     /// [`System::update`], with the rule that the system peer's sample be
@@ -215,7 +214,6 @@ impl System {
         &mut self,
         candidates: &[Candidate],
         vars: impl Fn(usize) -> PeerVars,
-        now_s: f64,
         allow_panic: bool,
         require_new: bool,
         min_candidates: usize,
@@ -326,9 +324,7 @@ mod tests {
             cand(3, 0.3),
         ];
         let mut s = System::default();
-        let u = s
-            .update(&c, |_| vars(10.0, Leap::None), 10.0, false)
-            .unwrap();
+        let u = s.update(&c, |_| vars(10.0, Leap::None), false).unwrap();
         assert_eq!(u.falsetickers, [3]);
         assert!((u.offset_s - 0.001).abs() < 0.0003, "{u:?}");
         assert_eq!(u.stratum, 2);
@@ -336,7 +332,7 @@ mod tests {
         assert!((u.root_delay_s - 0.002).abs() < 1e-12);
         // The same sample again: stale.
         assert_eq!(
-            s.update(&c, |_| vars(10.0, Leap::None), 11.0, false),
+            s.update(&c, |_| vars(10.0, Leap::None), false),
             Err(NoUpdate::Stale)
         );
     }
@@ -348,16 +344,16 @@ mod tests {
             ..SystemConfig::default()
         });
         assert_eq!(
-            s.update(&[cand(0, 0.0)], |_| vars(1.0, Leap::None), 1.0, false),
+            s.update(&[cand(0, 0.0)], |_| vars(1.0, Leap::None), false),
             Err(NoUpdate::TooFew(1))
         );
         let mut s = System::default();
         let far = [cand(0, 5000.0)];
         assert_eq!(
-            s.update(&far, |_| vars(1.0, Leap::None), 1.0, false),
+            s.update(&far, |_| vars(1.0, Leap::None), false),
             Err(NoUpdate::Panic(5000.0))
         );
-        assert!(s.update(&far, |_| vars(1.0, Leap::None), 1.0, true).is_ok());
+        assert!(s.update(&far, |_| vars(1.0, Leap::None), true).is_ok());
     }
 
     #[test]
@@ -368,7 +364,6 @@ mod tests {
             .update(
                 &c,
                 |id| vars(1.0, if id < 2 { Leap::Insert } else { Leap::None }),
-                1.0,
                 false,
             )
             .unwrap();

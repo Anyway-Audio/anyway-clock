@@ -1497,14 +1497,7 @@ impl Peers {
         let paced = self.paced();
         let before = self.system.clone();
         let mut system = std::mem::take(&mut self.system);
-        let r = system.update_with(
-            &cands,
-            |id| self.vars(id, now_s),
-            now_s,
-            true,
-            !newest_only,
-            min,
-        );
+        let r = system.update_with(&cands, |id| self.vars(id, now_s), true, !newest_only, min);
         self.system = system;
         let r = r.and_then(|mut u| {
             if let Some(c) = trusted {
