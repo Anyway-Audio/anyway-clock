@@ -2393,6 +2393,93 @@ mod tests {
         }
     }
 
+    /// A step of more than 1000 s needs servers that agree on the date, to
+    /// 125 ms, not on the millisecond. What it rests on is no more than
+    /// that: nothing is served by the update that stepped the clock, only by
+    /// new answers that pass the ordinary rules; and the error stated then,
+    /// and from then on, reaches every server that agreed.
+    #[test]
+    fn a_step_to_a_date_is_served_by_new_answers_and_states_the_spread() {
+        // How far each is off, and what it states of itself, s.
+        let near: [&[f64]; 6] = [
+            &[0.0, 0.004, 0.008],
+            &[0.0, 0.008, 0.016],
+            &[0.0, 0.060, 0.120],
+            &[0.0, 0.030, 0.060, 0.090],
+            &[-0.050, -0.045, 0.045, 0.050],
+            &[0.0, 0.050, 0.055, 0.110, 0.115],
+        ];
+        let mut sets: Vec<Vec<(f64, f64)>> =
+            near.map(|s| s.iter().map(|e| (*e, 0.0)).collect()).to_vec();
+        // The ones that know least are furthest off, and say so: what they
+        // all allow for is small, how far they are apart is not.
+        sets.push(vec![(0.0, 0.13), (0.06, 0.07), (0.12, 0.005)]);
+        sets.push(vec![(0.0, 0.2), (0.0, 0.2), (0.12, 0.005)]);
+        sets.push(vec![(0.12, 0.2), (0.12, 0.2), (0.0, 0.005), (0.0, 0.005)]);
+        for wrong in &sets {
+            for start_s in [-TEN_YEARS, -5000.0, 40_000.0] {
+                for servo in ["kalman", "pi"] {
+                    let what = format!("{wrong:?}, start {start_s} s, {servo}");
+                    let mut servers = good(wrong.len(), 0.001);
+                    for (p, e) in servers.iter_mut().zip(wrong) {
+                        (p.wrong_s, p.stated_s) = (Some(e.0), e.1);
+                    }
+                    let mut w = World::with_servo(start_s, servers, None, 300.0, servo);
+                    let (mut stepped_at, mut first) = (None, None);
+                    for t in 1..=1800 {
+                        w.second(t);
+                        if w.c.stats.steps > 0 && stepped_at.is_none() {
+                            stepped_at = Some(t);
+                        }
+                        let Some(stated) = w.stated_s() else { continue };
+                        let at_s = stepped_at.expect(&what);
+                        if first.is_none() {
+                            // By an update made after the step, of answers
+                            // asked for after it.
+                            let by_s = w.c.last.as_ref().unwrap().1 - 1000.0;
+                            assert!(by_s > f64::from(at_s), "{what}: served by the step");
+                            first = Some(t);
+                        }
+                        for (e, _) in wrong {
+                            let apart = (w.off_s() - e).abs();
+                            assert!(
+                                stated >= apart,
+                                "{what}: at {t} s {stated} s stated, {apart} s from one of them"
+                            );
+                        }
+                    }
+                    assert!(first.is_some(), "{what}: never served");
+                }
+            }
+        }
+        // Three that agree on nothing, or two that do: no step. Nor by three
+        // of seven or nine, though one or two more state so much that they
+        // pass the selection with them.
+        let of_7 = [0.0, 0.0, 0.0, 0.2, 9.0, 18.0, 27.0];
+        let of_9 = [0.0, 0.0, 0.0, 0.15, 0.15, 9.0, 18.0, 27.0, 36.0];
+        for wrong in [
+            &[0.0, 0.2, 0.4][..],
+            &[0.0, 3600.0, 7200.0],
+            &[0.0, 0.0],
+            &of_7,
+            &of_9,
+        ] {
+            let mut servers = good(wrong.len(), 0.001);
+            for (i, (p, e)) in servers.iter_mut().zip(wrong).enumerate() {
+                p.wrong_s = Some(*e);
+                p.stated_s = if wrong.len() > 3 && i <= wrong.len() / 2 {
+                    0.4
+                } else {
+                    0.0
+                };
+            }
+            let mut w = World::of(-TEN_YEARS, servers, None);
+            (1..=3600).for_each(|t| w.second(t));
+            assert_eq!(w.c.stats.steps, 0, "{wrong:?}");
+            assert!(w.stated_s().is_none(), "{wrong:?}");
+        }
+    }
+
     /// The servers split into two camps of the same size, one of them wrong
     /// by the same: nobody can say which. The clock states what that may
     /// make it wrong by, does not go beyond either camp, and is right again

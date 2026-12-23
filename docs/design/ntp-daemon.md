@@ -627,9 +627,14 @@ is done.
   counted over the servers that passed the selection and those within 125
   ms of them. Without one, every such server is in the error stated.
 - **A step of more than 1000 s needs a date they agree on**: three servers
-  at least, and most of them, within 125 ms of one another. The middle of
-  two dates is nobody's. And the middle decides nothing: once the servers
-  agree, the first step is still to come.
+  at least, and most of all whose answers are fit to use, within 125 ms of
+  one another. (Not most of those that passed the selection: a server that
+  states a lot of itself passes it far off.) The middle of two dates is
+  nobody's. The step itself serves nothing: new answers that pass the
+  ordinary rules do, and the error stated then reaches every server that
+  agreed (`a_step_to_a_date_is_served_by_new_answers_and_states_the_spread`).
+  And the middle decides nothing: once the servers agree, the first step is
+  still to come.
 - **A server whose own clock was set** shows it by an answer that cannot
   be true together with one kept. What it said before is forgotten, and a
   burst fills its filter; it would have counted for hours.

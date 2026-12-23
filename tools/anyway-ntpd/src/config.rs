@@ -62,6 +62,9 @@
 //!
 //! Without `phc` or `pps` its samples come over the control socket.
 //! `error_s` has no default: reading a clock does not show how right it is.
+//! It is taken at its word while no server answers: a slow drift of a card
+//! is not in the error stated then (2 ppm: up to 58 ms after 11 hours, in
+//! simulation).
 //! On TAI the leap-second table is needed, and one that has expired is not
 //! used: the clock then gives no time until there is a newer one.
 //!

@@ -1867,10 +1867,12 @@ impl Peers {
         Steer::By(sum / weights)
     }
 
-    /// Whether at least `least` servers, and most of those that passed the
-    /// selection, are within [`STEPT`] of one another: for a step so large
-    /// that it is the date they have to agree on, not the millisecond. The
-    /// middle of two dates is nobody's.
+    /// Whether at least `least` servers, and most of all whose answers are
+    /// fit to use, passed the selection and are within [`STEPT`] of one
+    /// another: for a step so large that it is the date they have to agree
+    /// on, not the millisecond. The middle of two dates is nobody's. (Most of
+    /// those that passed is not enough: some may pass, far off, by stating a
+    /// lot of themselves.)
     fn agree_on_date(&self, u: &Update, least: usize, now_s: f64) -> bool {
         let of = |id: &usize| match &self.entries.get(*id)?.as_ref()?.kind {
             Kind::Net(s) => s.said(now_s).map(|(o, _)| o),
@@ -1883,7 +1885,7 @@ impl Peers {
                 .count()
         };
         let most = said.iter().map(near).max().unwrap_or(0);
-        most >= least && 2 * most > u.truechimers.len()
+        most >= least && 2 * most > self.candidates.len()
     }
 
     /// The most that any that passed the selection allows the clock to be off, by its best

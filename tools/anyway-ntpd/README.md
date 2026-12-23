@@ -16,6 +16,14 @@ Keep `tzdata` up to date: it brings the leap-second table. Without a
 valid one a card's clock on TAI gives no time. The log and `tracking`
 (`leap_table_warning`) say so from 60 days before it expires.
 
+What the error it states does not cover: a card or receiver that drifts
+while no server answers. A drift it had seen before goes on counting, a
+new or slow one does not. In simulation a card drifting by 2 ppm, its
+servers silent from soon after, was up to 58 ms further off than stated
+after 11 hours. So keep two servers in reach beside a card whose own
+clock nothing disciplines; with no servers at all the card is trusted for
+what its `error_s` says.
+
 Nothing installs it yet: chrony still does the clock work on Anyway
 Clock.
 
