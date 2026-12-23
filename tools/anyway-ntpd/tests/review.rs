@@ -381,6 +381,7 @@ fn the_clock_is_taken_over_only_once_everything_is_bound() {
     });
     assert_eq!(r.err().unwrap().kind(), std::io::ErrorKind::AddrInUse);
     drop(theirs);
+    given_back(&addr);
     // Bound, and then the clock is refused: all is given back.
     let r = Daemon::bind_taking(&Config::parse(&text(&addr)).unwrap(), || {
         assert!(UdpSocket::bind(&addr).is_err(), "not bound yet");
@@ -389,7 +390,17 @@ fn the_clock_is_taken_over_only_once_everything_is_bound() {
     });
     assert!(r.is_err());
     assert!(!control.exists());
-    UdpSocket::bind(&addr).unwrap();
+    given_back(&addr);
+}
+
+/// `addr` can be bound again, soon: a program that a test beside this one
+/// starts holds a copy of every open socket between its fork and its exec.
+fn given_back(addr: &str) {
+    let t = Instant::now();
+    while let Err(e) = UdpSocket::bind(addr) {
+        assert!(t.elapsed() < Duration::from_secs(5), "{addr}: {e}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
