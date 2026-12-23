@@ -17,7 +17,7 @@ path = "src/main.rs"
 anyway-ntp = { path = "../../crates/anyway-ntp" }
 # The system-clock discipline shared with Anyway Stream (SysSync, the
 # Kalman servo, clock_adjtime), from Anyway Base.
-anyway-clock-discipline = "0.1.0-beta.10"
+anyway-clock-discipline = "0.1.0-beta.11"
 getrandom = "0.4.4"
 nix = { version = "0.32.0", features = ["fs", "net", "signal", "socket", "time", "uio"] }
 serde = { version = "1.0.230", features = ["derive"] }

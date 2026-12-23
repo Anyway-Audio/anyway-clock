@@ -25,9 +25,9 @@ dependencies = [
 
 [[package]]
 name = "anyway-clock-discipline"
-version = "0.1.0-beta.10"
+version = "0.1.0-beta.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b77cf02ae7c51c1bc91dc897d0f6ddfcdfe55eb3b5f789efa8d5d07c061a40ee"
+checksum = "43aca723cc37d38453ac65a3eb3db395cd439023a16a8aae89e8b2b1e4bc80a6"
 dependencies = [
  "anyway-ptp-servo",
  "libc",
@@ -62,9 +62,9 @@ dependencies = [
 
 [[package]]
 name = "anyway-ptp-servo"
-version = "0.1.0-beta.10"
+version = "0.1.0-beta.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7dc789a8144e594c204144ef944a9c49536fa9f26f241b4a09c2fe0a9cc6e268"
+checksum = "97219dbe8138039f27d8759199190c50e46499341052093126154c4f57091dff"
 
 [[package]]
 name = "anyway-stream-proto"
