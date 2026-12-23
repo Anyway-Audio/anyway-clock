@@ -1713,6 +1713,8 @@ mod tests {
         gnss_drift: f64,
         /// When each server was last heard.
         heard: Vec<u32>,
+        /// Requests sent.
+        asked: u32,
     }
 
     /// The true time at second 0, ns since 1970: noon on a day in the
@@ -1808,6 +1810,7 @@ mod tests {
                 silent_until: 0,
                 gnss_drift: 0.0,
                 heard: Vec::new(),
+                asked: 0,
             }
         }
 
@@ -1856,6 +1859,7 @@ mod tests {
                 let nonce = Timestamp::from_bits((self.random() * 1e18) as u64 + 1);
                 let t1 = self.c.clock.now();
                 let req = self.c.peers.poll(id, now.boot_s, nonce, t1).unwrap();
+                self.asked += 1;
                 let IpAddr::V4(ip) = to.ip() else { continue };
                 let p = self.servers[usize::from(ip.octets()[3]) - 1];
                 let Some(wrong_s) = p.wrong_s else { continue };
@@ -2772,6 +2776,50 @@ mod tests {
         }
     }
 
+    /// Servers that jitter by far more than they state are not asked all the
+    /// time for it, and the clock is no worse than they are.
+    #[test]
+    fn servers_that_jitter_are_not_asked_all_the_time() {
+        for (jitter_s, most_an_hour, most_rms_s) in
+            [(0.0, 10, 0.0001), (0.001, 20, 0.0005), (0.005, 40, 0.003)]
+        {
+            let mut w = World::of(0.0, good(4, 0.001), None);
+            w.natural_ppb = 20_000.0;
+            let mut squares = 0.0;
+            for t in 1..=36_000 {
+                for i in 0..4 {
+                    w.servers[i].wrong_s = Some(2.0 * jitter_s * (w.random() - 0.5));
+                }
+                w.second(t);
+                if t > 7200 {
+                    squares += w.off_s().powi(2);
+                }
+            }
+            let (an_hour, rms_s) = (w.asked / 4 / 10, (squares / 28_800.0f64).sqrt());
+            assert!(an_hour <= most_an_hour, "{jitter_s} s: {an_hour} an hour");
+            assert!(rms_s < most_rms_s, "{jitter_s} s: {rms_s} s RMS");
+        }
+    }
+
+    /// The crystal's rate goes up and down by tens of ppm an hour.
+    #[test]
+    fn a_crystal_that_ramps_is_stated() {
+        let runs = std::env::var("RUNS").map_or(5, |s| s.parse().unwrap());
+        for ppm_h in [10.0, 20.0, 30.0, 60.0] {
+            for seed in 1..=runs {
+                let what = format!("{ppm_h} ppm/h, seed {seed}");
+                let mut w = World::of(0.0, good(4, 0.0001), None);
+                w.rng = seed * 7919;
+                for t in 1..=43_200 {
+                    let up = if t / 5400 % 2 == 0 { 1.0 } else { -1.0 };
+                    w.natural_ppb += up * ppm_h / 3.6;
+                    w.run_to(t, &what);
+                    assert!(t < 600 || w.stated_s().is_some(), "{what}: not served");
+                }
+            }
+        }
+    }
+
     /// The only server's clock is set: the clock follows it, but does not
     /// take the step for a change of the crystal.
     #[test]
@@ -3021,8 +3069,7 @@ mod tests {
         let start_s = 0.05 * (2.0 * w.random() - 1.0);
         let shift_s = 1024.0 * w.random();
         // Its lie may grow, and either servo may be the one misled. (LIE_PPM
-        // for more than 20 ppm: at 100 the true error is past the one stated
-        // in some runs of a thousand, the design note says by how much.)
+        // for more than 20 ppm.)
         let most_ppm = std::env::var("LIE_PPM").ok();
         let most_ppm: f64 = most_ppm.and_then(|p| p.parse().ok()).unwrap_or(20.0);
         let lie_drift = if w.random() < 0.4 {

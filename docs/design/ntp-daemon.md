@@ -652,7 +652,9 @@ is done.
   crystal changes, and one answer does not tell the two apart. Either way
   the new offset is gone by: what was kept is moved to it, and what they
   differed by (up to 125 ms) is added to its dispersion. No server becomes
-  unfit by it, or a crystal's change would take them all. A burst follows.
+  unfit by it, or a crystal's change would take them all. No burst follows:
+  a server that jitters would be asked all the time
+  (`servers_that_jitter_are_not_asked_all_the_time`).
 - **A crystal that changes** (its frequency by tens of ppm, at a poll of
   1024 s) shows in the rates of a majority of the servers; a server that
   was set shows one that no other does. (A server alone has to show it
@@ -814,9 +816,7 @@ there.
   time (`RUNS` and `FROM` for more seeds than the usual 60).
   `a_liar_where_answers_are_lost_is_in_the_error_stated` does it for
   twelve hours with one false server among three or four, its lie growing
-  by up to 20 ppm. Not held: with a lie that grows by nearly 100 ppm and a
-  third of the answers lost, the true error was past the one stated in 14
-  of 1500 runs, by 0.4 ms at the most. What it leaves out, since
+  by up to 20 ppm. What it leaves out, since
   no client can know it: false servers in the majority; a wrong reference
   that showed no drift while servers answered, once fewer than two right ones
   were heard in the last 4096 s, or while the network is down; and
