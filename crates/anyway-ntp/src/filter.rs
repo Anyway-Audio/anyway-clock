@@ -150,6 +150,23 @@ impl ClockFilter {
         })
     }
 
+    /// Moves what is kept to a new sample that contradicts it
+    /// ([`Self::contradicted_by`]): the server's clock was set, or this one
+    /// ran off by more than PHI, and one answer does not show which. Either
+    /// way the new offset is the one to go by. What they differ by, up to
+    /// `most_s`, is added to the dispersion, so that the doubt lasts until
+    /// newer samples have taken their place; but the server stays fit to
+    /// use, or a clock that runs off would lose all of its servers at once,
+    /// again and again, and with them what would correct it.
+    pub fn move_to(&mut self, offset_s: f64, delay_s: f64, most_s: f64) {
+        for s in self.stages.iter_mut().filter(|s| s.valid) {
+            s.dispersion_s += (offset_s - s.offset_s).abs().min(most_s);
+            s.offset_s = offset_s;
+            // (Of the least delay is then the new one.)
+            s.delay_s = s.delay_s.max(delay_s);
+        }
+    }
+
     /// The stages, newest first.
     pub fn stages(&self) -> &[Stage; NSTAGE] {
         &self.stages

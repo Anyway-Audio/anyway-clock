@@ -2480,6 +2480,82 @@ mod tests {
         }
     }
 
+    /// The crystal's rate changes by tens of ppm at a poll of 1024 s: every
+    /// server's next answer contradicts what it said before. That is the
+    /// clock, not all of the servers: none may be lost by it, the servo may
+    /// not hold them for outliers, and the new rate has to be learnt.
+    #[test]
+    fn a_crystal_that_jumps_is_followed() {
+        let runs = std::env::var("RUNS").map_or(3, |s| s.parse().unwrap());
+        for (n, base_s) in [(4, 0.0001), (4, 0.002), (4, 0.01), (3, 0.002), (1, 0.002)] {
+            for ppm in [30.0, -60.0, 100.0] {
+                for seed in 1..=runs {
+                    let what = format!("{n} servers at {base_s} s, {ppm} ppm, seed {seed}");
+                    let mut w = World::of(0.0, good(n, base_s), None);
+                    w.rng = seed * 7919;
+                    w.run_to(10_000, &what);
+                    w.natural_ppb = ppm * 1e3;
+                    for t in 10_001..=30_000 {
+                        w.second(t);
+                        let (off, stated) = (w.off_s().abs(), w.stated_s());
+                        let stated = stated.unwrap_or_else(|| panic!("{what}: not served at {t}"));
+                        assert!(off < 0.2, "{what}: {off} s off at {t}");
+                        // (Until the servers are asked again nothing shows
+                        // more than PHI; at 30 ppm what was stated is enough.)
+                        if ppm == 30.0 || t > 15_000 {
+                            assert!(off <= stated, "{what}: {off} s off at {t}, {stated} stated");
+                        }
+                        if t > 15_000 {
+                            assert!(off < 0.005, "{what}: {off} s off at {t}");
+                        }
+                    }
+                    let crystal = w.c.discipline.crystal_ppb() + ppm * 1e3;
+                    assert!(crystal.abs() < 3000.0, "{what}: {crystal} ppb from it");
+                }
+            }
+        }
+    }
+
+    /// One server's clock jitters by far more than it states, and so
+    /// contradicts itself again and again; three are right.
+    #[test]
+    fn a_server_that_contradicts_itself_does_no_harm() {
+        let runs = std::env::var("RUNS").map_or(20, |s| s.parse().unwrap());
+        for base_s in [0.0001, 0.001] {
+            for seed in 1..=runs {
+                let what = format!("paths of {base_s} s, seed {seed}");
+                let mut w = World::of(0.0, good(4, base_s), None);
+                (w.rng, w.natural_ppb) = (seed * 7919, 20_000.0);
+                for t in 1..=20_000 {
+                    w.servers[3].wrong_s = Some((w.random() - 0.5) * 0.01);
+                    w.run_to(t, &what);
+                    if t > 3000 {
+                        assert!(w.stated_s().is_some(), "{what}: not served at {t}");
+                        assert!(w.off_s().abs() < 0.005, "{what}: {} s at {t}", w.off_s());
+                    }
+                }
+            }
+        }
+    }
+
+    /// The only server's clock is set: the clock follows it, but does not
+    /// take the step for a change of the crystal.
+    #[test]
+    fn a_lone_server_that_is_set_does_not_change_the_crystal() {
+        for by_s in [0.02, -0.05, 0.1] {
+            let mut w = World::of(0.0, good(1, 0.001), None);
+            w.natural_ppb = 20_000.0;
+            (1..=10_000).for_each(|t| w.second(t));
+            w.servers[0].wrong_s = Some(by_s);
+            for t in 10_001..=20_000 {
+                w.second(t);
+                let crystal = w.c.discipline.crystal_ppb() + 20_000.0;
+                assert!(crystal.abs() < 3000.0, "{by_s} s: {crystal} ppb at {t}");
+            }
+            assert!((w.off_s() - by_s).abs() < 0.002, "{by_s}: {} s", w.off_s());
+        }
+    }
+
     /// The servers split into two camps of the same size, one of them wrong
     /// by the same: nobody can say which. The clock states what that may
     /// make it wrong by, does not go beyond either camp, and is right again

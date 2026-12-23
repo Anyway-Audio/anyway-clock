@@ -520,6 +520,24 @@ impl Discipline {
             clock.set_frequency_ppb(ppb)?;
             applied.freq_ppb = ppb;
         }
+        // Nowhere, though all that agree say the clock is off: held for an
+        // outlier, when it is the crystal that changed. The servo would hold
+        // some eight of them, hours at long polls. So it starts afresh with
+        // this one, and the next, soon, are steered by.
+        let by_ppb = applied.freq_ppb - self.crystal.ppb;
+        let held = by_ppb * offset_s * self.sync.interval_s() < 0.1 * offset_s * offset_s * 1e9;
+        if sure && clear && held && applied.step_ns.is_none() && self.decided && !after_gap {
+            let ppb = self.crystal.ppb;
+            self.begin(ppb, false);
+            self.sync.set_noise(update.jitter_s * 1e9);
+            for a in self.sync.reading(reading) {
+                if let Action::SetFrequency(f) = a {
+                    clock.set_frequency_ppb(f)?;
+                    applied.freq_ppb = f;
+                }
+            }
+            applied.after_gap = true;
+        }
         let by_ppb = applied.freq_ppb - self.crystal.ppb;
         // Away from what the reading says, or past it before the next one.
         let towards_ppb = if by_ppb * offset_s > 0.0 {
@@ -735,6 +753,12 @@ impl Discipline {
             _ => anyway_ntp::PHI + self.unsure_rate(),
         };
         by_servo.max(anyway_ntp::PHI)
+    }
+
+    /// The adjustment its crystal needs, as far as the sources showed, ppb.
+    #[cfg(test)]
+    pub(crate) fn crystal_ppb(&self) -> f64 {
+        self.crystal.ppb
     }
 
     /// The window the last readings have to be within for "locked", s.

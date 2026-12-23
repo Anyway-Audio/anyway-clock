@@ -33,6 +33,7 @@ use crate::client::{Reject, Request, Response};
 use crate::filter::{ClockFilter, Estimate};
 use crate::packet::{Leap, Packet, ReferenceId};
 use crate::select::Candidate;
+use crate::system::STEPT;
 use crate::time::{Timestamp, log2_seconds};
 use crate::{MAXDISP, MAXPOLL, MAXSTRAT, MINPOLL, PHI};
 
@@ -164,7 +165,8 @@ pub struct SourceStats {
     pub refused: u64,
     /// RATE kisses.
     pub rate_kisses: u64,
-    /// Times its own clock was seen to have been set.
+    /// Times an answer contradicted those before: its clock was set, or this
+    /// one ran off.
     pub set: u64,
 }
 
@@ -375,8 +377,9 @@ impl Source {
     fn good(&mut self, r: &Response, now_s: f64) -> Received {
         self.stats.good += 1;
         self.reach |= 1;
-        // Its clock was set since it was last asked: what it said before says
-        // nothing now, and would for hours at long polls.
+        // Its clock was set since it was last asked, or this one ran off: what
+        // it said before is not to outweigh this, as it would for hours at
+        // long polls.
         let m = r.measurement;
         let its_s = r.root_delay_s / 2.0 + r.root_dispersion_s;
         let within_s = m.delay_s / 2.0 + m.dispersion_s;
@@ -384,7 +387,7 @@ impl Source {
             .filter
             .contradicted_by(m.offset_s, within_s, its_s, now_s);
         if set {
-            self.filter.clear();
+            self.filter.move_to(m.offset_s, m.delay_s, STEPT);
             self.stats.set += 1;
         }
         // It answers again after all: a burst fills its filter, which is

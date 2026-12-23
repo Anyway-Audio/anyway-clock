@@ -687,12 +687,8 @@ impl Peers {
         self.now_s = self.now_s.max(now_s);
         if matches!(r, Received::Sample(_)) {
             self.fresh = true;
-            if set && let Some(Some(e)) = self.entries.get_mut(id) {
-                // Not a rate of the crystal's.
-                (e.watch, e.rate) = (Watch::default(), None);
-            }
             self.weigh(id, now_s);
-            self.watch(id, now_s);
+            self.watch(id, now_s, set);
         }
         if matches!(r, Received::Stopped(_)) {
             self.drop_pool_member(id, now_s);
@@ -700,8 +696,11 @@ impl Peers {
         r
     }
 
-    /// The newest sample of `id` says something of the crystal's rate.
-    fn watch(&mut self, id: usize, now_s: f64) {
+    /// The newest sample of `id` says something of the crystal's rate. If it
+    /// contradicts the ones before (`set`), either the server's clock was
+    /// set or the crystal changed. The other servers tell which; a server
+    /// alone shows a crystal's rate twice, and a step once.
+    fn watch(&mut self, id: usize, now_s: f64, set: bool) {
         let adjusted_s = self.adjusted_s;
         let Some(Some(e)) = self.entries.get_mut(id) else {
             return;
@@ -738,8 +737,12 @@ impl Peers {
             .watch
             .sample(n.offset_s, noise_s, n.delay_s, adjusted_s, now_s);
         if let Some(rate) = rate {
-            e.rate = Some(rate);
-            if of_net && !self.rate_agreed(id) {
+            let before = e.rate.replace(rate);
+            let again = before.is_some_and(|b| {
+                (b.needed - rate.needed).abs() <= 3.0 * b.std.hypot(rate.std) + 3e-6
+            });
+            let alone = self.servers_with_a_rate() < 2;
+            if of_net && (!self.rate_agreed(id) || (set && alone && !again)) {
                 return;
             }
             let to = if of_net {
@@ -749,6 +752,11 @@ impl Peers {
             };
             to.push(rate);
         }
+    }
+
+    fn servers_with_a_rate(&self) -> usize {
+        let of = |e: &&Entry| matches!(e.kind, Kind::Net(_)) && e.rate.is_some();
+        self.entries.iter().flatten().filter(of).count()
     }
 
     /// Whether server `id`'s rate is one of a majority of the servers' that
@@ -1034,7 +1042,7 @@ impl Peers {
         {
             (e.watch, e.rate) = (Watch::default(), None);
         }
-        self.watch(id, now_s);
+        self.watch(id, now_s, false);
         if gone {
             // They have said where the clock was, and that has been kept up
             // with it: enough for a first look.

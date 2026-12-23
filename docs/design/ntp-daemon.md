@@ -639,8 +639,22 @@ is done.
   the middle decides nothing: once the servers agree, the first step is
   still to come.
 - **A server whose own clock was set** shows it by an answer that cannot
-  be true together with one kept. What it said before is forgotten, and a
-  burst fills its filter; it would have counted for hours.
+  be true together with one kept. So does every server when this clock's
+  crystal changes, and one answer does not tell the two apart. Either way
+  the new offset is gone by: what was kept is moved to it, and what they
+  differed by (up to 125 ms) is added to its dispersion. No server becomes
+  unfit by it, or a crystal's change would take them all. A burst follows.
+- **A crystal that changes** (its frequency by tens of ppm, at a poll of
+  1024 s) shows in the rates of a majority of the servers; a server that
+  was set shows one that no other does. (A server alone has to show it
+  twice.) The servo holds such offsets for outliers, some eight of them:
+  if all of the interval agreed on is on one side of zero and the servo
+  does not act on it, it starts afresh, and the servers are asked soon. In
+  simulation, for a change of 30 to 100 ppm: within 5 ms again in 5000 s,
+  mostly far sooner, and never unserved. Until the first answers after it,
+  nothing shows it: the clock leaves by more than the 15 ppm allowed for,
+  and may be off by more than stated: up to 1024 s at 60 to 100 ppm.
+  (`a_crystal_that_jumps_is_followed`)
 - **The clock gets set, and soon.** `the_clock_gets_set_and_soon` holds
   this over random mishaps, from an error of a millisecond to ten years:
   a start, a clock set wrong or woken wrong, gaps, a card that goes, comes
