@@ -1945,7 +1945,88 @@ mod tests {
                 assert!(w.off_s().abs() < 0.001, "at {t} s: {} s", w.off_s());
             }
             assert!(most < 0.05, "silent {silent}: {most} s stated");
-            assert!(w.stated_s().unwrap() < 0.02, "silent {silent}");
+            let stated = w.stated_s().unwrap();
+            assert!(stated < 0.05, "silent {silent}: {stated} s at the end");
+        }
+    }
+
+    /// A clock set wrong, and one wrong at the start, is stepped right with a
+    /// card too: alone, with servers, and when it comes after them.
+    #[test]
+    fn a_clock_wrong_beside_a_card_is_stepped_right() {
+        for n in [0, 4] {
+            for wrong_s in [3.0, -40.0, 5000.0] {
+                let what = format!("{n} servers, set {wrong_s} s wrong");
+                let mut w = World::of(0.05, good(n, 0.001), Some(0.0));
+                (1..=2000).for_each(|t| w.second(t));
+                w.clock.0.lock().unwrap().0 += (wrong_s * 1e9) as i128;
+                w.c.clock_broke(at(2000.0).boot_s).unwrap();
+                (2001..=2200).for_each(|t| w.second(t));
+                assert!(w.off_s().abs() < 0.01, "{what}: {} s", w.off_s());
+                assert!(w.stated_s().is_some(), "{what}");
+            }
+        }
+        for from in [5, 17, 40, 100] {
+            let what = format!("a card from {from} s on");
+            let mut w = World::of(40.0, good(4, 0.001), None);
+            (1..=from).for_each(|t| w.second(t));
+            w.gnss = Some(0.0);
+            (from + 1..=300).for_each(|t| w.second(t));
+            assert!(w.off_s().abs() < 0.01, "{what}: {} s", w.off_s());
+        }
+    }
+
+    /// Servers that differ by more than they allow for do not leave the
+    /// clock where it is: it goes to the middle, and states how far off that
+    /// may be.
+    #[test]
+    fn servers_that_differ_still_set_the_clock() {
+        let apart: [&[f64]; 5] = [
+            &[0.0, 0.002],
+            &[0.0, 0.005],
+            &[0.0, 0.010],
+            &[0.0, 0.020],
+            &[0.0, 0.008, 0.016],
+        ];
+        for wrong in apart {
+            for off_s in [3.0, -40.0, 0.05] {
+                let what = format!("{wrong:?}, {off_s} s off");
+                let mut servers = good(wrong.len(), 0.001);
+                for (p, e) in servers.iter_mut().zip(wrong) {
+                    p.wrong_s = Some(*e);
+                }
+                let mut w = World::of(off_s, servers, None);
+                (1..=3600).for_each(|t| w.second(t));
+                let (least, most) = (-0.002, wrong[wrong.len() - 1] + 0.002);
+                let off = w.off_s();
+                assert!((least..=most).contains(&off), "{what}: {off} s");
+                let stated = w.stated_s().expect(&what);
+                assert!(stated >= off.abs(), "{what}: {off} s, {stated} s stated");
+            }
+        }
+    }
+
+    /// A card that was seen to drift while the servers answered goes on
+    /// being suspected of it when they fall silent.
+    #[test]
+    fn a_drift_that_was_seen_is_not_forgotten_when_the_servers_fall_silent() {
+        for ppm in [10.0, 50.0, -30.0] {
+            let mut w = World::of(0.0, good(4, 0.001), Some(0.0));
+            (1..=7200).for_each(|t| w.second(t));
+            w.gnss_drift = ppm * 1e-6;
+            // Seen by two rounds or so.
+            (7201..=9300).for_each(|t| w.second(t));
+            w.silent_until = u32::MAX;
+            for t in 9301..=9300 + 20_000 {
+                w.second(t);
+                if let Some(stated) = w.stated_s() {
+                    let off = w.off_s().abs();
+                    assert!(
+                        off <= stated,
+                        "{ppm} ppm, at {t} s: {off} s, {stated} s stated"
+                    );
+                }
+            }
         }
     }
 
@@ -2312,6 +2393,137 @@ mod tests {
         }
     }
 
+    /// By when the clock is right, s after the last thing that happened to
+    /// it or its sources: [`random_mishaps`].
+    const RIGHT_AFTER_S: u32 = 600;
+    /// And after an outage, in which nobody can say when the servers are
+    /// back before they are asked: by up to the longest poll later.
+    const RIGHT_AFTER_OUTAGE_S: u32 = 1024 + RIGHT_AFTER_S;
+
+    /// The other half of the promise: the clock does get set. From any error
+    /// at the start, up to years, and after gaps, wakes, someone else's
+    /// settings, a card that comes, goes or comes late, and servers that go
+    /// and come back: [`RIGHT_AFTER_S`] after the last of it
+    /// ([`RIGHT_AFTER_OUTAGE_S`] after an outage), if a right
+    /// reference is there or most of the servers that answer are right, the
+    /// clock is within the error it states, that is small, and it is served.
+    fn random_mishaps(seed: u64) -> Result<(), String> {
+        let mut w = World::of(0.0, Vec::new(), None);
+        w.rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let log = |w: &mut World, low: f64, high: f64| {
+            let sign = if w.random() < 0.5 { -1.0 } else { 1.0 };
+            sign * low * (high / low).powf(w.random())
+        };
+        // Three right ones at least, or a card: fewer may not set the clock
+        // by more than 1000 s.
+        let n = (w.random() * 6.0) as usize;
+        let false_ones = if n >= 5 && w.random() < 0.4 { 1 } else { 0 };
+        let base_s = 0.0002 * 100.0f64.powf(w.random());
+        let mut servers = good(n, base_s);
+        for (i, p) in servers.iter_mut().enumerate() {
+            // They differ by what they state, or a little more.
+            p.wrong_s = Some(0.0012 * (2.0 * w.random() - 1.0));
+            if i < false_ones {
+                p.wrong_s = Some(log(&mut w, 0.05, 5000.0));
+            }
+        }
+        let card_too = n < 3 || w.random() < 0.6;
+        // It comes with the servers, or late.
+        let card_at = if w.random() < 0.5 {
+            0
+        } else {
+            (w.random() * 200.0) as u32
+        };
+        let (enough, start_s) = (n >= 3, log(&mut w, 1e-3, TEN_YEARS));
+        let servo = if w.random() < 0.3 { "pi" } else { "kalman" };
+        let (natural_ppb, shift_s) = (1e5 * (2.0 * w.random() - 1.0), 1024.0 * w.random());
+        let mut w = World {
+            rng: w.rng,
+            natural_ppb,
+            ..World::with_servo(start_s, servers, None, shift_s, servo)
+        };
+        let mut what = format!(
+            "seed {seed}: {n} servers, {false_ones} false, paths {:.1} ms, {servo}, {natural_ppb:.0} ppb, card {card_too} at {card_at} s, start {start_s:.3} s;",
+            base_s * 1e3
+        );
+        let (mut card, mut t, mut may_take_s) = (false, 0, RIGHT_AFTER_S);
+        for _ in 0..8 {
+            // Nothing happens for as long as it may take, and a while.
+            let last = t;
+            let until = last + may_take_s + (w.random() * 4000.0) as u32;
+            while t < until {
+                t += 1;
+                if card_too && !card && last == 0 && t >= card_at {
+                    (w.gnss, card) = (Some(0.0), true);
+                }
+                w.second(t);
+                if t < last + may_take_s || (last == 0 && card_too && t < card_at + may_take_s) {
+                    continue;
+                }
+                let off = w.off_s();
+                match w.stated_s() {
+                    None => return Err(format!("{what} at {t} s: not served, {off:.3} s off")),
+                    Some(most) if off.abs() > most + base_s || most > 0.25 => {
+                        return Err(format!(
+                            "{what} at {t} s: {:.2} ms off, {:.2} ms stated",
+                            off * 1e3,
+                            most * 1e3
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            may_take_s = RIGHT_AFTER_S;
+            match (w.random() * 5.0) as u32 {
+                // Someone sets the clock, or the machine wakes with it wrong.
+                0 | 1 => {
+                    let by_s = log(&mut w, 1e-3, 1e8);
+                    what += &format!(" {t}: set {by_s:.3} s wrong;");
+                    w.clock.0.lock().unwrap().0 += (by_s * 1e9) as i128;
+                    if w.c.clock_broke(at(f64::from(t)).boot_s).is_err() {
+                        return Err(format!("{what} not restarted"));
+                    }
+                }
+                // The card goes, if the servers are enough, or comes back.
+                2 if enough && card_too => {
+                    card = !card;
+                    what += &format!(" {t}: card {card};");
+                    w.gnss = card.then_some(0.0);
+                }
+                // The network is down for a while.
+                _ => {
+                    let for_s = log(&mut w, 20.0, 6000.0).abs() as u32;
+                    what += &format!(" {t}: down for {for_s} s;");
+                    w.silent_until = t + for_s;
+                    may_take_s = RIGHT_AFTER_OUTAGE_S;
+                    while t < w.silent_until {
+                        t += 1;
+                        w.second(t);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_clock_gets_set_and_soon() {
+        let of = |name: &str, or: u64| {
+            let given = std::env::var(name).ok();
+            given.and_then(|n| n.parse().ok()).unwrap_or(or)
+        };
+        let (n, from) = (of("RUNS", 40), of("FROM", 1));
+        let bad: Vec<String> = (from..from + n)
+            .filter_map(|seed| random_mishaps(seed).err())
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "{} of {n}:\n{}",
+            bad.len(),
+            bad[..bad.len().min(12)].join("\n")
+        );
+    }
+
     /// Twelve hours of a few servers, one of which lies, where answers are
     /// lost: the liar is often the only one with enough of them. What the
     /// true error was past the error stated by, at the most, s.
@@ -2328,23 +2540,38 @@ mod tests {
         let natural_ppb = 5e4 * (2.0 * w.random() - 1.0);
         let start_s = 0.05 * (2.0 * w.random() - 1.0);
         let shift_s = 1024.0 * w.random();
+        // Its lie may grow, and either servo may be the one misled. (LIE_PPM
+        // for more than 20 ppm: at 100 the true error is past the one stated
+        // in some runs of a thousand, the design note says by how much.)
+        let most_ppm = std::env::var("LIE_PPM").ok();
+        let most_ppm: f64 = most_ppm.and_then(|p| p.parse().ok()).unwrap_or(20.0);
+        let lie_drift = if w.random() < 0.4 {
+            most_ppm * 1e-6 * (2.0 * w.random() - 1.0)
+        } else {
+            0.0
+        };
+        let servo = if w.random() < 0.3 { "pi" } else { "kalman" };
         let mut w = World {
             rng: w.rng,
             natural_ppb,
             loss,
-            ..World::shifted(start_s, servers, None, shift_s)
+            ..World::with_servo(start_s, servers, None, shift_s, servo)
         };
         // The unevenness of the paths, which is in every right answer.
         let theirs = base_s / 10.0;
         for t in 1..=43_200 {
+            if let Some(e) = &mut w.servers[liar].wrong_s {
+                *e += lie_drift;
+            }
             w.second(t);
             if let Some(most) = w.stated_s() {
                 let off = w.off_s().abs();
                 if off > most + theirs {
                     return Err(format!(
-                        "seed {seed}: {right} right, number {liar} {:.1} ms wrong, paths {:.1} ms, lost {loss:.2}, {natural_ppb:.0} ppb: at {t} s {:.2} ms off, {:.2} ms stated",
+                        "seed {seed}: {right} right, number {liar} {:.1} ms wrong, paths {:.1} ms, lie grows {:.0} ppm, {servo}, lost {loss:.2}, {natural_ppb:.0} ppb: at {t} s {:.2} ms off, {:.2} ms stated",
                         lie_s * 1e3,
                         base_s * 1e3,
+                        lie_drift * 1e6,
                         off * 1e3,
                         most * 1e3
                     ));

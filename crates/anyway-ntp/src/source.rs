@@ -41,6 +41,9 @@ use crate::{MAXDISP, MAXPOLL, MAXSTRAT, MINPOLL, PHI};
 pub const UNREACH: u32 = 24;
 /// Requests in a burst (RFC 5905 Figure 29, BCOUNT).
 pub const BCOUNT: u8 = 8;
+/// Polls without an answer after which a dummy goes into the filter
+/// (section 13.2).
+const DUMMY_POLLS: u32 = 3;
 /// Requests when it is asked out of turn ([`Source::ask_now`]).
 const ASK_COUNT: u8 = 4;
 /// Seconds between the requests of a burst (section 13.2).
@@ -361,21 +364,23 @@ impl Source {
     fn good(&mut self, r: &Response, now_s: f64) -> Received {
         self.stats.good += 1;
         self.reach |= 1;
+        // It answers again after all: a burst fills its filter, which is
+        // empty, or has dummies in it since the third poll without an
+        // answer, and would take hours at long polls.
+        let missed = self.silent > DUMMY_POLLS || (self.unreach > 0 && self.filter.valid() == 0);
+        if self.cfg.iburst
+            && missed
+            && self.rate_floor == i8::MIN
+            && self.burst_left == 0
+            && now_s - self.burst_s >= BURST_REST_S
+        {
+            self.burst_left = BCOUNT - 1;
+            self.burst_s = now_s;
+            self.next_s = now_s + BURST_SPACING_S;
+        }
         self.silent = 0;
         if self.unreach > 0 {
             self.unreach = 0;
-            // It answers again after all: a burst fills its empty filter,
-            // which would take hours at long polls.
-            if self.cfg.iburst
-                && self.rate_floor == i8::MIN
-                && self.burst_left == 0
-                && self.filter.valid() == 0
-                && now_s - self.burst_s >= BURST_REST_S
-            {
-                self.burst_left = BCOUNT - 1;
-                self.burst_s = now_s;
-                self.next_s = now_s + BURST_SPACING_S;
-            }
             // Back to the configured range after a back-off.
             self.poll = self
                 .poll
@@ -541,11 +546,6 @@ impl Source {
         self.asked_s > since_s
             && self.asked_in_full(now_s)
             && self.newest().is_none_or(|n| n.at_s <= since_s)
-    }
-
-    /// How many answers its filter holds.
-    pub fn answers(&self) -> usize {
-        self.filter.valid()
     }
 
     /// The reach register.

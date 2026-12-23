@@ -613,6 +613,22 @@ is done.
 - **Nothing spins**: a request that cannot be sent waits for the next
   poll, clocks that cannot be read are tried once a second, and one
   request's socket is read 16 datagrams a pass, 64 in all.
+- **Servers that differ still set the clock.** When no majority of them
+  agrees, section 11.2.1 gives no update, and the clock stays where it is:
+  two servers 10 ms apart left one 40 s wrong for good. Now they are
+  allowed for by as much more as they differ, and the clock goes to their
+  middle, if they differ by less than the step threshold (125 ms) or if
+  the clock is off by more than three times what they differ by. The error
+  stated reaches to the farthest of them. If they are farther apart than
+  that and the clock is among them, it is left, as by the RFC.
+- **The clock gets set, and soon.** `the_clock_gets_set_and_soon` holds
+  this over random mishaps, from an error of a millisecond to ten years:
+  a start, a clock set wrong or woken wrong, gaps, a card that goes, comes
+  back or comes late, one false server among five. 10 minutes after the
+  last of them the clock is within the error stated and served, if a right
+  card is there or at least three servers of which most are right; after
+  an outage in 27 minutes, as a server may not be asked for 1024 s. (With
+  fewer servers and no card, not by more than 1000 s.)
 - **A minority does not steer.** Where answers are lost, a false server
   can be the only one with enough of them to be used, or the only one to
   answer in a round. In a round the others vote by the best answer kept of
@@ -707,7 +723,8 @@ there.
   the difference, and what is not known of it, is counted from the
   servers' last word on. When fewer than two servers have spoken in 4096 s
   that ends, and the reference is trusted alone, as with no servers: their
-  silence does not stop a right receiver.
+  silence does not stop a right receiver. A drift that had been seen goes
+  on counting then, for as long as they are silent.
 - **What this costs**, simulated, in the error a right receiver states, of
   which 5.0 ms is the RFC's MINDISP: 5.0 ms with no servers. With servers
   at their longest poll, 1024 s, on average (and at the most): 7.2 (10) ms
@@ -725,10 +742,13 @@ there.
   network down for up to 4000 s, and references that drift, on made-up
   time (`RUNS` and `FROM` for more seeds than the usual 60).
   `a_liar_where_answers_are_lost_is_in_the_error_stated` does it for
-  twelve hours with one false server among three or four. What it leaves out, since
+  twelve hours with one false server among three or four, its lie growing
+  by up to 20 ppm. Not held: with a lie that grows by nearly 100 ppm and a
+  third of the answers lost, the true error was past the one stated in 6
+  of 5000 runs, by 0.1 ms at the most. What it leaves out, since
   no client can know it: false servers in the majority; a wrong reference
-  with fewer than two right servers heard in the last 4096 s, or while the
-  network is down; and servers' own errors under 0.1 s and the unevenness of their
+  that showed no drift while servers answered, once fewer than two right ones
+  were heard in the last 4096 s, or while the network is down; and servers' own errors under 0.1 s and the unevenness of their
   paths, which are allowed for on top.
 - **The right to the devices** is not in `anyway-ntpd.service`, which hides
   them all. `anyway-ntpd-refclock.conf` allows the two kinds, to read, and

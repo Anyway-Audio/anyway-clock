@@ -354,6 +354,8 @@ pub struct Discipline {
     /// Whether the servo has made its first decision, to step or not.
     decided: bool,
     crystal: Crystal,
+    /// The same by the servers alone, never by a reference clock.
+    by_servers: Crystal,
     leap: Leap,
 }
 
@@ -379,6 +381,7 @@ impl Discipline {
             since_s: 0.0,
             decided: false,
             crystal: Crystal::new(freq_ppb),
+            by_servers: Crystal::new(freq_ppb),
         }
     }
 
@@ -497,14 +500,18 @@ impl Discipline {
             && (applied.step_ns.is_some() || (clear && by_ppb * offset_s < 0.0))
         {
             let ppb = self.crystal.ppb;
-            self.begin(ppb, false);
+            self.begin(ppb, !self.decided);
             clock.set_frequency_ppb(ppb)?;
             applied.freq_ppb = ppb;
         }
         let by_ppb = applied.freq_ppb - self.crystal.ppb;
-        if by_ppb * offset_s < 0.0 {
-            self.astray_ppb = (by_ppb.abs() - self.crystal.give_ppb()).max(0.0);
-        }
+        // Away from what the reading says, or past it before the next one.
+        let towards_ppb = if by_ppb * offset_s > 0.0 {
+            offset_s.abs() * 1e9 / self.sync.interval_s()
+        } else {
+            0.0
+        };
+        self.astray_ppb = (by_ppb.abs() - towards_ppb - self.crystal.give_ppb()).max(0.0);
         if applied.step_ns.is_some() {
             self.to_go_s = None;
         }
@@ -522,7 +529,8 @@ impl Discipline {
     /// which it would take for a drift of the clock.
     pub fn hand_over(&mut self, clock: &mut dyn SteeredClock) -> io::Result<()> {
         let ppb = self.best_ppb();
-        self.begin(ppb, false);
+        // (If it has not decided yet whether to step, that is still to come.)
+        self.begin(ppb, !self.decided);
         clock.set_frequency_ppb(ppb)
     }
 
@@ -627,6 +635,7 @@ impl Discipline {
     ) -> io::Result<()> {
         self.since_s += for_s;
         self.crystal.aged(for_s);
+        self.by_servers.aged(for_s);
         let Some(to_go_s) = self.to_go_s else {
             return Ok(());
         };
@@ -656,7 +665,10 @@ impl Discipline {
         if !servers.is_empty() {
             self.crystal.since_s = 0.0;
         }
-        servers.into_iter().for_each(|r| self.crystal.shown(r));
+        for r in servers {
+            self.crystal.shown(r);
+            self.by_servers.shown(r);
+        }
         if self.crystal.since_s > Crystal::SERVERS_FOR_S {
             // (With servers about, what it shows may be its own drift.)
             let least = if self.crystal.since_s.is_finite() {
@@ -678,8 +690,9 @@ impl Discipline {
             by_s: by * for_s,
             within_s: self.unsure_rate() * for_s,
             adjusted_s: clock.frequency_ppb()? * 1e-9 * for_s,
-            needed: self.crystal.ppb * 1e-9,
-            give: self.crystal.give_ppb() * 1e-9,
+            for_s,
+            needed: self.by_servers.ppb * 1e-9,
+            give: self.by_servers.give_ppb() * 1e-9,
         })
     }
 

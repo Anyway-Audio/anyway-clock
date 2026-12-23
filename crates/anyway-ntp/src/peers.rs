@@ -47,7 +47,9 @@ use crate::rate::{Rate, Watch};
 use crate::refclock::{PPS_LOCK_S, Refclock, RefclockConfig, RefclockKind, STALE_INTERVALS};
 use crate::select::{Candidate, NMIN, cluster, combine, overlap, select};
 use crate::source::{ANSWER_WAIT_S, MAXDIST, Received, Source, SourceConfig, SourceState, Unfit};
-use crate::system::{NoUpdate, PANICT, PeerVars, System, SystemConfig, Update, reference_id_of};
+use crate::system::{
+    NoUpdate, PANICT, PeerVars, STEPT, System, SystemConfig, Update, reference_id_of,
+};
 use crate::time::Timestamp;
 
 /// An offset within this many system jitters is steady.
@@ -91,13 +93,31 @@ const MOST_SLEW: f64 = 6e-4;
 /// More than a crystal drifts whose steering is accounted for
 /// ([`Peers::slewed`]), s/s.
 const MOST_DRIFT: f64 = 1e-4;
-/// A filter with fewer samples than this is past MAXDIST by the missing
-/// ones, or soon will be: with four of the eight they make 0.94 s (section
-/// 10, note (c)).
-const FEW: usize = 5;
+/// See [`allow_for_differences`].
+const FAR: f64 = 3.0;
 /// Servers that have not answered for so long have nothing more to say of a
 /// reference clock's drift, s: four of the longest polls.
 const SILENT_S: f64 = 4096.0;
+
+/// Servers of which no majority agrees say nothing by the RFC (section
+/// 11.2.1), and the clock stays where it is. That is right while it is among
+/// them, or they are far apart; but not when it is off by much more than
+/// they differ by ([`FAR`] times), nor when they differ by less than the
+/// step threshold, so that going to their middle can do no more harm than
+/// that: then each is allowed for by as much more as they differ, which is
+/// in the error stated.
+fn allow_for_differences(cands: &mut [Candidate]) {
+    let offsets = || cands.iter().map(|c| c.offset_s);
+    let least_s = offsets().fold(f64::INFINITY, f64::min);
+    let most_s = offsets().fold(f64::NEG_INFINITY, f64::max);
+    let apart_s = most_s - least_s;
+    let off_s = if least_s > 0.0 { least_s } else { -most_s };
+    if cands.len() > 1 && (apart_s < STEPT || off_s > FAR * apart_s) {
+        for c in cands {
+            c.root_distance_s += apart_s;
+        }
+    }
+}
 
 /// How the clock was moved, for [`Peers::slewed`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -108,7 +128,9 @@ pub struct Moved {
     pub within_s: f64,
     /// Ahead by its frequency adjustment, all of it, s.
     pub adjusted_s: f64,
-    /// The adjustment its crystal needs, s/s.
+    /// In how many seconds.
+    pub for_s: f64,
+    /// The adjustment its crystal needs, by what the servers showed, s/s.
     pub needed: f64,
     /// How far that may be off, s/s.
     pub give: f64,
@@ -121,8 +143,10 @@ enum Steer {
     By(f64),
     /// None is new, or good enough.
     Nothing,
-    /// The new ones are not of a majority that agrees.
-    Split,
+    /// The middle of what they say, no majority of which agrees, s.
+    Middle(f64),
+    /// The new ones are not of the majority that agrees.
+    Outvoted,
 }
 /// Answers this close together are of one burst, s.
 const MINPOLL_S: f64 = 16.0;
@@ -169,6 +193,10 @@ struct Entry {
     watch: Watch,
     /// What its last two samples showed.
     rate: Option<Rate>,
+    /// A reference clock's drift ([`Peers::drift`]) while the servers spoke
+    /// of it, s/s, and how far that has taken it since they checked it, s.
+    drift: (f64, f64),
+    drifted_s: f64,
 }
 
 impl Entry {
@@ -361,6 +389,8 @@ pub struct Peers {
     adjusted_s: f64,
     /// The adjustment the crystal needs, and how far that may be off, s/s.
     needed: (f64, f64),
+    /// The time of the last call that gave one, s.
+    now_s: f64,
     /// What the servers' and the reference clocks' samples showed of the
     /// crystal and nobody has taken yet.
     rates: (Vec<Rate>, Vec<Rate>),
@@ -406,6 +436,7 @@ impl Peers {
             servers_said_s: None,
             adjusted_s: 0.0,
             needed: (0.0, MOST_DRIFT),
+            now_s: 0.0,
             rates: (Vec::new(), Vec::new()),
             grid_s: None,
             grid_shift_s: 0.0,
@@ -460,6 +491,8 @@ impl Peers {
             disputed_s: 0.0,
             watch: Watch::default(),
             rate: None,
+            drift: (0.0, 0.0),
+            drifted_s: 0.0,
         })
     }
 
@@ -483,6 +516,8 @@ impl Peers {
             disputed_s: 0.0,
             watch: Watch::default(),
             rate: None,
+            drift: (0.0, 0.0),
+            drifted_s: 0.0,
         })
     }
 
@@ -560,6 +595,8 @@ impl Peers {
                     disputed_s: 0.0,
                     watch: Watch::default(),
                     rate: None,
+                    drift: (0.0, 0.0),
+                    drifted_s: 0.0,
                 })
             })
             .collect()
@@ -640,6 +677,7 @@ impl Peers {
             return Received::Unexpected;
         };
         let r = s.receive(packet, received, now_s);
+        self.now_s = self.now_s.max(now_s);
         if matches!(r, Received::Sample(_)) {
             self.fresh = true;
             self.weigh(id, now_s);
@@ -690,6 +728,9 @@ impl Peers {
             .sample(n.offset_s, noise_s, n.delay_s, adjusted_s, now_s);
         if let Some(rate) = rate {
             e.rate = Some(rate);
+            if of_net && !self.rate_agreed(id) {
+                return;
+            }
             let to = if of_net {
                 &mut self.rates.0
             } else {
@@ -697,6 +738,32 @@ impl Peers {
             };
             to.push(rate);
         }
+    }
+
+    /// Whether server `id`'s rate is one of a majority of the servers' that
+    /// agree, so far as any have shown one: a false server may drift.
+    fn rate_agreed(&self, id: usize) -> bool {
+        let rates: Vec<Candidate> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(id, e)| {
+                let e = e.as_ref()?;
+                let rate = e.rate.filter(|_| matches!(e.kind, Kind::Net(_)))?;
+                Some(Candidate {
+                    id,
+                    offset_s: rate.needed,
+                    // (The crystal wanders too: a few ppm between two.)
+                    root_distance_s: 3.0 * rate.std + 3e-6,
+                    jitter_s: 0.0,
+                    stratum: 1,
+                })
+            })
+            .collect();
+        rates.len() < 2
+            || overlap(&rates).is_some_and(|(agreed, _)| {
+                2 * agreed.len() > rates.len() && agreed.iter().any(|a| a.id == id)
+            })
     }
 
     fn drop_pool_member(&mut self, id: usize, now_s: f64) {
@@ -815,6 +882,7 @@ impl Peers {
         let Some(kind) = self.refclock_config(r).map(|c| c.kind) else {
             return;
         };
+        let drift = self.drift(r);
         let said: Vec<Candidate> = self
             .entries
             .iter()
@@ -829,7 +897,7 @@ impl Peers {
                 }
                 let a = e.against.iter().find(|a| a.id == r)?;
                 // (The reference may have drifted since, unseen.)
-                let grown = self.drift(r).max(crate::PHI);
+                let grown = (drift.0 + drift.1).max(crate::PHI);
                 let distance_s = a.distance_s + grown * (now_s - a.at_s).max(0.0);
                 (distance_s < MAXDIST).then(|| Candidate {
                     id,
@@ -881,6 +949,8 @@ impl Peers {
                 as_of_s,
             });
             e.jumped_s = 0.0;
+            e.drift = drift;
+            e.drifted_s = drift.0 * (now_s - as_of_s);
         }
     }
 
@@ -900,6 +970,7 @@ impl Peers {
         leap: crate::packet::Leap,
         now_s: f64,
     ) {
+        self.now_s = self.now_s.max(now_s);
         let Some(Some(e)) = self.entries.get_mut(id) else {
             return;
         };
@@ -1022,7 +1093,9 @@ impl Peers {
         if by_pulse {
             self.second_known_s = self.second_known_s.map(|_| now_s);
         } else {
-            let off_s = u.offset_s.abs().max(u.steer_offset_s.unwrap_or(0.0).abs());
+            // (By the whole error stated: which second it is in is not known
+            // from an update that allows for half of one.)
+            let off_s = u.root_distance_s();
             self.second_known_s = (off_s < PPS_LOCK_S).then_some(now_s);
         }
     }
@@ -1154,31 +1227,50 @@ impl Peers {
         }
     }
 
-    /// How fast reference clock `id` may be drifting, s/s: what its own
-    /// samples show of the crystal, against what is known of that.
-    fn drift(&self, id: usize) -> f64 {
+    /// How fast reference clock `id` drifts, s/s, by what its own samples
+    /// show of the crystal against what the servers' do: what is beyond the
+    /// noise of both, and what may be on top.
+    fn drift(&self, id: usize) -> (f64, f64) {
         let (needed, give) = self.needed;
-        let shown = match self.entries.get(id) {
-            Some(Some(Entry { rate: Some(r), .. })) => (r.needed - needed).abs() + r.std,
-            _ => MOST_DRIFT,
-        };
-        shown + give
+        match self.entries.get(id) {
+            Some(Some(Entry { rate: Some(r), .. })) => {
+                let (apart, noise) = ((r.needed - needed).abs(), r.std + give);
+                // (Seen, it counts with all it may be.)
+                if apart > noise {
+                    (apart + noise, 0.0)
+                } else {
+                    (0.0, apart + noise)
+                }
+            }
+            _ => (0.0, MOST_DRIFT + give),
+        }
     }
 
-    /// How old what the servers say of reference clock `id` is, s: it may
-    /// have drifted since, and the clock with it. Nothing when there are not
-    /// enough of them left to say anything: then it is trusted alone, as one
-    /// with no servers is, and must not be stopped by their silence.
-    fn unchecked_for_s(&self, id: usize, now_s: f64) -> f64 {
+    /// Whether at least [`REFCLOCK_CHECKERS`] servers have said something of
+    /// reference clock `id` in the last [`SILENT_S`].
+    fn spoken_of(&self, id: usize) -> bool {
+        let now_s = self.now_s;
         let spoke = |e: &&Entry| {
             let mut said = e.against.iter();
             said.any(|a| a.id == id && now_s - a.at_s < SILENT_S)
         };
-        if self.entries.iter().flatten().filter(spoke).count() < REFCLOCK_CHECKERS {
-            return 0.0;
-        }
+        self.entries.iter().flatten().filter(spoke).count() >= REFCLOCK_CHECKERS
+    }
+
+    /// How far reference clock `id` may have drifted, and the clock with it,
+    /// since the servers last checked it, s. A drift that was seen goes on
+    /// counting when they fall silent; one that may be counts for
+    /// [`SILENT_S`] and no more: a reference that showed none is trusted
+    /// alone then, as one with no servers is, and must not be stopped by
+    /// their silence.
+    fn drifted_s(&self, id: usize, now_s: f64) -> f64 {
         match self.entries.get(id) {
-            Some(Some(Entry { check: Some(c), .. })) => (now_s - c.as_of_s).max(0.0),
+            Some(Some(Entry {
+                check: Some(c),
+                drift,
+                drifted_s,
+                ..
+            })) => drifted_s + drift.1 * (now_s - c.as_of_s).clamp(0.0, SILENT_S),
             _ => 0.0,
         }
     }
@@ -1329,7 +1421,10 @@ impl Peers {
             Some(_) => 1,
             None => self.cfg.system.min_candidates,
         };
-        let cands = trusted.map_or(servers, |c| vec![c]);
+        let mut cands = trusted.map_or(servers, |c| vec![c]);
+        if select(&cands).is_none() {
+            allow_for_differences(&mut cands);
+        }
         self.candidates = cands.iter().map(|c| c.id).collect();
         (self.fresh, self.fresh_ref) = (false, false);
         let newest_only = self.cfg.steer_on == SteerOn::Newest;
@@ -1351,7 +1446,7 @@ impl Peers {
                 let settled = by_servers.is_some_and(|a| !a.outside) && self.checked_since(c.id);
                 let disputed_s = self.disputed_s(&c, &all_refs, settled);
                 u.root_dispersion_s += by_servers.map_or(0.0, |a| a.apart_s).max(disputed_s);
-                u.root_dispersion_s += self.drift(c.id) * self.unchecked_for_s(c.id, now_s);
+                u.root_dispersion_s += self.drifted_s(c.id, now_s);
             }
             let may = match large {
                 LargeStep::Refuse => false,
@@ -1421,8 +1516,8 @@ impl Peers {
             self.last_update_s = Some(now_s);
             let steer = self.steer_offset(&u, now_s);
             u.steer_offset_s = match steer {
-                Steer::By(o) => Some(o),
-                Steer::Nothing | Steer::Split => None,
+                Steer::By(o) | Steer::Middle(o) => Some(o),
+                Steer::Nothing | Steer::Outvoted => None,
             };
             // The dispersion has the combined offset in it (section 11.2.3),
             // which may be of samples from before the clock was last moved:
@@ -1430,10 +1525,12 @@ impl Peers {
             // The newest answers bound it all the same, when none is good
             // enough to steer by or too few agree.
             let (least_s, most_s) = self.newest_bounds_s(&u, now_s);
-            let now_off_s = match u.steer_offset_s {
-                Some(o) => o.abs().max(least_s),
-                None if steer == Steer::Split => self.widest_s(&u, now_s) - u.root_distance_s(),
-                None => most_s - u.root_distance_s(),
+            let now_off_s = match steer {
+                Steer::By(o) => o.abs().max(least_s),
+                Steer::Middle(_) | Steer::Outvoted => {
+                    self.widest_s(&u, now_s) - (u.root_distance_s() - u.offset_s.abs())
+                }
+                Steer::Nothing => most_s - u.root_distance_s(),
             };
             u.root_dispersion_s += (now_off_s - u.offset_s.abs()).max(0.0);
             // The true time is in the interval the majority agrees on. That
@@ -1602,8 +1699,9 @@ impl Peers {
     }
 
     /// When no more than half of the servers that have answered lately are
-    /// behind the update, the others lacking only answers enough
-    /// ([`FEW`]): how far off those put the clock at the most, s, and
+    /// behind the update, the others being unfit only for the answers that
+    /// are missing in their filters (the best they gave is good enough by
+    /// itself): how far off those put the clock at the most, s, and
     /// whether any of them contradicts it. A false server can be the only
     /// one left where answers are lost.
     fn outnumbered(&self, u: &Update, now_s: f64) -> Option<(f64, bool)> {
@@ -1620,7 +1718,7 @@ impl Peers {
                 continue;
             };
             let behind = u.survivors.contains(&id);
-            if !behind && (u.falsetickers.contains(&id) || s.answers() >= FEW) {
+            if !behind && (u.falsetickers.contains(&id) || give_s >= MAXDIST) {
                 continue;
             }
             all += 1;
@@ -1695,7 +1793,14 @@ impl Peers {
         let Some((agreed, _)) =
             select(&votes).filter(|(agreed, _)| 2 * agreed.len() > u.survivors.len())
         else {
-            return Steer::Split;
+            // They differ by more than they allow for. That is no reason to
+            // stay further off than any of them says: the middle, in the
+            // interval their filters agree on.
+            let (low, high) = u.interval_s;
+            let mut said: Vec<f64> = votes.iter().map(|c| c.offset_s.clamp(low, high)).collect();
+            said.sort_by(f64::total_cmp);
+            let n = said.len();
+            return Steer::Middle((said[(n - 1) / 2] + said[n / 2]) / 2.0);
         };
         let (mut sum, mut weights) = (0.0, 0.0);
         for (c, w) in new
@@ -1708,7 +1813,7 @@ impl Peers {
         if weights > 0.0 {
             Steer::By(sum / weights)
         } else {
-            Steer::Split
+            Steer::Outvoted
         }
     }
 
@@ -1764,11 +1869,25 @@ impl Peers {
             by_s,
             within_s,
             adjusted_s,
+            for_s,
             needed,
             give,
         } = moved;
         self.adjusted_s += adjusted_s;
         self.needed = (needed, give);
+        for id in 0..self.entries.len() {
+            // What they say of it now; when they fall silent, what they last
+            // could.
+            if self.spoken_of(id) {
+                let drift = self.drift(id);
+                if let Some(Some(e)) = self.entries.get_mut(id) {
+                    e.drift = drift;
+                }
+            }
+            if let Some(Some(e)) = self.entries.get_mut(id) {
+                e.drifted_s += e.drift.0 * for_s;
+            }
+        }
         if let Some(o) = &mut self.servers_said_s {
             *o -= by_s;
         }
