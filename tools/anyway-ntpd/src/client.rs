@@ -672,8 +672,11 @@ impl ClientCore {
     pub fn pass(&mut self, now: ClockReading) -> Option<Serve> {
         let now_s = now.boot_s;
         if self.seen.broken_by(&now).is_some() {
-            self.clock_broke(now_s);
+            let set = self.clock_broke(now_s);
             self.seen = now;
+            if let Err(e) = set {
+                return Some(Serve::SteerFailed(e));
+            }
             return (self.cfg.steer == Steer::System).then_some(Serve::Withdraw);
         }
         self.seen = now;
@@ -749,19 +752,19 @@ impl ClientCore {
     }
 
     /// Someone else stepped the system clock, or the machine slept.
-    fn clock_broke(&mut self, now_s: f64) {
+    fn clock_broke(&mut self, now_s: f64) -> io::Result<()> {
         self.stats.breaks += 1;
         self.outstanding.clear();
         self.peers.after_step(now_s);
         self.accounted_s = now_s;
         self.peers.revoke_all();
-        self.discipline.restart();
         self.next_miss_s = None;
         self.serving = None;
         self.last = None;
         self.last_reading_s = None;
         (self.led_by, self.set_by, self.undo) = (None, None, None);
         self.set_once = false;
+        self.discipline.restart(self.clock.as_mut())
     }
 
     /// The state served, offered again while the updates behind it are
@@ -1006,7 +1009,8 @@ impl ClientCore {
         );
         self.set_by = None;
         self.undo = Some(servers);
-        self.discipline.restart();
+        // (If the clock cannot be set, the update that follows says so.)
+        let _ = self.discipline.restart(self.clock.as_mut());
         Ok(r)
     }
 
@@ -2176,6 +2180,36 @@ mod tests {
                     );
                 }
                 assert!(w.off_s().abs() < 0.002, "{what}: {} s", w.off_s());
+            }
+        }
+    }
+
+    /// Someone else sets the clock wrong, or the machine wakes with a wrong
+    /// one: that is a start again, and is stepped out, also when the servo
+    /// had been started afresh in the meantime and was not to step.
+    #[test]
+    fn a_clock_set_wrong_after_a_gap_is_stepped_right() {
+        for wrong_s in [3.0, -40.0, 5000.0] {
+            for gap_s in [0, 2000] {
+                let what = format!("{wrong_s} s, after a gap of {gap_s} s");
+                let mut w = World::new(0.05, &[Some(0.0); 3], None);
+                for t in 1..=600 {
+                    w.second(t);
+                }
+                w.silent_until = 601 + gap_s;
+                for t in 601..=600 + gap_s {
+                    w.second(t);
+                }
+                for t in 601 + gap_s..=2000 + gap_s {
+                    w.second(t);
+                }
+                w.clock.0.lock().unwrap().0 += (wrong_s * 1e9) as i128;
+                w.c.clock_broke(at(f64::from(2000 + gap_s)).boot_s).unwrap();
+                for t in 2001 + gap_s..=2200 + gap_s {
+                    w.second(t);
+                }
+                assert!(w.off_s().abs() < 0.01, "{what}: {} s", w.off_s());
+                assert!(w.c.serving.is_some(), "{what}");
             }
         }
     }

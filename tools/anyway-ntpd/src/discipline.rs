@@ -573,11 +573,13 @@ impl Discipline {
     }
 
     /// The clock was set by someone else, or the machine slept: the next
-    /// decision is a first one again; the frequency learnt is kept.
-    pub fn restart(&mut self) {
-        self.sync.restart();
-        self.crystal.last = None;
-        (self.readings, self.decided) = (0, false);
+    /// decision is a first one again, and may be a step. The crystal's
+    /// frequency is kept, and not what was steering an offset out that is
+    /// no longer the one there is.
+    pub fn restart(&mut self, clock: &mut dyn SteeredClock) -> io::Result<()> {
+        let ppb = self.of_a_crystal(clock.frequency_ppb()?);
+        self.begin(ppb, true);
+        clock.set_frequency_ppb(ppb)
     }
 
     /// The frequency to leave the clock on when the client stops, set on
