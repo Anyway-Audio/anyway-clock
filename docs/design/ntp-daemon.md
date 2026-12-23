@@ -617,18 +617,32 @@ is done.
   agrees, section 11.2.1 gives no update, and the clock stays where it is:
   two servers 10 ms apart left one 40 s wrong for good. Now they are
   allowed for by as much more as they differ, and the clock goes to their
-  middle, if they differ by less than the step threshold (125 ms) or if
-  the clock is off by more than three times what they differ by. The error
-  stated reaches to the farthest of them. If they are farther apart than
-  that and the clock is among them, it is left, as by the RFC.
+  middle, if they differ by less than the step threshold (125 ms, and 188
+  once it is so, or it would come and go at the edge), or if the clock is
+  off by more than three times what they differ by. The error stated
+  reaches to the farthest of them. If they are farther apart than that and
+  the clock is among them, it is left, as by the RFC.
+- **A majority is one of all**, not of those the clustering leaves (section
+  11.2.2 prunes to three: of two camps of three, two and one). It is
+  counted over the servers that passed the selection and those within 125
+  ms of them. Without one, every such server is in the error stated.
+- **A step of more than 1000 s needs a date they agree on**: three servers
+  at least, and most of them, within 125 ms of one another. The middle of
+  two dates is nobody's. And the middle decides nothing: once the servers
+  agree, the first step is still to come.
+- **A server whose own clock was set** shows it by an answer that cannot
+  be true together with one kept. What it said before is forgotten, and a
+  burst fills its filter; it would have counted for hours.
 - **The clock gets set, and soon.** `the_clock_gets_set_and_soon` holds
   this over random mishaps, from an error of a millisecond to ten years:
   a start, a clock set wrong or woken wrong, gaps, a card that goes, comes
-  back or comes late, one false server among five. 10 minutes after the
-  last of them the clock is within the error stated and served, if a right
-  card is there or at least three servers of which most are right; after
-  an outage in 27 minutes, as a server may not be asked for 1024 s. (With
-  fewer servers and no card, not by more than 1000 s.)
+  back or comes late, up to two false servers among eight. 10 minutes
+  after the last of them the clock is within the error stated and served,
+  if a right card is there or at least three right servers that are most
+  of them; after an outage in 27 minutes, as a server may not be asked for
+  1024 s. `two_camps_of_servers_are_stated_and_got_over` does the same for
+  an even split, from 2 ms to hours apart: never understated, and right
+  again 27 minutes after they agree.
 - **A minority does not steer.** Where answers are lost, a false server
   can be the only one with enough of them to be used, or the only one to
   answer in a round. In a round the others vote by the best answer kept of
@@ -724,7 +738,17 @@ there.
   servers' last word on. When fewer than two servers have spoken in 2048 s
   that ends, and the reference is trusted alone, as with no servers: their
   silence does not stop a right receiver. A drift that had been seen goes
-  on counting then, for as long as they are silent.
+  on counting then, for as long as they are silent. What that leaves:
+  - A drift too slow to be seen yet when they fall silent is stated only
+    for those 2048 s. A card that drifts by 2 ppm was understated from
+    three hours on, by up to 58 ms after eleven. No figure that holds for
+    good can be given: any rate allowed for would end in a second, and a
+    right receiver would stop being served because its servers are gone.
+    With no servers at all it is the same.
+  - A right receiver can be taken for a drifting one, when the crystal
+    changes by 10 ppm an hour while the servers are silent for days: it
+    states more and more, and in some runs of 60 was not served for a
+    while. That errs on the safe side.
 - **While a reference leads, the servers are asked at least every 256 s**,
   since only they can show that it drifts. That is still polite: public
   servers are made for polls of 64 to 1024 s, and it is one request each.

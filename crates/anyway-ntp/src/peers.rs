@@ -107,17 +107,17 @@ const SILENT_S: f64 = 2048.0;
 /// Servers of which no majority agrees say nothing by the RFC (section
 /// 11.2.1), and the clock stays where it is. That is right while it is among
 /// them, or they are far apart; but not when it is off by much more than
-/// they differ by ([`FAR`] times), nor when they differ by less than the
-/// step threshold, so that going to their middle can do no more harm than
+/// they differ by ([`FAR`] times), nor when they differ by less than
+/// `near_s`, about the step threshold, so that going to their middle can do no more harm than
 /// that: then each is allowed for by as much more as they differ, which is
 /// in the error stated.
-fn allow_for_differences(cands: &mut [Candidate]) {
+fn allow_for_differences(cands: &mut [Candidate], near_s: f64) {
     let offsets = || cands.iter().map(|c| c.offset_s);
     let least_s = offsets().fold(f64::INFINITY, f64::min);
     let most_s = offsets().fold(f64::NEG_INFINITY, f64::max);
     let apart_s = most_s - least_s;
     let off_s = if least_s > 0.0 { least_s } else { -most_s };
-    if cands.len() > 1 && (apart_s < STEPT || off_s > FAR * apart_s) {
+    if cands.len() > 1 && (apart_s < near_s || off_s > FAR * apart_s) {
         for c in cands {
             c.root_distance_s += apart_s;
         }
@@ -142,17 +142,17 @@ pub struct Moved {
 }
 
 /// What the newest samples say to steer by ([`Peers::steer_offset`]).
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Steer {
-    /// This offset, s.
+    /// This offset, s, by a majority that agrees.
     By(f64),
-    /// None is new, or good enough.
+    /// None of theirs is new, or good enough.
     Nothing,
-    /// The middle of what they say, no majority of which agrees, s.
-    Middle(f64),
-    /// The new ones are not of the majority that agrees.
-    Outvoted,
+    /// The middle of what they say, no majority of which agrees, s; `None`
+    /// when nothing is new.
+    Middle(Option<f64>),
 }
+
 /// Answers this close together are of one burst, s.
 const MINPOLL_S: f64 = 16.0;
 
@@ -681,10 +681,16 @@ impl Peers {
         let Some(s) = self.net(id) else {
             return Received::Unexpected;
         };
+        let sets = s.stats().set;
         let r = s.receive(packet, received, now_s);
+        let set = s.stats().set > sets;
         self.now_s = self.now_s.max(now_s);
         if matches!(r, Received::Sample(_)) {
             self.fresh = true;
+            if set && let Some(Some(e)) = self.entries.get_mut(id) {
+                // Not a rate of the crystal's.
+                (e.watch, e.rate) = (Watch::default(), None);
+            }
             self.weigh(id, now_s);
             self.watch(id, now_s);
         }
@@ -1428,7 +1434,11 @@ impl Peers {
         };
         let mut cands = trusted.map_or(servers, |c| vec![c]);
         if select(&cands).is_none() {
-            allow_for_differences(&mut cands);
+            // (Once so, half as much more: at the very edge it would come and
+            // go.)
+            let middle = matches!(&self.last, Some((l, _)) if l.middle);
+            let near_s = if middle { 1.5 * STEPT } else { STEPT };
+            allow_for_differences(&mut cands, near_s);
         }
         self.candidates = cands.iter().map(|c| c.id).collect();
         (self.fresh, self.fresh_ref) = (false, false);
@@ -1456,7 +1466,7 @@ impl Peers {
             let may = match large {
                 LargeStep::Refuse => false,
                 LargeStep::Agreed { refclock, .. } if trusted.is_some() => refclock,
-                LargeStep::Agreed { servers, .. } => u.survivors.len() >= servers,
+                LargeStep::Agreed { servers, .. } => self.agree_on_date(&u, servers, now_s),
                 LargeStep::Allow => true,
             };
             if u.offset_s.abs() > PANICT && !may {
@@ -1480,7 +1490,7 @@ impl Peers {
             let in_burst = |id: &usize| {
                 matches!(self.entries.get(*id), Some(Some(Entry { kind: Kind::Net(s), .. })) if s.in_burst())
             };
-            if paced && u.survivors.iter().any(in_burst) {
+            if paced && u.truechimers.iter().any(in_burst) {
                 // Not used, so still new when the burst ends.
                 self.system = before;
                 return Err(NoUpdate::Stale);
@@ -1510,7 +1520,7 @@ impl Peers {
             // A new sample of any survivor will do: the system peer may be
             // one that a RATE kiss has put on a poll of hours.
             let newest = u
-                .survivors
+                .truechimers
                 .iter()
                 .filter_map(|id| self.newest_at(*id))
                 .reduce(f64::max);
@@ -1521,9 +1531,22 @@ impl Peers {
             self.last_update_s = Some(now_s);
             let steer = self.steer_offset(&u, now_s);
             u.steer_offset_s = match steer {
-                Steer::By(o) | Steer::Middle(o) => Some(o),
-                Steer::Nothing | Steer::Outvoted => None,
+                Steer::By(o) => Some(o),
+                Steer::Nothing => None,
+                Steer::Middle(o) => o,
             };
+            u.middle = matches!(steer, Steer::Middle(_));
+            // (They may differ by more than they state and still agree on
+            // the date.)
+            let date = match large {
+                LargeStep::Refuse => false,
+                LargeStep::Agreed { servers, .. } => self.agree_on_date(&u, servers, now_s),
+                LargeStep::Allow => true,
+            };
+            if u.middle && !date && u.steer_offset_s.is_some_and(|o| o.abs() > PANICT) {
+                self.system = before;
+                return Err(NoUpdate::Panic(u.steer_offset_s.unwrap_or(u.offset_s)));
+            }
             // The dispersion has the combined offset in it (section 11.2.3),
             // which may be of samples from before the clock was last moved:
             // what is still to be steered out counts, if it is more.
@@ -1532,7 +1555,7 @@ impl Peers {
             let (least_s, most_s) = self.newest_bounds_s(&u, now_s);
             let now_off_s = match steer {
                 Steer::By(o) => o.abs().max(least_s),
-                Steer::Middle(_) | Steer::Outvoted => {
+                Steer::Middle(_) => {
                     self.widest_s(&u, now_s) - (u.root_distance_s() - u.offset_s.abs())
                 }
                 Steer::Nothing => most_s - u.root_distance_s(),
@@ -1700,7 +1723,7 @@ impl Peers {
             }
             Kind::Ref(_) => None,
         };
-        let all: Vec<(Option<f64>, f64)> = u.survivors.iter().filter_map(of).collect();
+        let all: Vec<(Option<f64>, f64)> = u.truechimers.iter().filter_map(of).collect();
         let least = all.iter().filter_map(|a| a.0).reduce(f64::min);
         let most = all.iter().map(|a| a.1).reduce(f64::min);
         (least.unwrap_or(0.0), most.unwrap_or(0.0))
@@ -1725,7 +1748,7 @@ impl Peers {
             let Some((its_offset_s, give_s)) = s.said(now_s).filter(|_| s.reach() != 0) else {
                 continue;
             };
-            let behind = u.survivors.contains(&id);
+            let behind = u.truechimers.contains(&id);
             if !behind && (u.falsetickers.contains(&id) || give_s >= MAXDIST) {
                 continue;
             }
@@ -1735,7 +1758,25 @@ impl Peers {
                 contradicted |= its_offset_s < low_s - give_s || its_offset_s > high_s + give_s;
             }
         }
-        (2 * u.survivors.len() <= all).then_some((most_s, contradicted))
+        (2 * u.truechimers.len() <= all).then_some((most_s, contradicted))
+    }
+
+    /// Whose agreement counts: those that passed the selection, and those
+    /// it passed over that are within [`STEPT`] of what the others agree on.
+    /// Those are not plainly false: while little is known of the crystal, or
+    /// the filters fill, one of a camp may be out and the rest in.
+    fn voters(&self, u: &Update, now_s: f64) -> Vec<usize> {
+        let (low_s, high_s) = u.interval_s;
+        let near = |id: &&usize| match self.entries.get(**id) {
+            Some(Some(Entry {
+                kind: Kind::Net(s), ..
+            })) => s
+                .said(now_s)
+                .is_some_and(|(o, _)| o > low_s - STEPT && o < high_s + STEPT),
+            _ => false,
+        };
+        let passed_over = u.falsetickers.iter().filter(near);
+        u.truechimers.iter().chain(passed_over).copied().collect()
     }
 
     /// The survivors' newest samples combined. They have not been through
@@ -1747,9 +1788,10 @@ impl Peers {
     /// answer kept of it (they are kept up with the steering,
     /// [`Peers::slewed`]), but only new samples are steered by.
     fn steer_offset(&self, u: &Update, now_s: f64) -> Steer {
+        let voters = self.voters(u, now_s);
         let mut votes: Vec<Candidate> = Vec::new();
         let mut new: Vec<(Candidate, f64)> = Vec::new();
-        for &id in &u.survivors {
+        for &id in &voters {
             let Some(e) = self.entries.get(id).and_then(Option::as_ref) else {
                 continue;
             };
@@ -1795,11 +1837,11 @@ impl Peers {
                 votes.push(of(offset_s, distance_s));
             }
         }
-        if new.is_empty() {
-            return Steer::Nothing;
-        }
+        // Agreement is judged over all that passed the selection. The
+        // clustering prunes them to a few, and what is a majority of those
+        // may not be one of them all: of two camps of three, two and one.
         let Some((agreed, _)) =
-            select(&votes).filter(|(agreed, _)| 2 * agreed.len() > u.survivors.len())
+            select(&votes).filter(|(agreed, _)| 2 * agreed.len() > voters.len())
         else {
             // They differ by more than they allow for. That is no reason to
             // stay further off than any of them says: the middle, in the
@@ -1808,31 +1850,53 @@ impl Peers {
             let mut said: Vec<f64> = votes.iter().map(|c| c.offset_s.clamp(low, high)).collect();
             said.sort_by(f64::total_cmp);
             let n = said.len();
-            return Steer::Middle((said[(n - 1) / 2] + said[n / 2]) / 2.0);
+            let middle = (n > 0).then(|| (said[(n - 1) / 2] + said[n / 2]) / 2.0);
+            return Steer::Middle(middle.filter(|_| !new.is_empty()));
         };
-        let (mut sum, mut weights) = (0.0, 0.0);
-        for (c, w) in new
-            .iter()
-            .filter(|(c, _)| agreed.iter().any(|a| a.id == c.id))
-        {
-            sum += c.offset_s * w;
-            weights += w;
+        new.retain(|(c, _)| agreed.iter().any(|a| a.id == c.id));
+        // The offsets of the survivors, if any of them has a new one.
+        let survivor = |c: &Candidate| u.survivors.contains(&c.id);
+        if new.iter().any(|(c, _)| survivor(c)) {
+            new.retain(|(c, _)| survivor(c));
         }
-        if weights > 0.0 {
-            Steer::By(sum / weights)
-        } else {
-            Steer::Outvoted
+        if new.is_empty() {
+            return Steer::Nothing;
         }
+        let weights: f64 = new.iter().map(|(_, w)| w).sum();
+        let sum: f64 = new.iter().map(|(c, w)| c.offset_s * w).sum();
+        Steer::By(sum / weights)
     }
 
-    /// The most that any survivor allows the clock to be off, by its best
+    /// Whether at least `least` servers, and most of those that passed the
+    /// selection, are within [`STEPT`] of one another: for a step so large
+    /// that it is the date they have to agree on, not the millisecond. The
+    /// middle of two dates is nobody's.
+    fn agree_on_date(&self, u: &Update, least: usize, now_s: f64) -> bool {
+        let of = |id: &usize| match &self.entries.get(*id)?.as_ref()?.kind {
+            Kind::Net(s) => s.said(now_s).map(|(o, _)| o),
+            Kind::Ref(_) => None,
+        };
+        let said: Vec<f64> = u.truechimers.iter().filter_map(of).collect();
+        let near = |a: &f64| {
+            said.iter()
+                .filter(|b| (0.0..STEPT).contains(&(**b - a)))
+                .count()
+        };
+        let most = said.iter().map(near).max().unwrap_or(0);
+        most >= least && 2 * most > u.truechimers.len()
+    }
+
+    /// The most that any that passed the selection allows the clock to be off, by its best
     /// answer kept, s.
     fn widest_s(&self, u: &Update, now_s: f64) -> f64 {
         let of = |id: &usize| match &self.entries.get(*id)?.as_ref()?.kind {
             Kind::Net(s) => s.said(now_s).map(|(o, d)| o.abs() + d),
             Kind::Ref(_) => None,
         };
-        u.survivors.iter().filter_map(of).fold(0.0, f64::max)
+        self.voters(u, now_s)
+            .iter()
+            .filter_map(of)
+            .fold(0.0, f64::max)
     }
 
     fn each_net(&mut self, f: impl Fn(&mut Source)) {
@@ -1888,8 +1952,15 @@ impl Peers {
             // could.
             if self.spoken_of(id) {
                 let drift = self.drift(id);
+                let since_s = match self.entries.get(id) {
+                    Some(Some(Entry { check: Some(c), .. })) => (self.now_s - c.as_of_s).max(0.0),
+                    _ => 0.0,
+                };
                 if let Some(Some(e)) = self.entries.get_mut(id) {
                     e.drift = drift;
+                    // Seen only now, it may have been there since they last
+                    // checked.
+                    e.drifted_s = e.drifted_s.max(drift.0 * since_s);
                 }
             }
             if let Some(Some(e)) = self.entries.get_mut(id) {

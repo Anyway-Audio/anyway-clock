@@ -2393,6 +2393,82 @@ mod tests {
         }
     }
 
+    /// The servers split into two camps of the same size, one of them wrong
+    /// by the same: nobody can say which. The clock states what that may
+    /// make it wrong by, does not go beyond either camp, and is right again
+    /// soon after they agree.
+    fn split_run(seed: u64) -> Result<(), String> {
+        let mut w = World::of(0.0, Vec::new(), None);
+        w.rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let half = 1 + (w.random() * 3.0) as usize;
+        let sign = if w.random() < 0.5 { -1.0 } else { 1.0 };
+        let lie_s = sign * 0.002 * 1e7f64.powf(w.random());
+        let base_s = 0.0002 * 50.0f64.powf(w.random());
+        let start_s = if w.random() < 0.3 {
+            0.0
+        } else {
+            0.05 * 1e9f64.powf(w.random()) * if w.random() < 0.5 { -1.0 } else { 1.0 }
+        };
+        let from = if w.random() < 0.5 { 0 } else { 5000 };
+        let servo = if w.random() < 0.3 { "pi" } else { "kalman" };
+        let (natural_ppb, shift_s) = (5e4 * (2.0 * w.random() - 1.0), 1024.0 * w.random());
+        let mut w = World {
+            rng: w.rng,
+            natural_ppb,
+            ..World::with_servo(start_s, good(2 * half, base_s), None, shift_s, servo)
+        };
+        let what = format!(
+            "seed {seed}: {half} and {half}, {lie_s:.3} s apart from {from} s on, paths {:.1} ms, {servo}, start {start_s:.3} s",
+            base_s * 1e3
+        );
+        let heal = from + 9000 + (w.random() * 5000.0) as u32;
+        // (Two servers do not set it by more than 1000 s.)
+        let settable = half > 1 || start_s.abs() + lie_s.abs() < 900.0;
+        for t in 1..=heal + 6000 {
+            let wrong = (from..heal).contains(&t);
+            for p in &mut w.servers[..half] {
+                p.wrong_s = Some(if wrong { lie_s } else { 0.0 });
+            }
+            w.second(t);
+            let off = w.off_s();
+            if let Some(most) = w.stated_s()
+                && off.abs() > most + base_s / 10.0
+            {
+                return Err(format!(
+                    "{what}: at {t} s {off:.4} s off, {most:.4} s stated"
+                ));
+            }
+            if settable && t >= heal + RIGHT_AFTER_OUTAGE_S {
+                let right = w.stated_s().is_some_and(|m| m < 0.25) && off.abs() < 0.01;
+                if !right {
+                    let stated = w.stated_s();
+                    return Err(format!(
+                        "{what}: they agree from {heal} s on, at {t} s {off:.4} s off, {stated:.4?} s stated"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn two_camps_of_servers_are_stated_and_got_over() {
+        let of = |name: &str, or: u64| {
+            let given = std::env::var(name).ok();
+            given.and_then(|n| n.parse().ok()).unwrap_or(or)
+        };
+        let (n, from) = (of("RUNS", 40), of("FROM", 1));
+        let bad: Vec<String> = (from..from + n)
+            .filter_map(|seed| split_run(seed).err())
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "{} of {n}:\n{}",
+            bad.len(),
+            bad[..bad.len().min(12)].join("\n")
+        );
+    }
+
     /// By when the clock is right, s after the last thing that happened to
     /// it or its sources: [`random_mishaps`].
     const RIGHT_AFTER_S: u32 = 600;
@@ -2416,8 +2492,15 @@ mod tests {
         };
         // Three right ones at least, or a card: fewer may not set the clock
         // by more than 1000 s.
-        let n = (w.random() * 6.0) as usize;
-        let false_ones = if n >= 5 && w.random() < 0.4 { 1 } else { 0 };
+        let n = (w.random() * 9.0) as usize;
+        // As many false ones, each in its own way, as leave three right and
+        // most of them.
+        let most = n.saturating_sub(3).min(n.saturating_sub(1) / 2);
+        let false_ones = if w.random() < 0.5 {
+            (w.random() * (most + 1) as f64) as usize
+        } else {
+            0
+        };
         let base_s = 0.0002 * 100.0f64.powf(w.random());
         let mut servers = good(n, base_s);
         for (i, p) in servers.iter_mut().enumerate() {

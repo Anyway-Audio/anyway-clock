@@ -208,7 +208,8 @@ pub struct Applied {
     pub step_ns: Option<i64>,
     /// The frequency set, ppb.
     pub freq_ppb: f64,
-    /// Whether this was the first reading after a gap (a holdover).
+    /// Whether this was the first reading after a gap (a holdover), or
+    /// after the sources had not agreed.
     pub after_gap: bool,
 }
 
@@ -351,7 +352,10 @@ pub struct Discipline {
     /// How fast the clock is steered with nothing that says to what end, or
     /// away from what the last reading said, ppb.
     astray_ppb: f64,
-    /// Whether the servo has made its first decision, to step or not.
+    /// Whether the last update was the middle of servers that do not agree.
+    middle: bool,
+    /// Whether the servo has made its first decision, to step or not, and
+    /// that by sources that agree.
     decided: bool,
     crystal: Crystal,
     /// The same by the servers alone, never by a reference clock.
@@ -379,6 +383,7 @@ impl Discipline {
             astray_ppb: 0.0,
             to_go_s: None,
             since_s: 0.0,
+            middle: false,
             decided: false,
             crystal: Crystal::new(freq_ppb),
             by_servers: Crystal::new(freq_ppb),
@@ -421,6 +426,15 @@ impl Discipline {
         if (self.sync.interval_s() - poll_s).abs() > 1e-9 {
             self.sync.set_interval(poll_s);
         }
+        let was_middle = std::mem::replace(&mut self.middle, update.middle);
+        // They agree again: there may be an offset to steer out, as after a
+        // gap, or to step.
+        let agree_again = was_middle && !update.middle;
+        if agree_again {
+            let ppb = self.of_a_crystal(clock.frequency_ppb()?);
+            self.begin(ppb, !self.decided);
+        }
+        let after_gap = after_gap || agree_again;
         self.astray_ppb = 0.0;
         let Some(offset_s) = update.steer_offset_s else {
             // Nothing says any more whether what is being steered out is out
@@ -453,7 +467,9 @@ impl Discipline {
             after_gap,
         };
         self.readings = self.readings.saturating_add(1);
-        self.decided |= self.readings >= 2;
+        // The middle of what servers say that do not agree is no time to have
+        // decided on: once they agree, that is a first decision still.
+        self.decided |= self.readings >= 2 && !update.middle;
         self.learnt |= self.readings >= LEARNT_READINGS;
         // How noisy the readings are: the filters' jitter, which for the
         // first reading is the burst's, 14 s of samples that no movement of

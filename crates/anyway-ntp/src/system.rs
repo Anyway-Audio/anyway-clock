@@ -136,6 +136,12 @@ pub struct Update {
     /// it. [`Update::offset_s`] comes from each filter's least-delay
     /// sample, which may be several polls old.
     pub steer_offset_s: Option<f64>,
+    /// Those that passed the selection (section 11.2.1), the survivors of the
+    /// clustering among them.
+    pub truechimers: Vec<usize>,
+    /// Whether [`Update::steer_offset_s`] is the middle of what they say,
+    /// no majority of them agreeing: not a time anybody gave.
+    pub middle: bool,
     /// Whether it is the word of a minority that the servers still lacking
     /// answers contradict: not to be steered by.
     pub outvoted: bool,
@@ -276,6 +282,8 @@ impl System {
             at_s: p.at_s,
             steer_offset_s: None,
             outvoted: false,
+            truechimers: truechimers.iter().map(|c| c.id).collect(),
+            middle: false,
         })
     }
 }

@@ -139,6 +139,17 @@ impl ClockFilter {
         }
     }
 
+    /// Whether the sample to come, `offset_s` give or take `within_s` at
+    /// `now_s`, cannot be true together with one kept, each allowed
+    /// `its_s` more for the server's own error: then the server's clock was
+    /// set in between.
+    pub fn contradicted_by(&self, offset_s: f64, within_s: f64, its_s: f64, now_s: f64) -> bool {
+        self.stages.iter().filter(|s| s.valid).any(|s| {
+            let give = within_s + s.delay_s / 2.0 + s.dispersion_at(now_s) + 2.0 * its_s;
+            (offset_s - s.offset_s).abs() > give
+        })
+    }
+
     /// The stages, newest first.
     pub fn stages(&self) -> &[Stage; NSTAGE] {
         &self.stages

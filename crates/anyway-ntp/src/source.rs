@@ -44,6 +44,8 @@ pub const BCOUNT: u8 = 8;
 /// Polls without an answer after which a dummy goes into the filter
 /// (section 13.2).
 const DUMMY_POLLS: u32 = 3;
+/// Answers in a filter that need no burst to add to them.
+const FULL: usize = 6;
 /// Requests when it is asked out of turn ([`Source::ask_now`]).
 const ASK_COUNT: u8 = 4;
 /// Seconds between the requests of a burst (section 13.2).
@@ -162,6 +164,8 @@ pub struct SourceStats {
     pub refused: u64,
     /// RATE kisses.
     pub rate_kisses: u64,
+    /// Times its own clock was seen to have been set.
+    pub set: u64,
 }
 
 /// One source. See the module documentation.
@@ -181,6 +185,8 @@ pub struct Source {
     asked: bool,
     /// Polls fall on this moment and whole intervals from it.
     grid_s: f64,
+    /// Whether its filter is to be filled by a burst as soon as one may go.
+    refill: bool,
     /// When the last burst started.
     burst_s: f64,
     /// Polls (a burst is one) since the last good answer.
@@ -214,6 +220,7 @@ impl Source {
             asked_s: f64::NEG_INFINITY,
             asked: false,
             grid_s: now_s,
+            refill: false,
             burst_s: f64::NEG_INFINITY,
             silent: 0,
             rate_floor: i8::MIN,
@@ -231,10 +238,14 @@ impl Source {
     }
 
     /// Seconds to the next poll: the point of the grid nearest to an
-    /// interval from now.
+    /// interval from now, the earlier one of two as near.
     fn next_poll_in(&self, now_s: f64) -> f64 {
         let i = self.interval_s();
-        let next = ((now_s + i - self.grid_s) / i).round() * i + self.grid_s;
+        // (When the interval has just doubled, half of the new one, not one
+        // and a half: nobody is to be left unasked for longer than the
+        // longest poll, but for the little a request may be late by.)
+        let slots = (now_s + i - self.grid_s) / i;
+        let next = (slots - 0.55).ceil() * i + self.grid_s;
         next - now_s
     }
 
@@ -364,19 +375,35 @@ impl Source {
     fn good(&mut self, r: &Response, now_s: f64) -> Received {
         self.stats.good += 1;
         self.reach |= 1;
+        // Its clock was set since it was last asked: what it said before says
+        // nothing now, and would for hours at long polls.
+        let m = r.measurement;
+        let its_s = r.root_delay_s / 2.0 + r.root_dispersion_s;
+        let within_s = m.delay_s / 2.0 + m.dispersion_s;
+        let set = self
+            .filter
+            .contradicted_by(m.offset_s, within_s, its_s, now_s);
+        if set {
+            self.filter.clear();
+            self.stats.set += 1;
+        }
         // It answers again after all: a burst fills its filter, which is
         // empty, or has dummies in it since the third poll without an
         // answer, and would take hours at long polls.
-        let missed = self.silent > DUMMY_POLLS || (self.unreach > 0 && self.filter.valid() == 0);
-        if self.cfg.iburst
-            && missed
-            && self.rate_floor == i8::MIN
-            && self.burst_left == 0
-            && now_s - self.burst_s >= BURST_REST_S
-        {
-            self.burst_left = BCOUNT - 1;
-            self.burst_s = now_s;
-            self.next_s = now_s + BURST_SPACING_S;
+        let missed =
+            set || self.silent > DUMMY_POLLS || (self.unreach > 0 && self.filter.valid() == 0);
+        self.refill = (self.refill && self.filter.valid() < FULL) || missed;
+        if self.refill && self.cfg.iburst && self.rate_floor == i8::MIN && self.burst_left == 0 {
+            if now_s - self.burst_s >= BURST_REST_S {
+                self.refill = false;
+                self.burst_left = BCOUNT - 1;
+                self.burst_s = now_s;
+                self.next_s = now_s + BURST_SPACING_S;
+            } else {
+                // The last one was in vain, or in part, when the network came
+                // back in its middle: as soon as it has rested.
+                self.next_s = self.next_s.min(self.burst_s + BURST_REST_S);
+            }
         }
         self.silent = 0;
         if self.unreach > 0 {
@@ -395,7 +422,6 @@ impl Source {
             reference_id: r.reference_id,
             reference_time: r.reference_time,
         });
-        let m = r.measurement;
         Received::Sample(
             self.filter
                 .add(m.offset_s, m.delay_s, m.dispersion_s, now_s),
@@ -454,6 +480,7 @@ impl Source {
             let rested = self.burst_s + BURST_REST_S;
             self.next_s = now_s.max(rested.min(now_s + log2_seconds(self.cfg.minpoll)));
         }
+        self.refill = false;
         self.silent = 0;
         self.asked = false;
         self.filter.clear();
