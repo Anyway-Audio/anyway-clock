@@ -638,7 +638,10 @@ is done.
   ones are silent, and can be when they are late and lose a lot: four right
   ones from 250 s on beside three false ones, with half of the answers lost,
   11 of 150 runs (2 with 30 % lost, 59 with 70 %; none where the right ones
-  were there from the start). The middle of two dates is nobody's.
+  were there from the start). With a small lie the same goes for the error
+  stated: five right servers, four false ones together 0.167 s off, half of
+  the answers lost, and once more false ones were heard than right: 167 ms
+  off, 156 stated (hostile world, seed 11000436). The middle of two dates is nobody's.
 - **A step goes to what they agree on**, or it is not made: within the
   interval agreed on and what the crystal may do between the two readings
   it is worked out from, never a share of the step. The step itself serves
@@ -674,8 +677,11 @@ is done.
   nothing shows it: the clock leaves by more than the 15 ppm allowed for,
   and may be off by more than stated. At 60 ppm that was for up to 582 s
   and by up to 26 ms, at 100 ppm 772 s and 66 ms; with 40 % of the answers
-  lost 1669 s and 142 ms. At 30 ppm never, but for 2 of 120 runs with that
-  loss, by 3 ms. With 10 ms paths, a change of 30 ppm is told from the
+  lost 1669 s and 142 ms. (Paths alike both ways.) Within the 15 ppm allowed
+  for, never, even with the whole path on one side and every server wrong by
+  99 % of what it states: 0 of 1620 runs. With steps of 25 ppm in that world
+  8 of 540, by up to 10 ms for up to 1330 s, all with 40 % lost. With 10 ms
+  paths, a change of 30 ppm is told from the
   paths' own error only at some 3 polls; and at 100 ppm the clock was off by
   up to 0.20 s on the way, in 5000 runs.
   (`a_crystal_that_jumps_is_followed`)
