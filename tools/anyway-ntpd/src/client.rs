@@ -2820,6 +2820,27 @@ mod tests {
         }
     }
 
+    /// At long polls the best answer kept is hours old. Its age counts once:
+    /// what is stated is what the servers' own distances come to.
+    #[test]
+    fn the_age_of_an_answer_counts_once() {
+        let mut w = World::of(0.0, good(4, 0.007), None);
+        for t in 1..=40_000 {
+            w.second(t);
+            let now_s = at(f64::from(t)).boot_s;
+            let Some(stated) = w.stated_s().filter(|_| t > 20_000) else {
+                continue;
+            };
+            let most =
+                w.c.peers
+                    .report(now_s)
+                    .iter()
+                    .filter(|r| r.poll > 0)
+                    .fold(0.0f64, |m, r| m.max(r.root_distance_s.unwrap_or(0.0)));
+            assert!(stated < most + 0.01, "at {t} s: {stated} s, they {most}");
+        }
+    }
+
     /// The only server's clock is set: the clock follows it, but does not
     /// take the step for a change of the crystal.
     #[test]

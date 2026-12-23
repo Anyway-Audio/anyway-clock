@@ -261,11 +261,10 @@ impl System {
         } else {
             Leap::None
         };
-        let increment = (p.dispersion_s
-            + p.jitter_s
-            + PHI * (now_s - p.at_s).max(0.0)
-            + combined.offset_s.abs())
-        .max(MINDISP);
+        // (Section 11.2.3 adds PHI times the age; `dispersion_s` is as of now
+        // and has it already. Twice, it was 92 ms too much for a sample of
+        // 6144 s ago.)
+        let increment = (p.dispersion_s + p.jitter_s + combined.offset_s.abs()).max(MINDISP);
         Ok(Update {
             offset_s: combined.offset_s,
             jitter_s: combined.jitter_s,
