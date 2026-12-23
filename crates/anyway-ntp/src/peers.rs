@@ -93,11 +93,16 @@ const MOST_SLEW: f64 = 6e-4;
 /// More than a crystal drifts whose steering is accounted for
 /// ([`Peers::slewed`]), s/s.
 const MOST_DRIFT: f64 = 1e-4;
+/// While a reference clock leads, the servers are asked at least every
+/// 2^this s, 256: only they can show that it drifts, and what it may have
+/// drifted since they last did is in the error stated.
+const CHECK_POLL: i8 = 8;
 /// See [`allow_for_differences`].
 const FAR: f64 = 3.0;
 /// Servers that have not answered for so long have nothing more to say of a
-/// reference clock's drift, s: four of the longest polls.
-const SILENT_S: f64 = 4096.0;
+/// reference clock's drift, s: eight polls of [`CHECK_POLL`], as many as the
+/// reach register holds.
+const SILENT_S: f64 = 2048.0;
 
 /// Servers of which no majority agrees say nothing by the RFC (section
 /// 11.2.1), and the clock stays where it is. That is right while it is among
@@ -1566,6 +1571,9 @@ impl Peers {
             } else {
                 self.steady = 0;
                 self.each_net(Source::poll_down);
+            }
+            if self.is_refclock(u.system_peer) {
+                self.each_net(|s| s.poll_at_most(CHECK_POLL, now_s));
             }
             if !u.outvoted {
                 self.number(u, now_s);

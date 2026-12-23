@@ -423,6 +423,19 @@ impl Source {
         }
     }
 
+    /// Asks at least every 2^`most` s from `now_s` on, if it answers. Not
+    /// more often than `minpoll` or a RATE kiss allows; and one that does
+    /// not answer keeps its back-off.
+    pub fn poll_at_most(&mut self, most: i8, now_s: f64) {
+        let most = most.max(self.cfg.minpoll).max(self.rate_floor);
+        if self.poll > most && self.reach != 0 {
+            self.poll = most;
+            if self.burst_left == 0 {
+                self.next_s = self.next_s.min(now_s + self.next_poll_in(now_s));
+            }
+        }
+    }
+
     /// One step shorter, down to `minpoll`.
     pub fn poll_down(&mut self) {
         if self.poll > self.cfg.minpoll.max(self.rate_floor) && self.poll <= self.cfg.maxpoll {
@@ -902,6 +915,38 @@ mod tests {
         // No burst either, though the reset left it unreachable.
         exchange(&mut s, next, 0.0, 0.001, &state());
         assert!((256.0..512.0).contains(&(s.next_s() - next)));
+    }
+
+    #[test]
+    fn a_limit_on_the_poll_gives_way_to_a_rate_kiss_and_to_silence() {
+        let mut s = Source::new(SourceConfig::default(), -20, 0.0).unwrap();
+        let mut t = 0.0;
+        for _ in 0..20 {
+            exchange(&mut s, t, 0.0, 0.001, &state());
+            s.poll_up();
+            t = s.next_s();
+        }
+        assert_eq!(s.poll_exponent(), 10);
+        s.poll_at_most(8, t - 1000.0);
+        assert_eq!(s.poll_exponent(), 8);
+        assert!(s.next_s() - (t - 1000.0) <= 384.0, "asked soon");
+        // The server wants less: as it says.
+        let t = s.next_s();
+        let mut req = ask(&mut s, t).unwrap();
+        req.header.poll = 11;
+        let kiss = crate::server::kiss(&req, ReferenceId(*b"RATE")).unwrap();
+        assert!(matches!(s.receive(&kiss, ts(t), t), Received::Slowed(11)));
+        s.poll_at_most(8, t + 1.0);
+        assert_eq!(s.poll_exponent(), 11);
+        assert!(s.next_s() - t >= 2048.0, "{}", s.next_s() - t);
+        // One that does not answer backs off all the same.
+        let mut s = Source::new(SourceConfig::default(), -20, 0.0).unwrap();
+        for _ in 0..60 {
+            let t = s.next_s();
+            ask(&mut s, t).unwrap();
+            s.poll_at_most(8, t);
+        }
+        assert_eq!(s.poll_exponent(), 10);
     }
 
     #[test]

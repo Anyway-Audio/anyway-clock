@@ -721,18 +721,32 @@ there.
   disciplines for one, and the clock with it. Its own samples show the
   rate it asks of the crystal, and the servers have shown the crystal's:
   the difference, and what is not known of it, is counted from the
-  servers' last word on. When fewer than two servers have spoken in 4096 s
+  servers' last word on. When fewer than two servers have spoken in 2048 s
   that ends, and the reference is trusted alone, as with no servers: their
   silence does not stop a right receiver. A drift that had been seen goes
   on counting then, for as long as they are silent.
-- **What this costs**, simulated, in the error a right receiver states, of
-  which 5.0 ms is the RFC's MINDISP: 5.0 ms with no servers. With servers
-  at their longest poll, 1024 s, on average (and at the most): 7.2 (10) ms
-  on a LAN, 7.5 (11) with even paths of 10 ms, 7.8 (11) and 9.3 (13) if
-  those are 0.5 and 2 ms uneven each way. Most of it is the drift that
-  could have begun since they last answered, so a shorter poll makes it
-  less. With servers alone the distance stated is wider by 1 to 4 % than
-  before.
+- **While a reference leads, the servers are asked at least every 256 s**,
+  since only they can show that it drifts. That is still polite: public
+  servers are made for polls of 64 to 1024 s, and it is one request each.
+  What slows it down goes first: a server that says so (a RATE kiss), the
+  back-off for one that does not answer, and a longer `minpoll`. The
+  requests of one machine go out together, on a grid that begins at a
+  random moment, so that many machines do not ask at once.
+- **What this costs**, simulated, in the error a right receiver states, on
+  average (and at the most). 5.0 ms of it is the RFC's MINDISP.
+
+  | Beside the receiver | Asked every 256 s | Every 1024 s, before |
+  |---|---|---|
+  | no servers | 5.0 (5.0) | 5.0 (5.0) |
+  | LAN servers | 5.4 (5.9) | 7.2 (10) |
+  | paths of 10 ms, even | 5.7 (6.7) | 7.5 (11) |
+  | the same, 0.5 ms uneven each way | 6.1 (7.0) | 7.8 (11) |
+  | the same, 2 ms uneven each way | 7.6 (8.5) | 9.3 (13) |
+  | servers that fell silent | 18 to 19 | (not measured) |
+
+  The last is for as long as they are silent: a drift may have begun in the
+  2048 s before that was noticed. With servers alone the distance stated is
+  wider by 1 to 4 % than before.
 - **A reference that appears, comes back or jumps** has the servers asked
   at once, and leads when they have answered or failed to.
 - **The rule for all of it: the true error is never past the error
@@ -748,8 +762,9 @@ there.
   of 5000 runs, by 0.1 ms at the most. What it leaves out, since
   no client can know it: false servers in the majority; a wrong reference
   that showed no drift while servers answered, once fewer than two right ones
-  were heard in the last 4096 s, or while the network is down; and servers' own errors under 0.1 s and the unevenness of their
-  paths, which are allowed for on top.
+  were heard in the last 4096 s, or while the network is down; and
+  servers' own errors under 0.1 s and the unevenness of their paths, which
+  are allowed for on top.
 - **The right to the devices** is not in `anyway-ntpd.service`, which hides
   them all. `anyway-ntpd-refclock.conf` allows the two kinds, to read, and
   `contrib/udev/70-anyway-ntpd.rules` gives the daemon's user the right by

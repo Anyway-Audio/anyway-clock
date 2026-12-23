@@ -2686,7 +2686,7 @@ mod tests {
             w.second(t);
         }
         let long = w.c.peers.report(21_000.0).iter().map(|r| r.poll).max();
-        assert_eq!(long, Some(10));
+        assert_eq!(long, Some(8), "while the receiver leads");
         // (The burst.)
         assert!(w.lost <= 16, "{} s, at the start only", w.lost);
         w.lost = 0;

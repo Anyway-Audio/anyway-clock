@@ -82,7 +82,8 @@
   the clock is about to be stepped or may be a second off. What the
   servers, or another reference clock, say against the one that leads is
   in the error stated, and "locked" is not said beyond 5 ms of it; so is
-  a drift it may have begun since the servers last answered.
+  a drift it may have begun since the servers last answered. They are
+  asked at least every 256 s while it leads.
   `sources` and `tracking` queries; reference clock samples and grants
   over the control socket. Two departures from RFC 5905 are on by
   default, each with a setting for the RFC's rule (`steer_on`,
