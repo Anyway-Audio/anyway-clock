@@ -54,7 +54,8 @@ impl Stage {
         valid: false,
     };
 
-    fn dispersion_at(&self, now_s: f64) -> f64 {
+    /// Its dispersion at `now_s`: it grows at PHI.
+    pub fn dispersion_at(&self, now_s: f64) -> f64 {
         if self.valid {
             (self.dispersion_s + PHI * (now_s - self.at_s).max(0.0)).min(MAXDISP)
         } else {
@@ -125,13 +126,44 @@ impl ClockFilter {
     }
 
     /// The clock was moved ahead by `by_s` by steering it: every offset kept
-    /// is that much less now.
-    pub fn slewed(&mut self, by_s: f64) {
+    /// is that much less now, give or take `within_s` more than PHI allows
+    /// for.
+    pub fn slewed(&mut self, by_s: f64, within_s: f64) {
         for s in self.stages.iter_mut().filter(|s| s.valid) {
             s.offset_s -= by_s;
+            s.dispersion_s += within_s;
         }
         if let Some(e) = &mut self.estimate {
             e.offset_s -= by_s;
+            e.dispersion_s += within_s;
+        }
+    }
+
+    /// Whether the sample to come, `offset_s` give or take `within_s` at
+    /// `now_s`, cannot be true together with one kept, each allowed
+    /// `its_s` more for the server's own error: then the server's clock was
+    /// set in between.
+    pub fn contradicted_by(&self, offset_s: f64, within_s: f64, its_s: f64, now_s: f64) -> bool {
+        self.stages.iter().filter(|s| s.valid).any(|s| {
+            let give = within_s + s.delay_s / 2.0 + s.dispersion_at(now_s) + 2.0 * its_s;
+            (offset_s - s.offset_s).abs() > give
+        })
+    }
+
+    /// Moves what is kept to a new sample that contradicts it
+    /// ([`Self::contradicted_by`]): the server's clock was set, or this one
+    /// ran off by more than PHI, and one answer does not show which. Either
+    /// way the new offset is the one to go by. What they differ by, up to
+    /// `most_s`, is added to the dispersion, so that the doubt lasts until
+    /// newer samples have taken their place; but the server stays fit to
+    /// use, or a clock that runs off would lose all of its servers at once,
+    /// again and again, and with them what would correct it.
+    pub fn move_to(&mut self, offset_s: f64, delay_s: f64, most_s: f64) {
+        for s in self.stages.iter_mut().filter(|s| s.valid) {
+            s.dispersion_s += (offset_s - s.offset_s).abs().min(most_s);
+            s.offset_s = offset_s;
+            // (Of the least delay is then the new one.)
+            s.delay_s = s.delay_s.max(delay_s);
         }
     }
 

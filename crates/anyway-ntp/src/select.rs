@@ -22,6 +22,35 @@ pub struct Candidate {
     pub stratum: u8,
 }
 
+/// The largest group of `candidates` whose intervals all have a point in
+/// common, if it is more than half of them, and what they have in common.
+///
+/// [`select`] asks more (section 11.2.1): that the middles lie in there
+/// too, so that two servers a little further apart than either's distance
+/// are no majority. To set a clock by them that is right; to say that a
+/// third is wrong it is enough that they can both be right.
+pub fn overlap(candidates: &[Candidate]) -> Option<(Vec<Candidate>, (f64, f64))> {
+    let low = |c: &Candidate| c.offset_s - c.root_distance_s;
+    let high = |c: &Candidate| c.offset_s + c.root_distance_s;
+    // The common part of the largest group begins where one of them does.
+    let at = |x: f64| {
+        candidates
+            .iter()
+            .filter(move |c| low(c) <= x && x <= high(c))
+    };
+    let best = candidates
+        .iter()
+        .map(low)
+        .max_by(|a, b| at(*a).count().cmp(&at(*b).count()).then(b.total_cmp(a)))?;
+    let group: Vec<Candidate> = at(best).copied().collect();
+    if 2 * group.len() <= candidates.len() {
+        return None;
+    }
+    let from = group.iter().map(low).fold(f64::NEG_INFINITY, f64::max);
+    let to = group.iter().map(high).fold(f64::INFINITY, f64::min);
+    Some((group, (from, to)))
+}
+
 /// The distance threshold MAXDIST, s (RFC 5905 section 7.2), the
 /// stratum's weight in the cluster's merit factor (11.2.2).
 pub const MAXDIST: f64 = 1.0;
@@ -176,6 +205,33 @@ mod tests {
             jitter_s: 0.0001,
             stratum: 2,
         }
+    }
+
+    #[test]
+    fn overlapping_intervals_agree_without_their_middles() {
+        let c = |id, offset_s, root_distance_s| Candidate {
+            id,
+            offset_s,
+            root_distance_s,
+            jitter_s: 1e-4,
+            stratum: 1,
+        };
+        let two = [c(0, -0.029, 0.002), c(1, -0.026, 0.0015)];
+        assert!(select(&two).is_none(), "no middle in the common part");
+        let (g, (low, high)) = overlap(&two).unwrap();
+        assert_eq!(g.len(), 2);
+        assert!((low + 0.0275).abs() < 1e-12 && (high + 0.027).abs() < 1e-12);
+        // Apart, or half against half: nobody is believed.
+        assert!(overlap(&[c(0, 0.0, 0.001), c(1, 0.1, 0.001)]).is_none());
+        let four = [
+            c(0, 0.0, 0.01),
+            c(1, 0.001, 0.01),
+            c(2, 1.0, 0.01),
+            c(3, 1.001, 0.01),
+        ];
+        assert!(overlap(&four).is_none());
+        assert_eq!(overlap(&four[..3]).unwrap().0.len(), 2);
+        assert!(overlap(&[]).is_none());
     }
 
     #[test]

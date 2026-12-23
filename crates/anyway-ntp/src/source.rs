@@ -33,6 +33,7 @@ use crate::client::{Reject, Request, Response};
 use crate::filter::{ClockFilter, Estimate};
 use crate::packet::{Leap, Packet, ReferenceId};
 use crate::select::Candidate;
+use crate::system::STEPT;
 use crate::time::{Timestamp, log2_seconds};
 use crate::{MAXDISP, MAXPOLL, MAXSTRAT, MINPOLL, PHI};
 
@@ -41,6 +42,13 @@ use crate::{MAXDISP, MAXPOLL, MAXSTRAT, MINPOLL, PHI};
 pub const UNREACH: u32 = 24;
 /// Requests in a burst (RFC 5905 Figure 29, BCOUNT).
 pub const BCOUNT: u8 = 8;
+/// Polls without an answer after which a dummy goes into the filter
+/// (section 13.2).
+const DUMMY_POLLS: u32 = 3;
+/// Answers in a filter that need no burst to add to them.
+const FULL: usize = 6;
+/// Requests when it is asked out of turn ([`Source::ask_now`]).
+const ASK_COUNT: u8 = 4;
 /// Seconds between the requests of a burst (section 13.2).
 pub const BURST_SPACING_S: f64 = 2.0;
 /// The highest poll exponent a RATE kiss raises the poll to: 13, two
@@ -157,6 +165,9 @@ pub struct SourceStats {
     pub refused: u64,
     /// RATE kisses.
     pub rate_kisses: u64,
+    /// Times an answer contradicted those before: its clock was set, or this
+    /// one ran off.
+    pub set: u64,
 }
 
 /// One source. See the module documentation.
@@ -172,8 +183,12 @@ pub struct Source {
     filter: ClockFilter,
     outstanding: Option<Request>,
     asked_s: f64,
+    /// Whether it was asked since it was last reset.
+    asked: bool,
     /// Polls fall on this moment and whole intervals from it.
     grid_s: f64,
+    /// Whether its filter is to be filled by a burst as soon as one may go.
+    refill: bool,
     /// When the last burst started.
     burst_s: f64,
     /// Polls (a burst is one) since the last good answer.
@@ -205,7 +220,9 @@ impl Source {
             },
             outstanding: None,
             asked_s: f64::NEG_INFINITY,
+            asked: false,
             grid_s: now_s,
+            refill: false,
             burst_s: f64::NEG_INFINITY,
             silent: 0,
             rate_floor: i8::MIN,
@@ -223,10 +240,14 @@ impl Source {
     }
 
     /// Seconds to the next poll: the point of the grid nearest to an
-    /// interval from now.
+    /// interval from now, the earlier one of two as near.
     fn next_poll_in(&self, now_s: f64) -> f64 {
         let i = self.interval_s();
-        let next = ((now_s + i - self.grid_s) / i).round() * i + self.grid_s;
+        // (When the interval has just doubled, half of the new one, not one
+        // and a half: nobody is to be left unasked for longer than the
+        // longest poll, but for the little a request may be late by.)
+        let slots = (now_s + i - self.grid_s) / i;
+        let next = (slots - 0.55).ceil() * i + self.grid_s;
         next - now_s
     }
 
@@ -292,6 +313,7 @@ impl Source {
         let (request, packet) = Request::new(nonce, sent, self.poll);
         self.outstanding = Some(request);
         self.asked_s = now_s;
+        self.asked = true;
         self.stats.sent += 1;
         Some(packet)
     }
@@ -355,21 +377,39 @@ impl Source {
     fn good(&mut self, r: &Response, now_s: f64) -> Received {
         self.stats.good += 1;
         self.reach |= 1;
-        self.silent = 0;
-        if self.unreach > 0 {
-            self.unreach = 0;
-            // It answers again after all: a burst fills its empty filter,
-            // which would take hours at long polls.
-            if self.cfg.iburst
-                && self.rate_floor == i8::MIN
-                && self.burst_left == 0
-                && self.filter.valid() == 0
-                && now_s - self.burst_s >= BURST_REST_S
-            {
+        // Its clock was set since it was last asked, or this one ran off: what
+        // it said before is not to outweigh this, as it would for hours at
+        // long polls.
+        let m = r.measurement;
+        let its_s = r.root_delay_s / 2.0 + r.root_dispersion_s;
+        let within_s = m.delay_s / 2.0 + m.dispersion_s;
+        let set = self
+            .filter
+            .contradicted_by(m.offset_s, within_s, its_s, now_s);
+        if set {
+            self.filter.move_to(m.offset_s, m.delay_s, STEPT);
+            self.stats.set += 1;
+        }
+        // It answers again after all: a burst fills its filter, which is
+        // empty, or has dummies in it since the third poll without an
+        // answer, and would take hours at long polls.
+        let missed = self.silent > DUMMY_POLLS || (self.unreach > 0 && self.filter.valid() == 0);
+        self.refill = (self.refill && self.filter.valid() < FULL) || missed;
+        if self.refill && self.cfg.iburst && self.rate_floor == i8::MIN && self.burst_left == 0 {
+            if now_s - self.burst_s >= BURST_REST_S {
+                self.refill = false;
                 self.burst_left = BCOUNT - 1;
                 self.burst_s = now_s;
                 self.next_s = now_s + BURST_SPACING_S;
+            } else {
+                // The last one was in vain, or in part, when the network came
+                // back in its middle: as soon as it has rested.
+                self.next_s = self.next_s.min(self.burst_s + BURST_REST_S);
             }
+        }
+        self.silent = 0;
+        if self.unreach > 0 {
+            self.unreach = 0;
             // Back to the configured range after a back-off.
             self.poll = self
                 .poll
@@ -384,7 +424,6 @@ impl Source {
             reference_id: r.reference_id,
             reference_time: r.reference_time,
         });
-        let m = r.measurement;
         Received::Sample(
             self.filter
                 .add(m.offset_s, m.delay_s, m.dispersion_s, now_s),
@@ -412,6 +451,19 @@ impl Source {
         }
     }
 
+    /// Asks at least every 2^`most` s from `now_s` on, if it answers. Not
+    /// more often than `minpoll` or a RATE kiss allows; and one that does
+    /// not answer keeps its back-off.
+    pub fn poll_at_most(&mut self, most: i8, now_s: f64) {
+        let most = most.max(self.cfg.minpoll).max(self.rate_floor);
+        if self.poll > most && self.reach != 0 {
+            self.poll = most;
+            if self.burst_left == 0 {
+                self.next_s = self.next_s.min(now_s + self.next_poll_in(now_s));
+            }
+        }
+    }
+
     /// One step shorter, down to `minpoll`.
     pub fn poll_down(&mut self) {
         if self.poll > self.cfg.minpoll.max(self.rate_floor) && self.poll <= self.cfg.maxpoll {
@@ -430,7 +482,9 @@ impl Source {
             let rested = self.burst_s + BURST_REST_S;
             self.next_s = now_s.max(rested.min(now_s + log2_seconds(self.cfg.minpoll)));
         }
+        self.refill = false;
         self.silent = 0;
+        self.asked = false;
         self.filter.clear();
         self.outstanding = None;
         self.reach = 0;
@@ -447,6 +501,24 @@ impl Source {
         if self.rate_floor == i8::MIN && self.burst_left == 0 {
             let soonest = now_s.max(self.asked_s + log2_seconds(MINPOLL));
             self.next_s = self.next_s.min(soonest);
+            // (Four times, 2 s apart, if its last burst has rested: one lost
+            // answer must not pass for having nothing to say.)
+            if self.cfg.iburst && now_s - self.burst_s >= BURST_REST_S {
+                self.burst_left = ASK_COUNT;
+                self.burst_s = now_s;
+            }
+        }
+    }
+
+    /// The poll starts at its shortest again, from now on: after a gap in
+    /// the answers there is an offset to steer out.
+    pub fn poll_shortest(&mut self, now_s: f64) {
+        let shortest = self.cfg.minpoll.max(self.rate_floor);
+        if self.poll > shortest && self.poll <= self.cfg.maxpoll {
+            self.poll = shortest;
+            if self.burst_left == 0 {
+                self.next_s = self.next_s.min(now_s + self.next_poll_in(now_s));
+            }
         }
     }
 
@@ -494,6 +566,30 @@ impl Source {
         self.burst_left > 0
     }
 
+    /// Whether it has been asked in full since the start or the last reset,
+    /// and waited for.
+    pub fn asked_in_full(&self, now_s: f64) -> bool {
+        self.asked && !self.in_burst() && !self.waiting(now_s)
+    }
+
+    /// What its best answer kept says of the clock, and how far that may be
+    /// off by that answer alone, without what the filter counts for the
+    /// missing ones, s.
+    pub fn said(&self, now_s: f64) -> Option<(f64, f64)> {
+        let v = self.vars?;
+        let its_s = v.root_delay_s / 2.0 + v.root_dispersion_s;
+        let kept = self.filter.stages().iter().filter(|s| s.valid);
+        kept.map(|s| (s.offset_s, s.delay_s / 2.0 + s.dispersion_at(now_s) + its_s))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
+    /// Whether it has been asked after `since_s`, and has not answered.
+    pub fn silent_since(&self, since_s: f64, now_s: f64) -> bool {
+        self.asked_s > since_s
+            && self.asked_in_full(now_s)
+            && self.newest().is_none_or(|n| n.at_s <= since_s)
+    }
+
     /// The reach register.
     pub fn reach(&self) -> u8 {
         self.reach
@@ -514,9 +610,15 @@ impl Source {
         self.filter.estimate()
     }
 
-    /// The clock was moved ahead by `by_s` by steering it.
-    pub fn slewed(&mut self, by_s: f64) {
-        self.filter.slewed(by_s);
+    /// The clock was moved ahead by `by_s` by steering it, give
+    /// or take `within_s`.
+    pub fn slewed(&mut self, by_s: f64, within_s: f64) {
+        self.filter.slewed(by_s, within_s);
+    }
+
+    /// The samples kept, newest first.
+    pub fn stages(&self) -> [crate::filter::Stage; crate::filter::NSTAGE] {
+        *self.filter.stages()
     }
 
     /// The newest sample, if the newest stage holds one.
@@ -842,6 +944,38 @@ mod tests {
         // No burst either, though the reset left it unreachable.
         exchange(&mut s, next, 0.0, 0.001, &state());
         assert!((256.0..512.0).contains(&(s.next_s() - next)));
+    }
+
+    #[test]
+    fn a_limit_on_the_poll_gives_way_to_a_rate_kiss_and_to_silence() {
+        let mut s = Source::new(SourceConfig::default(), -20, 0.0).unwrap();
+        let mut t = 0.0;
+        for _ in 0..20 {
+            exchange(&mut s, t, 0.0, 0.001, &state());
+            s.poll_up();
+            t = s.next_s();
+        }
+        assert_eq!(s.poll_exponent(), 10);
+        s.poll_at_most(8, t - 1000.0);
+        assert_eq!(s.poll_exponent(), 8);
+        assert!(s.next_s() - (t - 1000.0) <= 384.0, "asked soon");
+        // The server wants less: as it says.
+        let t = s.next_s();
+        let mut req = ask(&mut s, t).unwrap();
+        req.header.poll = 11;
+        let kiss = crate::server::kiss(&req, ReferenceId(*b"RATE")).unwrap();
+        assert!(matches!(s.receive(&kiss, ts(t), t), Received::Slowed(11)));
+        s.poll_at_most(8, t + 1.0);
+        assert_eq!(s.poll_exponent(), 11);
+        assert!(s.next_s() - t >= 2048.0, "{}", s.next_s() - t);
+        // One that does not answer backs off all the same.
+        let mut s = Source::new(SourceConfig::default(), -20, 0.0).unwrap();
+        for _ in 0..60 {
+            let t = s.next_s();
+            ask(&mut s, t).unwrap();
+            s.poll_at_most(8, t);
+        }
+        assert_eq!(s.poll_exponent(), 10);
     }
 
     #[test]

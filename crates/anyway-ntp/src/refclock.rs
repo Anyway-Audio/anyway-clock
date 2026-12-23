@@ -128,9 +128,23 @@ impl Refclock {
         self.filter.estimate()
     }
 
-    /// The clock was moved ahead by `by_s` by steering it.
-    pub fn slewed(&mut self, by_s: f64) {
-        self.filter.slewed(by_s);
+    /// The reference's own stated error and the filter's jitter, s: how far
+    /// it should be from another that is right. Without the filter's
+    /// dispersion, which is seconds at first, and with no more than 1 ms of
+    /// jitter: a clock that jumps would excuse itself with either.
+    pub fn stated_error_s(&self) -> Option<f64> {
+        Some(self.error_s + self.estimate()?.jitter_s.min(1e-3))
+    }
+
+    /// The clock was moved ahead by `by_s` by steering it, give
+    /// or take `within_s`.
+    pub fn slewed(&mut self, by_s: f64, within_s: f64) {
+        self.filter.slewed(by_s, within_s);
+    }
+
+    /// The samples kept, newest first.
+    pub fn stages(&self) -> [crate::filter::Stage; crate::filter::NSTAGE] {
+        *self.filter.stages()
     }
 
     /// The newest sample, if the newest stage holds one.

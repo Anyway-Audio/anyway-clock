@@ -57,12 +57,12 @@ What chrony does for us today, and what replaces it:
 | Steering the system clock (its own PLL) | **not ours to write**: the combined offset goes to Stream's `SysSync` and the shared servo (below). RFC 5905's s11.3 discipline and s12 clock-adjust are replaced, as that section allows | 4 |
 | `makestep 1 3` | the shared `StepPolicy`, plus "step only in the first N updates" | 4 |
 | NTP server, `allow`, `ratelimit interval 3 burst 8 leak 2` | stateless answer (s9.2 FXMIT, built in phase 1), the same `[ntp] allow` list, a per-address limiter with chrony's documented interval/burst/leak meaning, optional KoD RATE | 2 |
-| `refclock PHC ... tai refid GNSS` | a PHC refclock read through Stream's `RealtimeReader` (`PTP_SYS_OFFSET_PRECISE`/`EXTENDED`), TAI less TAI-UTC from the shared leap table | 4 |
+| `refclock PHC ... tai refid GNSS` | a PHC refclock read through Anyway Base's `phc::PhcReader` (`PTP_SYS_OFFSET_PRECISE`/`EXTENDED`), TAI less TAI-UTC from the shared leap table | 4 |
 | `refclock SHM`/`SOCK` (gpsd) | not needed: we read GNSS state ourselves. A PPS refclock (`/dev/ppsN`, the RFC 2783 interface) for boards without a PHC | 4 |
 | `chronyc selectopts GNSS +/-noselect` | an in-process **gate with a lease**: `anyway-clock serve` grants "GNSS selectable for 90 s" each pass; no grant, no stratum 1. A crashed or hung `serve` drops stratum 1 by itself, with no `ExecStopPost` | 4 |
 | `chronyc tracking`, `sources`, `serverstats`, `clients` | `anyway-ntpd` query commands over a local Unix socket, JSON; no network control protocol (mode 6 and 7 are refused by the codec; RFC 8633 s3.4) | 5 |
 | `leapsectz`, leap status, kernel leap insertion | the shared `LeapTable` (leap-seconds.list), the kernel's `STA_INS`/`STA_DEL` through the shared `SystemClock::set_leap`, and LI in answers only on the last day of the month (RFC 8633 s3.7) | 4 |
-| `rtcsync` | the kernel's own 11-minute copy to the RTC (chrony.conf(5)), which runs while the kernel holds the clock synchronised (`STA_UNSYNC` clear); whether the shared `SystemClock` leaves it so is UNVERIFIED | 4 |
+| `rtcsync` | the kernel's own 11-minute copy to the RTC (chrony.conf(5)), which runs while the kernel holds the clock synchronised: the daemon tells it so, with the errors (`SystemClock::set_errors`) | 4 |
 | `driftfile` | the servo's frequency saved and restored | 4 |
 | NTS (RFC 8915) | later | 6 |
 | Interleaved mode (RFC 9769) | later: needs transmit timestamps | 6 |
@@ -387,7 +387,7 @@ least delay keeps the dispersion of a filter with seven dummies, nearly
 polls on. (Appendix A, which is not normative, computes them each time.)
 
 The evidence, from `anyway-ntpd/tests/closed_loop.rs`
-(`the_departures_from_rfc_5905_compared`, `-- --ignored --nocapture`):
+(`the_departures_from_rfc_5905_compared`, `TABLE=1`, `-- --nocapture`):
 the whole loop with a simulated Pi crystal, 10 seeds, two days at 64 to
 1024 s polls (the public pool: to 256 s), the first six hours left out.
 RMS error, median and worst seed, ms; "understated" where the true error
@@ -504,6 +504,18 @@ Every figure given here before for polls of 256 s and more had one or
 both faults in it. So had the comparison of the servos: PI looked better
 at long polls because Kalman was partly deaf.
 
+### Where the servo's first idea of the noise comes from
+
+From the system jitter of the first update, which has the servers'
+differences in it. On the bench one slow server made that 24 ms where the
+readings scattered by 5, and the estimated error stayed too large for an
+hour. The typical server's own jitter instead was tried and dropped
+(2026-12-22, simulated, 60 runs of two hours on nine kinds of path): with
+one slow server the largest estimate after ten minutes was 2.0 ms for 4.8,
+but where servers differ by 8 ms and a fifth of the answers is lost, the
+RMS error was 8.3 ms for 4.6, and it said "locked" with the clock up to
+60 ms off. The caution is worth its price.
+
 ### Which servo, and how long a poll
 
 `the_servos_by_poll_interval`: polls held fixed, newest samples, 10
@@ -601,6 +613,108 @@ is done.
 - **Nothing spins**: a request that cannot be sent waits for the next
   poll, clocks that cannot be read are tried once a second, and one
   request's socket is read 16 datagrams a pass, 64 in all.
+- **Servers that differ still set the clock.** When no majority of them
+  agrees, section 11.2.1 gives no update, and the clock stays where it is:
+  two servers 10 ms apart left one 40 s wrong for good. Now they are
+  allowed for by as much more as they differ, and the clock goes to their
+  middle, if they differ by less than the step threshold (125 ms, and 188
+  once it is so, or it would come and go at the edge), or if the clock is
+  off by more than three times what they differ by. The error stated
+  reaches to the farthest of them. If they are farther apart than that and
+  the clock is among them, it is left, as by the RFC.
+- **A majority is one of all**, not of those the clustering leaves (section
+  11.2.2 prunes to three: of two camps of three, two and one). It is
+  counted over the servers that passed the selection and those within 125
+  ms of them. Without one, every such server is in the error stated.
+- **A step of more than 1000 s needs a date they agree on**: three servers
+  at least, and most of all that were heard in their last eight polls,
+  within 125 ms of one another. Those must have passed the selection, but
+  most of those that did is not enough (a server that states a lot of itself
+  passes it far off), nor most of those fit to use at the moment (right ones
+  that lose answers often are not). Until those that agree are most of all
+  that are configured, the others have five minutes from then to be heard.
+  The limit: three false servers that agree set the date if they are most of
+  all that are heard after those five minutes. That is so when the right
+  ones are silent, and can be when they are late and lose a lot: four right
+  ones from 250 s on beside three false ones, with half of the answers lost,
+  11 of 150 runs (2 with 30 % lost, 59 with 70 %; none where the right ones
+  were there from the start). With a small lie the same goes for the error
+  stated: five right servers, four false ones together 0.167 s off, half of
+  the answers lost, and once more false ones were heard than right: 167 ms
+  off, 156 stated (hostile world, seed 11000436). The middle of two dates is nobody's.
+- **A step goes to what they agree on**, or it is not made: within the
+  interval agreed on and what the crystal may do between the two readings
+  it is worked out from, never a share of the step. The step itself serves
+  nothing: new answers that pass the ordinary rules do, and the error stated
+  then reaches every server that agreed
+  (`a_step_to_a_date_is_served_by_new_answers_and_states_the_spread`).
+- **What they say is stated when nothing can be made of it.** If no update
+  comes of new answers (no majority, or a round still coming in), and
+  servers that agreed on the last one say the clock is further off than is
+  stated, that is stated, growing by 121 ppm, and they are asked soon.
+- **The middle decides nothing**: once the servers agree, the first step is
+  still to come.
+- **A server whose own clock was set** shows it by an answer that cannot
+  be true together with one kept. So does every server when this clock's
+  crystal changes, and one answer does not tell the two apart. Either way
+  the new offset is gone by: what was kept is moved to it, and what they
+  differed by (up to 125 ms) is added to its dispersion. No server becomes
+  unfit by it, or a crystal's change would take them all. No burst follows:
+  a server that jitters would be asked all the time
+  (`servers_that_jitter_are_not_asked_all_the_time`). In simulation four
+  servers that jitter by 1 ms on paths of 0.2 ms are asked 43 times an hour
+  each, 61 with 30 % of the answers lost; quiet ones 6 to 7 times.
+- **A crystal that changes** (its frequency by tens of ppm, at a poll of
+  1024 s) shows in the rates of a majority of the servers; a server that
+  was set shows one that no other does. (A server alone has to show it
+  twice.) The servo holds such offsets for outliers, some eight of them:
+  if all of the interval agreed on is on one side of zero and the servo
+  does not act on it, it starts afresh, and the servers are asked soon. (Not
+  with a reference clock, whose noise it holds back rightly:
+  `a_noisy_card_is_smoothed`.) In
+  simulation, for a change of 30 to 100 ppm: within 5 ms again in 5000 s,
+  mostly far sooner, and never unserved. Until the first answers after it,
+  nothing shows it: the clock leaves by more than the 15 ppm allowed for,
+  and may be off by more than stated. At 60 ppm that was for up to 582 s
+  and by up to 26 ms, at 100 ppm 772 s and 66 ms; with 40 % of the answers
+  lost 1669 s and 142 ms. (Paths alike both ways.) Within the 15 ppm allowed
+  for, never, even with the whole path on one side and every server wrong by
+  99 % of what it states: 0 of 1620 runs. With steps of 25 ppm in that world
+  8 of 540, by up to 10 ms for up to 1330 s, all with 40 % lost. With 10 ms
+  paths, a change of 30 ppm is told from the
+  paths' own error only at some 3 polls; and at 100 ppm the clock was off by
+  up to 0.20 s on the way, in 5000 runs.
+  (`a_crystal_that_jumps_is_followed`)
+- **The clock gets set, and soon.** `the_clock_gets_set_and_soon` holds
+  this over random mishaps, from an error of a millisecond to ten years:
+  a start, a clock set wrong or woken wrong, gaps, a card that goes, comes
+  back or comes late, up to two false servers among eight. 10 minutes
+  after the last of them the clock is within the error stated and served,
+  if a right card is there or at least three right servers that are most
+  of them; after an outage in 27 minutes, as a server may not be asked for
+  1024 s. `two_camps_of_servers_are_stated_and_got_over` does the same for
+  an even split, from 2 ms to hours apart: never understated, and right
+  again 27 minutes after they agree.
+- **A minority does not steer.** Where answers are lost, a false server
+  can be the only one with enough of them to be used, or the only one to
+  answer in a round. In a round the others vote by the best answer kept of
+  them; if no majority agrees, nothing is steered. While servers that
+  have answered too, but lack answers in their filters, put the clock
+  somewhere else and outnumber it, the clock is neither steered nor
+  stepped by it, and the error stated reaches to where they put it.
+- **A gap in the answers.** When what the last reading said has been
+  steered out and the next is overdue, the steering stops there and the
+  clock keeps the crystal's frequency; the servo alone would go on for two
+  and a half polls and run as far past the right time again. The same when
+  an update has nothing to steer by. When the answers are back the servo
+  starts afresh and the polls are short again.
+- **The crystal's frequency** is estimated beside the servo, with how far
+  it may be off, from each server by itself: two of its answers, and what
+  the clock was adjusted by in between. A server that lies by a constant
+  shows it as well as any; samples of several servers taken for one would
+  show their differences (it was up to 140 ppm wrong that way). What a servo has learnt from a source that was wrong, or
+  in the middle of steering, is held to it. Until it is known, the error
+  stated grows by as much more, and so does that of the samples kept.
 - **Leap seconds** come from the leap table while it has not expired.
   Without one, a reference clock or three servers must announce it.
 
@@ -623,12 +737,155 @@ What it does with the rest of the kernel's clock state:
   it dies, the kernel's own error grows by 500 ppm until it sets the bit
   itself.
 
+### Reference clocks read here
+
+A `[[refclock]]` with `phc = "/dev/ptpN"` or `pps = "/dev/ppsN"` is read
+by the daemon, through Anyway Base's readers; without either its samples
+come over the control socket, and one that is read here takes none from
+there.
+
+- **A thread for each, holding nothing while it reads.** A driver may keep
+  a reading waiting without limit. The daemon serves, answers and stops all
+  the same. A device that does not open or fails is tried again every 10 s
+  and said once in the log.
+- **`error_s` has to be given**: how far the reference may be from UTC.
+  Reading a card's clock says how the system clock stands to it, not how
+  right it is. It is the root dispersion served.
+- **A card on TAI** (the default) is taken to UTC with the leap-second
+  table alone. With no table, or an expired one, the card gives no time:
+  an expired table does not know of a leap second announced since, and
+  the answer would be wrong by a whole second. From 60 days before it
+  expires the daemon says so, in the log once a day and as
+  `leap_table_warning` in `tracking`. **The table comes with the package
+  `tzdata`** (Debian, Raspberry Pi OS and Fedora:
+  `/usr/share/zoneinfo/leap-seconds.list`), so an ordinary system update
+  brings a new one, twice a year; it is read again every five minutes,
+  without a restart. The one of `tzdata` 2026f is good until 2027-06-28.
+  A later idea, not built: servers that agree could confirm the whole
+  second of TAI - UTC while the table is out of date, since they need only
+  be right to half a second for that.
+- **A pulse says neither which second it marks nor whether its edge is the
+  right one.** While a reference clock with a full time is usable, a pulse
+  that is further from it than both their stated errors is doubted. With
+  servers alone beside it, a pulse is doubted as soon as it is outside the
+  interval they agree on: how small an error that shows depends on how
+  near they are, so check the edge all the same. A doubt lasts until a
+  full time, or servers whose interval holds the pulse, clear it; that the
+  other falls silent does not.
+- **What contradicts a reference is in the error stated.** On every answer
+  the client keeps what the server says less what the reference says,
+  which does not depend on the clock being steered. By how much the
+  servers together differ from the reference that leads is added to the
+  root dispersion, in full, also inside their interval: a fault there
+  would show in nothing else. The cost: beside internet servers whose
+  paths are uneven by some milliseconds, a right receiver states those
+  milliseconds. Two references that differ, with no servers to say which
+  is right, state their difference. A reference that contradicts the rest
+  is not "locked" on beyond 5 ms, and `tracking` says so
+  (`contradicted_by_s`).
+- **A reference may drift between the servers' answers**, a card nobody
+  disciplines for one, and the clock with it. Its own samples show the
+  rate it asks of the crystal, and the servers have shown the crystal's:
+  the difference, and what is not known of it, is counted from the
+  servers' last word on. When fewer than two servers have spoken in 2048 s
+  that ends, and the reference is trusted alone, as with no servers: their
+  silence does not stop a right receiver. A drift that had been seen goes
+  on counting then, for as long as they are silent. What that leaves:
+  - A drift too slow to be seen yet when they fall silent is stated only
+    for those 2048 s. A card that drifts by 2 ppm was understated from
+    three hours on, by up to 58 ms after eleven. No figure that holds for
+    good can be given: any rate allowed for would end in a second, and a
+    right receiver would stop being served because its servers are gone.
+    With no servers at all it is the same.
+  - A right receiver can be taken for a drifting one, when the crystal
+    changes by 10 ppm an hour while the servers are silent for days: it
+    states more and more, and in some runs of 60 was not served for a
+    while. That errs on the safe side.
+- **While a reference leads, the servers are asked at least every 256 s**,
+  since only they can show that it drifts. That is still polite: public
+  servers are made for polls of 64 to 1024 s, and it is one request each.
+  What slows it down goes first: a server that says so (a RATE kiss), the
+  back-off for one that does not answer, and a longer `minpoll`. The
+  requests of one machine go out together, on a grid that begins at a
+  random moment, so that many machines do not ask at once.
+- **What this costs**, simulated, in the error a right receiver states, on
+  average (and at the most). 5.0 ms of it is the RFC's MINDISP.
+
+  | Beside the receiver | Asked every 256 s | Every 1024 s, before |
+  |---|---|---|
+  | no servers | 5.0 (5.0) | 5.0 (5.0) |
+  | LAN servers | 5.4 (5.9) | 7.2 (10) |
+  | paths of 10 ms, even | 5.7 (6.7) | 7.5 (11) |
+  | the same, 0.5 ms uneven each way | 6.1 (7.0) | 7.8 (11) |
+  | the same, 2 ms uneven each way | 7.6 (8.5) | 9.3 (13) |
+  | servers that fell silent | 18 to 19 | (not measured) |
+
+  The last is for as long as they are silent: a drift may have begun in the
+  2048 s before that was noticed. With servers alone the distance stated is
+  wider by 1 to 4 % than before.
+- **A reference that appears, comes back or jumps** has the servers asked
+  at once, and leads when they have answered or failed to.
+- **The rule for all of it: the true error is never past the error
+  stated.** `the_true_error_is_never_past_the_error_stated` holds it over
+  random clocks (up to 100 ppm off), servers, references and faults, with
+  either servo, noisy paths, up to 60 % of the answers lost and the
+  network down for up to 4000 s, and references that drift, on made-up
+  time (`RUNS` and `FROM` for more seeds than the usual 60).
+  `a_liar_where_answers_are_lost_is_in_the_error_stated` does it for
+  twelve hours with one false server among three or four, its lie growing
+  by up to 20 ppm. Not held: with a lie that grows by 50 to 100 ppm and a
+  third or more of the answers lost, the true error was past the one stated
+  in 4 of 6000 runs, by 0.8 ms at the most. What it leaves out, since
+  no client can know it: false servers in the majority; a wrong reference
+  that showed no drift while servers answered, once fewer than two right ones
+  were heard in the last 4096 s, or while the network is down; and
+  servers' own errors under 0.1 s and the unevenness of their paths, which
+  are allowed for on top.
+- **The right to the devices** is not in `anyway-ntpd.service`, which hides
+  them all. `anyway-ntpd-refclock.conf` allows the two kinds, to read, and
+  `contrib/udev/70-anyway-ntpd.rules` gives the daemon's user the right by
+  an access list (package `acl`), so that a ptp4l which has the card
+  through the group `clock` (systemd 258 and later) keeps it (run with
+  systemd 262 and KVM's card: a user of `clock` can still open it for
+  writing, the daemon's only for reading). That cannot
+  set a card's clock: the kernel wants a descriptor open for writing for
+  that. Kernels before about 6.15 do let a read-only one change what the
+  card's pins do (UNVERIFIED for Raspberry Pi OS's 6.12); this daemon has
+  no code that does.
+- **A device is trusted by its path**, and `/dev/ptp0` can be another card
+  after a driver is loaded again. The log says what the kernel calls the
+  device when it is opened, and warns when that has changed. Better to
+  give a link that stays with the card: provisioning makes
+  `/dev/ptp-<port>`, and a udev rule with `SYMLINK+=` does it for any
+  other. If the driver is loaded after the daemon has started, restart
+  the daemon: systemd looks up the device numbers it allows at the start.
+- **A read that hangs in a driver** holds up nothing else; after 10 s the
+  log says so.
+- **A leap second** is not known to a card's clock or a pulse. While there
+  is no leap-second table in force, one that most of at least three
+  servers announce is taken from them, also while a reference clock leads.
+  Fewer are not acted on, and the log says so on the day.
+
+Before the first step, and while the root distance is a second or more,
+nothing is served and the kernel is not told "synchronized": a clock known
+to be seconds off is no time to give, however large an error goes with
+it.
+
+All of this was run in a virtual machine under systemd (kernel 7.3.10,
+Debian 13): KVM's clock as the card, a test module's pulse, and the
+system clock itself, set 4.5 s wrong: one step, then under 0.1 µs from
+the reference, through a restart and a kill. It showed two faults, both
+fixed here: the kernel was told "synchronized" before the step, and a
+pulse 238 ms from the card's clock was followed. No card and no receiver
+has been read by it yet.
+
 ### Bench run B2: the system clock, from servers only
 
 For a Raspberry Pi that nothing else relies on, attended, with **access to
 its console** (screen and keyboard, or serial): if the network's logins
 depend on the time, a wrong clock locks them out. No reference clock.
-Never run yet: every step here is a plan. Not across 31 December (or any
+Its first ten minutes (step 4) were run on 2026-12-22, on Raspberry Pi
+OS; what they showed is at the end. Not across 31 December (or any
 end of a month), and without suspending the machine.
 
 The unit is started, never enabled, so after a reboot the machine's own
@@ -643,12 +900,21 @@ is installed). Commands are for a root shell, in one directory.
 What it is measured against: the card's clock, kept on a grandmaster's
 time by a ptp4l with hardware timestamps, follower only. That may run
 beside the daemon; phc2sys may not. The daemon does not see the card.
+Where there is no card clock to trust: other servers than the daemon's
+own, asked by a small program that only reads. (Not `chronyd -Q`: it
+sets nothing, but the daemon takes any chronyd without `-x` for another
+one that steers, and stops.) Their own error is then in every figure,
+some milliseconds for public ones, so the limits below cannot be tighter
+than that.
 
-1. **Record what is there** (`adjtimex` is a Debian package):
+1. **Record what is there.** Raspberry Pi OS comes without `adjtimex`,
+   and without `hwclock` (package `util-linux-extra`), which is only of
+   use where there is an RTC:
    ```
+   apt-get install adjtimex
    systemctl list-units --type=service | grep -Ei 'chron|timesync|ntp|phc2sys|ptp4l' | tee units.txt
    adjtimex --print | tee adjtimex.before
-   hwclock -r | tee hwclock.before              # fails where there is no RTC
+   ls /dev/rtc0 && hwclock -r | tee hwclock.before
    timedatectl | tee timedatectl.before
    phc_ctl eth0 cmp                             # the card is on TAI, 37 s ahead
    ```
@@ -660,7 +926,7 @@ beside the daemon; phc2sys may not. The daemon does not see the card.
 2. **Install** the program as `/usr/local/bin/anyway-ntpd`, then from
    the repository:
    ```
-   install -m 0644 contrib/sysusers.d/anyway-ntpd.conf /etc/sysusers.d/
+   install -D -m 0644 contrib/sysusers.d/anyway-ntpd.conf /etc/sysusers.d/anyway-ntpd.conf
    systemd-sysusers /etc/sysusers.d/anyway-ntpd.conf
    install -m 0644 contrib/systemd/anyway-ntpd.service /etc/systemd/system/
    install -D -m 0644 contrib/systemd/anyway-ntpd-steer.conf \
@@ -732,12 +998,22 @@ beside the daemon; phc2sys may not. The daemon does not see the card.
    systemctl daemon-reload
    adjtimex --tick 10000 --frequency FREQUENCY   # from adjtimex.before
    systemctl start KEEPER
-   timedatectl; date -u; hwclock -r
+   timedatectl; date -u                          # and hwclock -r, with an RTC
    ```
    If the date is wrong and KEEPER does not put it right within a minute,
    set it by hand from another clock (`date -u -s`), then `hwclock -w`
    where there is an RTC. If the machine cannot be reached: a power
    cycle, and then, at the console, the date before anything else.
+
+**The first ten minutes, run on a Raspberry Pi on 2026-12-22** (four
+public servers, measured against three others). systemd-timesyncd had left
+the clock 40 to 51 ms slow. It was under 1 ms after some four and a half
+minutes, without a step (the first step is for more than 125 ms), and
+within about 3 ms from then on. The tick stayed at 10000. At the stop the
+journal said "the clock is left at -10797 ppb", `adjtimex` had -707620
+(-10797 x 65.536), and `NTPSynchronized` went to `no`. The state was still
+"locking: estimated error 4.8 ms, at most 52.2 ms": the estimate had
+not stayed within 5 ms to the next poll yet.
 
 ### Time and trust in the client
 
@@ -802,13 +1078,6 @@ Proofs:
 | A gated reference clock fed over the control socket | same | no update before the grant, stratum 1 GNSS after, none after revoking |
 
 Not done yet, and why:
-
-- Reading the card's clock and a PPS on the device. Stream's PHC
-  reader (`PTP_SYS_OFFSET_*`, ioctls with `unsafe`) is in
-  `anyway-stream`, not in the shared crate, and `anyway-ntpd` forbids
-  unsafe code. Until it moves, samples come in over the control socket
-  (`refclock`), as chrony's SOCK refclock takes them. Owner question
-  below.
 - Drift saved across restarts, systemd notify and watchdog: phase 5.
 
 ## Owner questions (phase 3 and 4)
@@ -820,11 +1089,7 @@ Not done yet, and why:
    unsynchronised answer); (c) send nothing until synchronised.
    Recommended: (a) for now. Clock's status and the tests read INIT, and
    an appliance restarting is not secret on a LAN.
-2. Where the card's clock and the PPS are read for the daemon:
-   (a) move Stream's PHC reader (and a PPS reader) into
-   `anyway-clock-discipline`'s `linux` module, so `anyway-ntpd` reads
-   them in-process; (b) keep feeding samples over the control socket
-   from a Stream tool; (c) both. Recommended: (a).
+2. (Answered: in the daemon itself; see "Reference clocks read here".)
 3. Publishing `anyway-clock-discipline` so the git pin can go:
    (a) with the next Stream release; (b) now as a beta; (c) keep the pin
    until 1.0. Recommended: (a).
