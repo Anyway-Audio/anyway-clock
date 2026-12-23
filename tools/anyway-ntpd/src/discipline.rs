@@ -323,8 +323,9 @@ impl Crystal {
         self.ppb += gain * off_ppb.clamp(-most, most);
         self.var *= 1.0 - gain;
         if off_ppb.abs() > most {
-            // Or it was taken for known too early.
-            self.var = (16.0 * self.var.max(seen_var)).min(Self::FOUND_STD_PPB.powi(2));
+            // Or it was taken for known too early: by as much as it was off.
+            let var = (16.0 * self.var.max(seen_var)).max(off_ppb.powi(2));
+            self.var = var.min(Self::FOUND_STD_PPB.powi(2));
         }
     }
 }
