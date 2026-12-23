@@ -238,6 +238,8 @@ pub struct ClientCore {
     /// Whether the clock has been set, or found right, since the start (or
     /// since someone else set it).
     set_once: bool,
+    /// Whether the servers have had their say ([`ClientCore::servers_heard`]).
+    heard: bool,
     /// Up to when the samples kept follow the steering.
     accounted_s: f64,
     /// The reference clock it is led by.
@@ -257,6 +259,8 @@ pub struct ClientCore {
     leaps: Option<LeapTable>,
     /// What was last said of it in the log.
     leap_said: Option<String>,
+    /// The leap second announced and not acted on, as last logged.
+    unheeded_said: Option<String>,
     refresh_s: f64,
     /// The clock's frequency before this client steered it, ppb.
     freq_before: f64,
@@ -359,6 +363,27 @@ fn leap_of(
     effective_leap(said, unix_s)
 }
 
+/// What to log when servers announce a leap second that is not acted on:
+/// with no leap-second table in force, and fewer than [`LEAP_SERVERS`] of
+/// them or no majority. `announced` is [`Peers::leaps_announced`], `leap` what
+/// is done.
+fn unheeded_leap(announced: (usize, usize, usize), leap: Leap, unix_s: i64) -> Option<String> {
+    let (insert, delete, all) = announced;
+    let (n, what) = if insert >= delete {
+        (insert, Leap::Insert)
+    } else {
+        (delete, Leap::Delete)
+    };
+    if n == 0 || leap != Leap::None || effective_leap(what, unix_s) != what {
+        return None;
+    }
+    Some(format!(
+        "WARNING: {n} of {all} servers announce a leap second at the end of this day (UTC). That \
+         is not enough to act on without a leap-second table in force: if there is one, the clock \
+         is a second wrong after it, until the servers show that"
+    ))
+}
+
 impl Serving {
     fn offer(&self, now: &ClockReading) -> Offer {
         let mut state = self.state;
@@ -422,12 +447,16 @@ impl ClientCore {
             peers.add_refclock(*r);
         }
         let freq = clock.frequency_ppb().unwrap_or(0.0);
-        let discipline = Discipline::new(cfg.servo, log2_seconds(cfg.source.minpoll), freq);
+        let mut discipline = Discipline::new(cfg.servo, log2_seconds(cfg.source.minpoll), freq);
+        if cfg.servers.is_empty() && cfg.pools.is_empty() {
+            discipline.no_servers();
+        }
         let poll_s = log2_seconds(cfg.source.minpoll);
         Ok(ClientCore {
             listen: own.to_vec(),
             leaps: read_leaps(&cfg.leap_file),
             leap_said: None,
+            unheeded_said: None,
             // At the first pass, for what there is to say of the table.
             refresh_s: now_s,
             freq_before: freq,
@@ -438,6 +467,7 @@ impl ClientCore {
             serving: None,
             started_s: now_s,
             set_once: false,
+            heard: false,
             accounted_s: now_s,
             led_by: None,
             set_by: None,
@@ -764,6 +794,7 @@ impl ClientCore {
         self.last_reading_s = None;
         (self.led_by, self.set_by, self.undo) = (None, None, None);
         self.set_once = false;
+        self.heard = false;
         self.discipline.restart(self.clock.as_mut())
     }
 
@@ -944,7 +975,13 @@ impl ClientCore {
     /// alone: when no server is configured, or once those that are have
     /// had their say. That is when their first bursts are in, or, for those
     /// that do not answer, [`SERVERS_FIRST_S`] after the start.
-    fn servers_heard(&self, now_s: f64) -> bool {
+    fn servers_heard(&mut self, now_s: f64) -> bool {
+        // (Once: a later request that is not answered yet changes nothing.)
+        self.heard = self.heard || self.servers_heard_now(now_s);
+        self.heard
+    }
+
+    fn servers_heard_now(&self, now_s: f64) -> bool {
         if self.cfg.servers.is_empty() && self.cfg.pools.is_empty() {
             return true;
         }
@@ -1023,12 +1060,13 @@ impl ClientCore {
         }
         // (A clock whose adjustment cannot be read cannot be set either: the
         // next update says so.)
-        if let Ok(rate) = self.discipline.slewing(self.clock.as_ref()) {
-            self.peers
-                .slewed(rate * for_s, self.discipline.unsure_rate() * for_s);
+        let shown = self.peers.take_rates();
+        self.discipline.crystal_shown(shown);
+        if let Ok(moved) = self.discipline.moved(for_s, self.clock.as_ref()) {
+            self.peers.slewed(moved);
             let _ = self
                 .discipline
-                .slewed(rate * for_s, for_s, self.clock.as_mut());
+                .slewed(moved.by_s, for_s, self.clock.as_mut());
         }
         self.accounted_s = now_s;
     }
@@ -1099,6 +1137,14 @@ impl ClientCore {
             self.peers.servers_leap(now_s, LEAP_SERVERS),
             unix_s,
         );
+        let table = self.leaps.as_ref();
+        if table.is_none_or(|t| unix_s >= t.expires_unix) {
+            let note = unheeded_leap(self.peers.leaps_announced(now_s), leap, unix_s);
+            if note.is_some() && note != self.unheeded_said {
+                eprintln!("anyway-ntpd: {}", note.as_deref().unwrap_or_default());
+                self.unheeded_said = note;
+            }
+        }
         self.poll_s = self.peers.interval_s(&u).max(1.0);
         let applied = match self
             .discipline
@@ -1407,6 +1453,20 @@ mod tests {
     }
 
     #[test]
+    fn a_leap_second_too_few_announce_is_said() {
+        let last_day = 1_798_761_600 - 3_600;
+        let said = unheeded_leap((2, 0, 2), Leap::None, last_day).unwrap();
+        assert!(said.contains("2 of 2 servers"), "{said}");
+        // Acted on, not today, or nobody's word.
+        assert_eq!(unheeded_leap((3, 0, 3), Leap::Insert, last_day), None);
+        assert_eq!(
+            unheeded_leap((2, 0, 2), Leap::None, last_day - 86_400),
+            None
+        );
+        assert_eq!(unheeded_leap((0, 0, 3), Leap::None, last_day), None);
+    }
+
+    #[test]
     fn three_servers_announce_a_leap_second_beside_a_card() {
         for (n, announcing, said) in [(3, 3, true), (3, 2, true), (3, 1, false), (2, 2, false)] {
             let mut servers = good(n, 0.005);
@@ -1604,6 +1664,10 @@ mod tests {
         loss: f64,
         /// The network is down until this second.
         silent_until: u32,
+        /// How fast the receiver drifts away, s/s.
+        gnss_drift: f64,
+        /// When each server was last heard.
+        heard: Vec<u32>,
     }
 
     /// The true time at second 0, ns since 1970: noon on a day in the
@@ -1697,6 +1761,8 @@ mod tests {
                 lost: 0,
                 loss: 0.0,
                 silent_until: 0,
+                gnss_drift: 0.0,
+                heard: Vec::new(),
             }
         }
 
@@ -1734,6 +1800,9 @@ mod tests {
         fn second(&mut self, t: u32) {
             let now = at(f64::from(t));
             self.t = t;
+            if let Some(e) = &mut self.gnss {
+                *e += self.gnss_drift;
+            }
             let ppb = self.natural_ppb + self.clock.frequency_ppb().unwrap();
             self.clock.0.lock().unwrap().0 += 1_000_000_000 + ppb as i128;
             // (As a pass does before it takes answers in.)
@@ -1750,6 +1819,8 @@ mod tests {
                 }
                 let (out, back, more) = p.path_s;
                 let (out, back) = (out + more * self.random(), back + more * self.random());
+                self.heard.resize(self.servers.len(), 0);
+                self.heard[usize::from(ip.octets()[3]) - 1] = t;
                 let s = anyway_ntp::time::Interval::from_seconds;
                 let there = t1.add(s(wrong_s - self.off_s() + out));
                 let state = ServerState {
@@ -1852,6 +1923,29 @@ mod tests {
                 put(&mut w, -wrong_s);
                 w.run_to(15_000, &what);
             }
+        }
+    }
+
+    /// A right receiver goes on being served, with the error it states no
+    /// larger, when the servers beside it are silent for days; and beside
+    /// servers that answer it is never far up either.
+    #[test]
+    fn silent_servers_do_not_stop_a_receiver() {
+        for silent in [true, false] {
+            let mut w = World::of(0.0, good(4, 0.005), Some(0.0));
+            w.natural_ppb = 20_000.0;
+            w.run_to(7200, "with servers");
+            if silent {
+                w.silent_until = u32::MAX;
+            }
+            let mut most = 0.0f64;
+            for t in 7201..=3 * 86_400 {
+                w.second(t);
+                most = most.max(w.stated_s().expect("served"));
+                assert!(w.off_s().abs() < 0.001, "at {t} s: {} s", w.off_s());
+            }
+            assert!(most < 0.05, "silent {silent}: {most} s stated");
+            assert!(w.stated_s().unwrap() < 0.02, "silent {silent}");
         }
     }
 
@@ -2013,12 +2107,20 @@ mod tests {
                         &format!(" {t}:{}{now:.4?}", if by_pulse { "pulse" } else { "card" });
                     *(if by_pulse { &mut w.pulse } else { &mut w.gnss }) = now;
                 }
+                // A receiver, or a card nobody disciplines, that drifts away:
+                // only the servers can show it.
+                w.gnss_drift = 0.0;
+                if shown && t >= w.silent_until && w.random() < 0.2 {
+                    w.gnss_drift = log(&mut w, 1e-6, 50e-6);
+                    changes += &format!(" drift {:.1} ppm", w.gnss_drift * 1e6);
+                }
                 changes += &format!(" ({there:?} answer)");
             }
             // The network goes down, also in the first minutes, while an
             // offset is being steered out.
             // (While both references are right: nobody could know otherwise.)
-            let right = [w.gnss, w.pulse].iter().flatten().all(|e| e.abs() < 1e-4);
+            let right =
+                w.gnss_drift == 0.0 && [w.gnss, w.pulse].iter().flatten().all(|e| e.abs() < 1e-4);
             if w.random() < if t < 600 { 1.0 / 300.0 } else { 1.0 / 2000.0 } && right {
                 w.silent_until = t + log(&mut w, 20.0, 4000.0).abs() as u32;
                 changes += &format!(" {t}:down-{}", w.silent_until);
@@ -2027,18 +2129,13 @@ mod tests {
             if let Some(most) = w.stated_s() {
                 served += 1;
                 let off = w.off_s().abs();
-                // (Two right servers have to have been heard before a wrong
-                // reference is anybody's to know.)
-                let heard = w.c.peers.report(at(f64::from(t)).boot_s);
-                let heard = heard.iter().filter(|r| {
-                    r.reach != 0
-                        && matches!(r.origin, Origin::Server(a) if usize::from(match a.ip() {
-                            IpAddr::V4(ip) => ip.octets()[3],
-                            IpAddr::V6(_) => 0,
-                        }) > false_ones)
-                });
+                // (Two right servers have to have been heard, and lately,
+                // before a wrong reference is anybody's to know. After that
+                // it is trusted alone.)
+                let lately = |last: &&u32| **last > 0 && t - **last < 4096;
+                let heard = w.heard.iter().skip(false_ones).filter(lately).count();
                 let right = [w.gnss, w.pulse].iter().flatten().all(|e| e.abs() < 1e-4);
-                if off > most + theirs && (right || heard.count() >= 2) {
+                if off > most + theirs && (right || heard >= 2) {
                     return Err(format!(
                         "{what}: at {t} s {:.2} ms off, {:.2} ms stated, servers within {:.2};{changes}",
                         off * 1e3,
@@ -2134,9 +2231,10 @@ mod tests {
                     w.run_to(from + 600, &what);
                     let set_ppm = w.clock.frequency_ppb().unwrap() / 1e3;
                     let past = -w.off_s() * f64::signum(off_s);
-                    // (Of that up to 80 ppm of a crystal not known yet.)
+                    // (Of that up to 80 ppm for 600 s, 48 ms, of a crystal that
+                    // three updates do not show yet.)
                     assert!(set_ppm.abs() < 100.0, "{what}: still {set_ppm} ppm");
-                    assert!(past < 0.04, "{what}: {past} s past");
+                    assert!(past < 0.055, "{what}: {past} s past");
                     let then = w.off_s();
                     w.run_to(from + 4900, &what);
                     let ppm = (w.off_s() - then) / 4300.0 * 1e6;
@@ -2212,6 +2310,66 @@ mod tests {
                 assert!(w.c.serving.is_some(), "{what}");
             }
         }
+    }
+
+    /// Twelve hours of a few servers, one of which lies, where answers are
+    /// lost: the liar is often the only one with enough of them. What the
+    /// true error was past the error stated by, at the most, s.
+    fn lossy_run(seed: u64) -> Result<(), String> {
+        let mut w = World::of(0.0, Vec::new(), None);
+        w.rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let right = 2 + (w.random() * 1.5) as usize;
+        let lie_s = 0.03 * 33.0f64.powf(w.random()) * if w.random() < 0.5 { -1.0 } else { 1.0 };
+        let base_s = 0.0002 * 100.0f64.powf(w.random());
+        let mut servers = good(right + 1, base_s);
+        let liar = (w.random() * servers.len() as f64) as usize;
+        servers[liar].wrong_s = Some(lie_s);
+        let loss = 0.6 * w.random().sqrt();
+        let natural_ppb = 5e4 * (2.0 * w.random() - 1.0);
+        let start_s = 0.05 * (2.0 * w.random() - 1.0);
+        let shift_s = 1024.0 * w.random();
+        let mut w = World {
+            rng: w.rng,
+            natural_ppb,
+            loss,
+            ..World::shifted(start_s, servers, None, shift_s)
+        };
+        // The unevenness of the paths, which is in every right answer.
+        let theirs = base_s / 10.0;
+        for t in 1..=43_200 {
+            w.second(t);
+            if let Some(most) = w.stated_s() {
+                let off = w.off_s().abs();
+                if off > most + theirs {
+                    return Err(format!(
+                        "seed {seed}: {right} right, number {liar} {:.1} ms wrong, paths {:.1} ms, lost {loss:.2}, {natural_ppb:.0} ppb: at {t} s {:.2} ms off, {:.2} ms stated",
+                        lie_s * 1e3,
+                        base_s * 1e3,
+                        off * 1e3,
+                        most * 1e3
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_liar_where_answers_are_lost_is_in_the_error_stated() {
+        let of = |name: &str, or: u64| {
+            let given = std::env::var(name).ok();
+            given.and_then(|n| n.parse().ok()).unwrap_or(or)
+        };
+        let (n, from) = (of("RUNS", 20), of("FROM", 1));
+        let bad: Vec<String> = (from..from + n)
+            .filter_map(|seed| lossy_run(seed).err())
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "{} of {n}:\n{}",
+            bad.len(),
+            bad[..bad.len().min(12)].join("\n")
+        );
     }
 
     const TEN_YEARS: f64 = 10.0 * 365.25 * 86_400.0;

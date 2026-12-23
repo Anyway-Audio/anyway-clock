@@ -142,6 +142,11 @@ impl Refclock {
         self.filter.slewed(by_s, within_s);
     }
 
+    /// The samples kept, newest first.
+    pub fn stages(&self) -> [crate::filter::Stage; crate::filter::NSTAGE] {
+        *self.filter.stages()
+    }
+
     /// The newest sample, if the newest stage holds one.
     pub fn newest(&self) -> Option<crate::filter::Stage> {
         self.filter.newest()

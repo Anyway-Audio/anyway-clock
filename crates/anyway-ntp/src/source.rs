@@ -525,6 +525,17 @@ impl Source {
         self.asked && !self.in_burst() && !self.waiting(now_s)
     }
 
+    /// What its best answer kept says of the clock, and how far that may be
+    /// off by that answer alone, without what the filter counts for the
+    /// missing ones, s.
+    pub fn said(&self, now_s: f64) -> Option<(f64, f64)> {
+        let v = self.vars?;
+        let its_s = v.root_delay_s / 2.0 + v.root_dispersion_s;
+        let kept = self.filter.stages().iter().filter(|s| s.valid);
+        kept.map(|s| (s.offset_s, s.delay_s / 2.0 + s.dispersion_at(now_s) + its_s))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
     /// Whether it has been asked after `since_s`, and has not answered.
     pub fn silent_since(&self, since_s: f64, now_s: f64) -> bool {
         self.asked_s > since_s
@@ -561,6 +572,11 @@ impl Source {
     /// or take `within_s`.
     pub fn slewed(&mut self, by_s: f64, within_s: f64) {
         self.filter.slewed(by_s, within_s);
+    }
+
+    /// The samples kept, newest first.
+    pub fn stages(&self) -> [crate::filter::Stage; crate::filter::NSTAGE] {
+        *self.filter.stages()
     }
 
     /// The newest sample, if the newest stage holds one.

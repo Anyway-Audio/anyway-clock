@@ -43,6 +43,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use crate::packet::{Packet, ReferenceId};
 use crate::pool::Pool;
+use crate::rate::{Rate, Watch};
 use crate::refclock::{PPS_LOCK_S, Refclock, RefclockConfig, RefclockKind, STALE_INTERVALS};
 use crate::select::{Candidate, NMIN, cluster, combine, overlap, select};
 use crate::source::{ANSWER_WAIT_S, MAXDIST, Received, Source, SourceConfig, SourceState, Unfit};
@@ -90,9 +91,39 @@ const MOST_SLEW: f64 = 6e-4;
 /// More than a crystal drifts whose steering is accounted for
 /// ([`Peers::slewed`]), s/s.
 const MOST_DRIFT: f64 = 1e-4;
-/// A filter with fewer samples than this has a dispersion of a second or
-/// more from the missing ones alone (section 10, note (c)).
-const FEW: usize = 4;
+/// A filter with fewer samples than this is past MAXDIST by the missing
+/// ones, or soon will be: with four of the eight they make 0.94 s (section
+/// 10, note (c)).
+const FEW: usize = 5;
+/// Servers that have not answered for so long have nothing more to say of a
+/// reference clock's drift, s: four of the longest polls.
+const SILENT_S: f64 = 4096.0;
+
+/// How the clock was moved, for [`Peers::slewed`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Moved {
+    /// Ahead by steering it, beyond what its crystal needs, s.
+    pub by_s: f64,
+    /// Give or take, beyond PHI, s.
+    pub within_s: f64,
+    /// Ahead by its frequency adjustment, all of it, s.
+    pub adjusted_s: f64,
+    /// The adjustment its crystal needs, s/s.
+    pub needed: f64,
+    /// How far that may be off, s/s.
+    pub give: f64,
+}
+
+/// What the newest samples say to steer by ([`Peers::steer_offset`]).
+#[derive(Clone, Copy, PartialEq)]
+enum Steer {
+    /// This offset, s.
+    By(f64),
+    /// None is new, or good enough.
+    Nothing,
+    /// The new ones are not of a majority that agrees.
+    Split,
+}
 /// Answers this close together are of one burst, s.
 const MINPOLL_S: f64 = 16.0;
 
@@ -135,6 +166,20 @@ struct Entry {
     jumped_s: f64,
     /// See [`Peers::disputed_s`].
     disputed_s: f64,
+    watch: Watch,
+    /// What its last two samples showed.
+    rate: Option<Rate>,
+}
+
+impl Entry {
+    /// The offset of its newest sample, s.
+    fn newest_offset_s(&self) -> Option<f64> {
+        match &self.kind {
+            Kind::Net(s) => s.newest(),
+            Kind::Ref(r) => r.newest(),
+        }
+        .map(|n| n.offset_s)
+    }
 }
 
 /// One server against one reference clock. The difference of the two does
@@ -158,7 +203,11 @@ struct Check {
     low_s: f64,
     high_s: f64,
     middle_s: f64,
+    /// When they last answered.
     at_s: f64,
+    /// As of when `middle_s` is, their answers being of different times:
+    /// their mean, weighted as the answers are.
+    as_of_s: f64,
 }
 
 impl Check {
@@ -308,6 +357,13 @@ pub struct Peers {
     last_update_s: Option<f64>,
     /// When the clock steered was last known to be in the right second.
     second_known_s: Option<f64>,
+    /// By how much the clock was adjusted ahead in all, s.
+    adjusted_s: f64,
+    /// The adjustment the crystal needs, and how far that may be off, s/s.
+    needed: (f64, f64),
+    /// What the servers' and the reference clocks' samples showed of the
+    /// crystal and nobody has taken yet.
+    rates: (Vec<Rate>, Vec<Rate>),
     /// How far off the servers' last update put the clock, s, kept up with
     /// the steering.
     servers_said_s: Option<f64>,
@@ -348,6 +404,9 @@ impl Peers {
             last_update_s: None,
             second_known_s: None,
             servers_said_s: None,
+            adjusted_s: 0.0,
+            needed: (0.0, MOST_DRIFT),
+            rates: (Vec::new(), Vec::new()),
             grid_s: None,
             grid_shift_s: 0.0,
         })
@@ -399,6 +458,8 @@ impl Peers {
             seen_s: None,
             jumped_s: 0.0,
             disputed_s: 0.0,
+            watch: Watch::default(),
+            rate: None,
         })
     }
 
@@ -420,6 +481,8 @@ impl Peers {
             seen_s: None,
             jumped_s: 0.0,
             disputed_s: 0.0,
+            watch: Watch::default(),
+            rate: None,
         })
     }
 
@@ -495,6 +558,8 @@ impl Peers {
                     seen_s: None,
                     jumped_s: 0.0,
                     disputed_s: 0.0,
+                    watch: Watch::default(),
+                    rate: None,
                 })
             })
             .collect()
@@ -578,11 +643,60 @@ impl Peers {
         if matches!(r, Received::Sample(_)) {
             self.fresh = true;
             self.weigh(id, now_s);
+            self.watch(id, now_s);
         }
         if matches!(r, Received::Stopped(_)) {
             self.drop_pool_member(id, now_s);
         }
         r
+    }
+
+    /// The newest sample of `id` says something of the crystal's rate.
+    fn watch(&mut self, id: usize, now_s: f64) {
+        let adjusted_s = self.adjusted_s;
+        let Some(Some(e)) = self.entries.get_mut(id) else {
+            return;
+        };
+        // (Near half a second a pulse's offset may be from either second.)
+        let pulse = matches!(&e.kind, Kind::Ref(r) if r.config().kind == RefclockKind::Pps);
+        if e.doubted || (pulse && e.newest_offset_s().is_some_and(|o| o.abs() > 0.4)) {
+            (e.watch, e.rate) = (Watch::default(), None);
+            return;
+        }
+        let (stages, of_net) = match &e.kind {
+            Kind::Net(s) => (s.stages(), true),
+            Kind::Ref(r) => (r.stages(), false),
+        };
+        let n = stages[0];
+        let delays: Vec<f64> = stages
+            .iter()
+            .filter(|s| s.valid)
+            .map(|s| s.delay_s)
+            .collect();
+        // (With a few answers none can be called slow or fast yet.)
+        if !n.valid || (of_net && delays.len() < 3) {
+            return;
+        }
+        // Slower than its fastest by so much, it is off by up to half of
+        // that, and as much as the others usually are. (By the delays: the
+        // offsets scatter by the crystal's drift too, while it is not
+        // known.)
+        let least_s = delays.iter().copied().fold(f64::INFINITY, f64::min);
+        let squares: f64 = delays.iter().map(|d| (d - least_s).powi(2)).sum();
+        let usual_s = (squares / delays.len() as f64).sqrt();
+        let noise_s = (n.delay_s - least_s).max(usual_s) / 2.0;
+        let rate = e
+            .watch
+            .sample(n.offset_s, noise_s, n.delay_s, adjusted_s, now_s);
+        if let Some(rate) = rate {
+            e.rate = Some(rate);
+            let to = if of_net {
+                &mut self.rates.0
+            } else {
+                &mut self.rates.1
+            };
+            to.push(rate);
+        }
     }
 
     fn drop_pool_member(&mut self, id: usize, now_s: f64) {
@@ -663,6 +777,18 @@ impl Peers {
     /// The leap second that most of the servers that can be used announce,
     /// if there are at least `servers` of them.
     pub fn servers_leap(&self, now_s: f64, servers: usize) -> Option<crate::packet::Leap> {
+        let (insert, delete, all) = self.leaps_announced(now_s);
+        let most = |n: usize| all >= servers && 2 * n > all;
+        if most(insert) {
+            Some(crate::packet::Leap::Insert)
+        } else {
+            most(delete).then_some(crate::packet::Leap::Delete)
+        }
+    }
+
+    /// How many servers that can be used announce a second to be inserted,
+    /// how many one to be deleted, and how many there are.
+    pub fn leaps_announced(&self, now_s: f64) -> (usize, usize, usize) {
         use crate::packet::Leap;
         let said: Vec<Leap> = (0..self.entries.len())
             .filter(|id| self.may_say(*id, now_s))
@@ -671,9 +797,8 @@ impl Peers {
                 Kind::Ref(_) => None,
             })
             .collect();
-        let most = |l: Leap| 2 * said.iter().filter(|s| **s == l).count() > said.len();
-        let announced = [Leap::Insert, Leap::Delete].into_iter().find(|l| most(*l));
-        announced.filter(|_| said.len() >= servers)
+        let count = |l: Leap| said.iter().filter(|s| **s == l).count();
+        (count(Leap::Insert), count(Leap::Delete), said.len())
     }
 
     /// Whether server `id` is one that has not been reached (lately): it may
@@ -703,7 +828,9 @@ impl Peers {
                     return None;
                 }
                 let a = e.against.iter().find(|a| a.id == r)?;
-                let distance_s = a.distance_s + crate::PHI * (now_s - a.at_s).max(0.0);
+                // (The reference may have drifted since, unseen.)
+                let grown = self.drift(r).max(crate::PHI);
+                let distance_s = a.distance_s + grown * (now_s - a.at_s).max(0.0);
                 (distance_s < MAXDIST).then(|| Candidate {
                     id,
                     offset_s: a.diff_s,
@@ -725,8 +852,22 @@ impl Peers {
         let Some(all) = combine(&survivors, psi_s) else {
             return;
         };
+        // If it drifts steadily, what they say together, and the drift since
+        // the mean time of that, is where it is now.
+        let (mut sum, mut weights) = (0.0, 0.0);
+        for c in &survivors {
+            let e = self.entries[c.id].as_ref();
+            let a = e.and_then(|e| e.against.iter().find(|a| a.id == r));
+            if let Some(a) = a {
+                let w = 1.0 / c.root_distance_s.max(1e-9);
+                sum += w * a.at_s;
+                weights += w;
+            }
+        }
+        let as_of_s = if weights > 0.0 { sum / weights } else { now_s };
+        let middle_s = all.offset_s;
         // From here on, to the nearest second for a pulse.
-        let whole_s = all.offset_s - whole_seconds_off(kind, all.offset_s);
+        let whole_s = middle_s - whole_seconds_off(kind, middle_s);
         if whole_s.abs() > 0.5 {
             // The clock is not in the second they say.
             self.second_known_s = None;
@@ -735,8 +876,9 @@ impl Peers {
             e.check = Some(Check {
                 low_s: low_s - whole_s,
                 high_s: high_s - whole_s,
-                middle_s: all.offset_s - whole_s,
+                middle_s: middle_s - whole_s,
                 at_s: now_s,
+                as_of_s,
             });
             e.jumped_s = 0.0;
         }
@@ -805,6 +947,12 @@ impl Peers {
                 e.against.retain(|a| a.id != id);
             }
         }
+        if (gone || jump_s.is_some())
+            && let Some(Some(e)) = self.entries.get_mut(id)
+        {
+            (e.watch, e.rate) = (Watch::default(), None);
+        }
+        self.watch(id, now_s);
         if gone {
             // They have said where the clock was, and that has been kept up
             // with it: enough for a first look.
@@ -815,6 +963,12 @@ impl Peers {
         if gone || jump_s.is_some() {
             self.ask_now(now_s);
         }
+    }
+
+    /// What the samples since the last call showed of the crystal: the
+    /// servers', and the reference clocks'.
+    pub fn take_rates(&mut self) -> (Vec<Rate>, Vec<Rate>) {
+        std::mem::take(&mut self.rates)
     }
 
     /// Grants reference clock `id` until `until_s` (or revokes, `None`).
@@ -1000,6 +1154,35 @@ impl Peers {
         }
     }
 
+    /// How fast reference clock `id` may be drifting, s/s: what its own
+    /// samples show of the crystal, against what is known of that.
+    fn drift(&self, id: usize) -> f64 {
+        let (needed, give) = self.needed;
+        let shown = match self.entries.get(id) {
+            Some(Some(Entry { rate: Some(r), .. })) => (r.needed - needed).abs() + r.std,
+            _ => MOST_DRIFT,
+        };
+        shown + give
+    }
+
+    /// How old what the servers say of reference clock `id` is, s: it may
+    /// have drifted since, and the clock with it. Nothing when there are not
+    /// enough of them left to say anything: then it is trusted alone, as one
+    /// with no servers is, and must not be stopped by their silence.
+    fn unchecked_for_s(&self, id: usize, now_s: f64) -> f64 {
+        let spoke = |e: &&Entry| {
+            let mut said = e.against.iter();
+            said.any(|a| a.id == id && now_s - a.at_s < SILENT_S)
+        };
+        if self.entries.iter().flatten().filter(spoke).count() < REFCLOCK_CHECKERS {
+            return 0.0;
+        }
+        match self.entries.get(id) {
+            Some(Some(Entry { check: Some(c), .. })) => (now_s - c.as_of_s).max(0.0),
+            _ => 0.0,
+        }
+    }
+
     /// Whether the servers have said anything of reference clock `id` since
     /// it last appeared or jumped.
     fn checked_since(&self, id: usize) -> bool {
@@ -1168,6 +1351,7 @@ impl Peers {
                 let settled = by_servers.is_some_and(|a| !a.outside) && self.checked_since(c.id);
                 let disputed_s = self.disputed_s(&c, &all_refs, settled);
                 u.root_dispersion_s += by_servers.map_or(0.0, |a| a.apart_s).max(disputed_s);
+                u.root_dispersion_s += self.drift(c.id) * self.unchecked_for_s(c.id, now_s);
             }
             let may = match large {
                 LargeStep::Refuse => false,
@@ -1235,7 +1419,11 @@ impl Peers {
             }
             self.last_peer_sample = newest;
             self.last_update_s = Some(now_s);
-            u.steer_offset_s = self.steer_offset(&u, now_s);
+            let steer = self.steer_offset(&u, now_s);
+            u.steer_offset_s = match steer {
+                Steer::By(o) => Some(o),
+                Steer::Nothing | Steer::Split => None,
+            };
             // The dispersion has the combined offset in it (section 11.2.3),
             // which may be of samples from before the clock was last moved:
             // what is still to be steered out counts, if it is more.
@@ -1244,6 +1432,7 @@ impl Peers {
             let (least_s, most_s) = self.newest_bounds_s(&u, now_s);
             let now_off_s = match u.steer_offset_s {
                 Some(o) => o.abs().max(least_s),
+                None if steer == Steer::Split => self.widest_s(&u, now_s) - u.root_distance_s(),
                 None => most_s - u.root_distance_s(),
             };
             u.root_dispersion_s += (now_off_s - u.offset_s.abs()).max(0.0);
@@ -1254,10 +1443,10 @@ impl Peers {
             if !self.is_refclock(u.system_peer) {
                 let (low_s, high_s) = u.interval_s;
                 let most_s = low_s.abs().max(high_s.abs());
-                let outvoted_s = self.outvoted_s(&u, now_s);
-                let most_s = most_s.max(outvoted_s.unwrap_or(0.0));
+                let others = self.outnumbered(&u, now_s);
+                let most_s = most_s.max(others.map_or(0.0, |(s, _)| s));
                 u.root_dispersion_s += (most_s - u.root_distance_s()).max(0.0);
-                if outvoted_s.is_some() {
+                if others.is_some_and(|(_, contradicted)| contradicted) {
                     // Not to be steered by, before the others have been
                     // heard in full.
                     u.steer_offset_s = None;
@@ -1414,11 +1603,11 @@ impl Peers {
 
     /// When no more than half of the servers that have answered lately are
     /// behind the update, the others lacking only answers enough
-    /// ([`FEW`]), and any of those contradicts it: how far off they put the
-    /// clock, s. A false server can be the only one left where answers are
-    /// lost.
-    fn outvoted_s(&self, u: &Update, now_s: f64) -> Option<f64> {
-        let (mut all, mut most_s) = (0, None::<f64>);
+    /// ([`FEW`]): how far off those put the clock at the most, s, and
+    /// whether any of them contradicts it. A false server can be the only
+    /// one left where answers are lost.
+    fn outnumbered(&self, u: &Update, now_s: f64) -> Option<(f64, bool)> {
+        let (mut all, mut most_s, mut contradicted) = (0, 0.0f64, false);
         let (low_s, high_s) = u.interval_s;
         for (id, e) in self.entries.iter().enumerate() {
             let Some(Entry {
@@ -1427,7 +1616,7 @@ impl Peers {
             else {
                 continue;
             };
-            let Some(est) = s.estimate().filter(|_| s.reach() != 0) else {
+            let Some((its_offset_s, give_s)) = s.said(now_s).filter(|_| s.reach() != 0) else {
                 continue;
             };
             let behind = u.survivors.contains(&id);
@@ -1435,12 +1624,12 @@ impl Peers {
                 continue;
             }
             all += 1;
-            let give_s = s.newest_distance_s(now_s).unwrap_or(est.delay_s);
-            if !behind && (est.offset_s < low_s - give_s || est.offset_s > high_s + give_s) {
-                most_s = Some(most_s.unwrap_or(0.0).max(est.offset_s.abs()));
+            if !behind {
+                most_s = most_s.max(its_offset_s.abs() + give_s);
+                contradicted |= its_offset_s < low_s - give_s || its_offset_s > high_s + give_s;
             }
         }
-        most_s.filter(|_| 2 * u.survivors.len() <= all)
+        (2 * u.survivors.len() <= all).then_some((most_s, contradicted))
     }
 
     /// The survivors' newest samples combined. They have not been through
@@ -1448,21 +1637,24 @@ impl Peers {
     /// here, each with the distance of the sample alone, which the true
     /// offset is within for every server that is right about itself. A
     /// server that was good and now lies is cast off at its first sample.
-    /// When no majority of the survivors agree so, each sample is held to
-    /// the interval the filters agreed on, and their median is taken.
-    fn steer_offset(&self, u: &Update, now_s: f64) -> Option<f64> {
-        let mut samples: Vec<(Candidate, f64)> = Vec::new();
+    /// A survivor that has not answered this round has its vote by the best
+    /// answer kept of it (they are kept up with the steering,
+    /// [`Peers::slewed`]), but only new samples are steered by.
+    fn steer_offset(&self, u: &Update, now_s: f64) -> Steer {
+        let mut votes: Vec<Candidate> = Vec::new();
+        let mut new: Vec<(Candidate, f64)> = Vec::new();
         for &id in &u.survivors {
             let Some(e) = self.entries.get(id).and_then(Option::as_ref) else {
                 continue;
             };
-            let (newest, est, interval_s, lambda, alone) = match &e.kind {
+            let (newest, est, interval_s, lambda, alone, kept) = match &e.kind {
                 Kind::Net(s) => (
                     s.newest(),
                     s.estimate(),
                     s.interval_s(),
                     s.root_distance_s(now_s),
                     s.newest_distance_s(now_s),
+                    s.said(now_s),
                 ),
                 Kind::Ref(r) => (
                     r.newest(),
@@ -1470,55 +1662,64 @@ impl Peers {
                     r.config().interval_s,
                     r.root_distance_s(now_s),
                     r.root_distance_s(now_s),
+                    None,
                 ),
             };
-            let (Some(n), Some(est), Some(lambda), Some(alone)) = (newest, est, lambda, alone)
-            else {
-                continue;
-            };
-            // Of this round: the clock has been moved since any older one,
-            // which would only say where it was. (A reference clock sends
-            // its samples when it likes, one interval apart.)
-            if now_s - n.at_s > interval_s.min(ROUND_S)
-                || n.delay_s
-                    > est.delay_s
-                        + (STEER_DELAY_GATE * est.jitter_s)
-                            .max(STEER_DELAY_SHARE * est.delay_s)
-                            .max(STEER_DELAY_FLOOR_S)
-            {
-                continue;
-            }
-            let c = Candidate {
+            let Some(est) = est else { continue };
+            let of = |offset_s, root_distance_s| Candidate {
                 id,
-                offset_s: n.offset_s,
-                root_distance_s: alone,
+                offset_s,
+                root_distance_s,
                 jitter_s: est.jitter_s,
                 stratum: 0,
             };
-            samples.push((c, 1.0 / lambda.max(1e-9)));
-        }
-        if samples.is_empty() {
-            return None;
-        }
-        let all: Vec<Candidate> = samples.iter().map(|(c, _)| *c).collect();
-        if let Some((agreed, _)) = select(&all)
-            && 2 * agreed.len() > u.survivors.len()
-        {
-            let (mut sum, mut weights) = (0.0, 0.0);
-            for (c, w) in samples
-                .iter()
-                .filter(|(c, _)| agreed.iter().any(|a| a.id == c.id))
-            {
-                sum += c.offset_s * w;
-                weights += w;
+            // Of this round, and not much slower than its best. (A reference
+            // clock sends its samples when it likes, one interval apart.)
+            let good = newest.filter(|n| {
+                let slower_s = (STEER_DELAY_GATE * est.jitter_s)
+                    .max(STEER_DELAY_SHARE * est.delay_s)
+                    .max(STEER_DELAY_FLOOR_S);
+                now_s - n.at_s <= interval_s.min(ROUND_S) && n.delay_s <= est.delay_s + slower_s
+            });
+            if let (Some(n), Some(lambda), Some(alone)) = (good, lambda, alone) {
+                let c = of(n.offset_s, alone);
+                votes.push(c);
+                new.push((c, 1.0 / lambda.max(1e-9)));
+            } else if let Some((offset_s, distance_s)) = kept {
+                votes.push(of(offset_s, distance_s));
             }
-            return Some(sum / weights);
         }
-        let (low, high) = u.interval_s;
-        let mut held: Vec<f64> = all.iter().map(|c| c.offset_s.clamp(low, high)).collect();
-        held.sort_by(f64::total_cmp);
-        let n = held.len();
-        Some((held[(n - 1) / 2] + held[n / 2]) / 2.0)
+        if new.is_empty() {
+            return Steer::Nothing;
+        }
+        let Some((agreed, _)) =
+            select(&votes).filter(|(agreed, _)| 2 * agreed.len() > u.survivors.len())
+        else {
+            return Steer::Split;
+        };
+        let (mut sum, mut weights) = (0.0, 0.0);
+        for (c, w) in new
+            .iter()
+            .filter(|(c, _)| agreed.iter().any(|a| a.id == c.id))
+        {
+            sum += c.offset_s * w;
+            weights += w;
+        }
+        if weights > 0.0 {
+            Steer::By(sum / weights)
+        } else {
+            Steer::Split
+        }
+    }
+
+    /// The most that any survivor allows the clock to be off, by its best
+    /// answer kept, s.
+    fn widest_s(&self, u: &Update, now_s: f64) -> f64 {
+        let of = |id: &usize| match &self.entries.get(*id)?.as_ref()?.kind {
+            Kind::Net(s) => s.said(now_s).map(|(o, d)| o.abs() + d),
+            Kind::Ref(_) => None,
+        };
+        u.survivors.iter().filter_map(of).fold(0.0, f64::max)
     }
 
     fn each_net(&mut self, f: impl Fn(&mut Source)) {
@@ -1558,7 +1759,16 @@ impl Peers {
     /// would be held to the interval of old ones that no longer are.
     /// How far the crystal may have taken it beyond PHI, while its frequency
     /// is not known to that, is `within_s`.
-    pub fn slewed(&mut self, by_s: f64, within_s: f64) {
+    pub fn slewed(&mut self, moved: Moved) {
+        let Moved {
+            by_s,
+            within_s,
+            adjusted_s,
+            needed,
+            give,
+        } = moved;
+        self.adjusted_s += adjusted_s;
+        self.needed = (needed, give);
         if let Some(o) = &mut self.servers_said_s {
             *o -= by_s;
         }
@@ -1582,7 +1792,9 @@ impl Peers {
         for e in self.entries.iter_mut().flatten() {
             e.against.retain(|a| !pulses.contains(&a.id));
         }
+        self.rates = (Vec::new(), Vec::new());
         for e in self.entries.iter_mut().flatten() {
+            e.watch.clear();
             match &mut e.kind {
                 Kind::Net(s) => s.reset(now_s),
                 Kind::Ref(r) => r.reset(),

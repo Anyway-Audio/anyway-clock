@@ -54,7 +54,8 @@ impl Stage {
         valid: false,
     };
 
-    fn dispersion_at(&self, now_s: f64) -> f64 {
+    /// Its dispersion at `now_s`: it grows at PHI.
+    pub fn dispersion_at(&self, now_s: f64) -> f64 {
         if self.valid {
             (self.dispersion_s + PHI * (now_s - self.at_s).max(0.0)).min(MAXDISP)
         } else {

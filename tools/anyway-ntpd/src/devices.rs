@@ -119,7 +119,8 @@ impl Under {
 }
 
 /// What the kernel calls the device: a card's clock by its driver
-/// (`clock_name`), a pulse by its source (`name`).
+/// (`clock_name`), a pulse by its source (`name`); and where it is on the
+/// bus, if it is on one, since two cards of a kind have the same name.
 #[cfg(target_os = "linux")]
 pub fn name(device: &Device) -> Option<String> {
     let (path, class, file) = match device {
@@ -128,9 +129,16 @@ pub fn name(device: &Device) -> Option<String> {
     };
     let node = std::fs::canonicalize(path).ok()?;
     let node = node.file_name()?.to_str()?;
-    let of = format!("/sys/class/{class}/{node}/{file}");
-    let name = std::fs::read_to_string(of).ok()?;
-    Some(name.trim().to_string())
+    let dir = std::path::Path::new("/sys/class").join(class).join(node);
+    let name = std::fs::read_to_string(dir.join(file)).ok()?;
+    let at = std::fs::canonicalize(dir.join("device")).ok();
+    let at = at.as_ref().and_then(|p| p.file_name()?.to_str());
+    Some(named(name.trim(), at))
+}
+
+/// A name, and the place on the bus.
+fn named(name: &str, at: Option<&str>) -> String {
+    at.map_or_else(|| name.to_string(), |at| format!("{name}, {at}"))
 }
 
 /// What the kernel calls the device.
@@ -212,6 +220,17 @@ mod tests {
         assert_eq!(opened(&d, Some("igc"), "igc"), None);
         let said = opened(&d, Some("igc"), "KVM virtual PTP").unwrap();
         assert!(said.starts_with("WARNING"), "{said}");
+    }
+
+    #[test]
+    fn two_cards_of_a_kind_are_told_apart() {
+        let (a, b) = (
+            named("igc", Some("0000:01:00.0")),
+            named("igc", Some("0000:02:00.0")),
+        );
+        assert_ne!(a, b);
+        assert_eq!(a, "igc, 0000:01:00.0");
+        assert_eq!(named("KVM virtual PTP", None), "KVM virtual PTP");
     }
 
     #[test]

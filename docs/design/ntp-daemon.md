@@ -504,6 +504,18 @@ Every figure given here before for polls of 256 s and more had one or
 both faults in it. So had the comparison of the servos: PI looked better
 at long polls because Kalman was partly deaf.
 
+### Where the servo's first idea of the noise comes from
+
+From the system jitter of the first update, which has the servers'
+differences in it. On the bench one slow server made that 24 ms where the
+readings scattered by 5, and the estimated error stayed too large for an
+hour. The typical server's own jitter instead was tried and dropped
+(2026-12-22, simulated, 60 runs of two hours on nine kinds of path): with
+one slow server the largest estimate after ten minutes was 2.0 ms for 4.8,
+but where servers differ by 8 ms and a fifth of the answers is lost, the
+RMS error was 8.3 ms for 4.6, and it said "locked" with the clock up to
+60 ms off. The caution is worth its price.
+
 ### Which servo, and how long a poll
 
 `the_servos_by_poll_interval`: polls held fixed, newest samples, 10
@@ -602,7 +614,9 @@ is done.
   poll, clocks that cannot be read are tried once a second, and one
   request's socket is read 16 datagrams a pass, 64 in all.
 - **A minority does not steer.** Where answers are lost, a false server
-  can be the only one with enough of them to be used. While servers that
+  can be the only one with enough of them to be used, or the only one to
+  answer in a round. In a round the others vote by the best answer kept of
+  them; if no majority agrees, nothing is steered. While servers that
   have answered too, but lack answers in their filters, put the clock
   somewhere else and outnumber it, the clock is neither steered nor
   stepped by it, and the error stated reaches to where they put it.
@@ -613,7 +627,10 @@ is done.
   an update has nothing to steer by. When the answers are back the servo
   starts afresh and the polls are short again.
 - **The crystal's frequency** is estimated beside the servo, with how far
-  it may be off: what a servo has learnt from a source that was wrong, or
+  it may be off, from each server by itself: two of its answers, and what
+  the clock was adjusted by in between. A server that lies by a constant
+  shows it as well as any; samples of several servers taken for one would
+  show their differences (it was up to 140 ppm wrong that way). What a servo has learnt from a source that was wrong, or
   in the middle of steering, is held to it. Until it is known, the error
   stated grows by as much more, and so does that of the samples kept.
 - **Leap seconds** come from the leap table while it has not expired.
@@ -684,21 +701,34 @@ there.
   is right, state their difference. A reference that contradicts the rest
   is not "locked" on beyond 5 ms, and `tracking` says so
   (`contradicted_by_s`).
-  What that costs in simulation, in the error stated by a right receiver
-  (of which 5.0 ms is the RFC's MINDISP): 5.01 ms with no server or LAN
-  servers beside it, 5.1 ms with even paths of 10 ms, 5.6 and 7.1 ms with
-  paths that are 0.5 and 2 ms uneven each way. With servers alone the
-  distance stated is wider by 1 to 5 % than before.
+- **A reference may drift between the servers' answers**, a card nobody
+  disciplines for one, and the clock with it. Its own samples show the
+  rate it asks of the crystal, and the servers have shown the crystal's:
+  the difference, and what is not known of it, is counted from the
+  servers' last word on. When fewer than two servers have spoken in 4096 s
+  that ends, and the reference is trusted alone, as with no servers: their
+  silence does not stop a right receiver.
+- **What this costs**, simulated, in the error a right receiver states, of
+  which 5.0 ms is the RFC's MINDISP: 5.0 ms with no servers. With servers
+  at their longest poll, 1024 s, on average (and at the most): 7.2 (10) ms
+  on a LAN, 7.5 (11) with even paths of 10 ms, 7.8 (11) and 9.3 (13) if
+  those are 0.5 and 2 ms uneven each way. Most of it is the drift that
+  could have begun since they last answered, so a shorter poll makes it
+  less. With servers alone the distance stated is wider by 1 to 4 % than
+  before.
 - **A reference that appears, comes back or jumps** has the servers asked
   at once, and leads when they have answered or failed to.
 - **The rule for all of it: the true error is never past the error
   stated.** `the_true_error_is_never_past_the_error_stated` holds it over
   random clocks (up to 100 ppm off), servers, references and faults, with
   either servo, noisy paths, up to 60 % of the answers lost and the
-  network down for up to 4000 s, on made-up time (`RUNS` and `FROM` for
-  more seeds than the usual 60). What it leaves out, since
+  network down for up to 4000 s, and references that drift, on made-up
+  time (`RUNS` and `FROM` for more seeds than the usual 60).
+  `a_liar_where_answers_are_lost_is_in_the_error_stated` does it for
+  twelve hours with one false server among three or four. What it leaves out, since
   no client can know it: false servers in the majority; a wrong reference
-  with fewer than two right servers heard, or while the network is down; and servers' own errors under 0.1 s and the unevenness of their
+  with fewer than two right servers heard in the last 4096 s, or while the
+  network is down; and servers' own errors under 0.1 s and the unevenness of their
   paths, which are allowed for on top.
 - **The right to the devices** is not in `anyway-ntpd.service`, which hides
   them all. `anyway-ntpd-refclock.conf` allows the two kinds, to read, and
@@ -723,6 +753,7 @@ there.
 - **A leap second** is not known to a card's clock or a pulse. While there
   is no leap-second table in force, one that most of at least three
   servers announce is taken from them, also while a reference clock leads.
+  Fewer are not acted on, and the log says so on the day.
 
 Before the first step, and while the root distance is a second or more,
 nothing is served and the kernel is not told "synchronized": a clock known
