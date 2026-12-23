@@ -633,8 +633,12 @@ is done.
   passes it far off), nor most of those fit to use at the moment (right ones
   that lose answers often are not). Until those that agree are most of all
   that are configured, the others have five minutes from then to be heard.
-  The limit: three false servers that agree, and are most of all that answer
-  for those five minutes, set the date. The middle of two dates is nobody's.
+  The limit: three false servers that agree set the date if they are most of
+  all that are heard after those five minutes. That is so when the right
+  ones are silent, and can be when they are late and lose a lot: four right
+  ones from 250 s on beside three false ones, with half of the answers lost,
+  11 of 150 runs (2 with 30 % lost, 59 with 70 %; none where the right ones
+  were there from the start). The middle of two dates is nobody's.
 - **A step goes to what they agree on**, or it is not made: within the
   interval agreed on and what the crystal may do between the two readings
   it is worked out from, never a share of the step. The step itself serves
@@ -654,19 +658,26 @@ is done.
   differed by (up to 125 ms) is added to its dispersion. No server becomes
   unfit by it, or a crystal's change would take them all. No burst follows:
   a server that jitters would be asked all the time
-  (`servers_that_jitter_are_not_asked_all_the_time`).
+  (`servers_that_jitter_are_not_asked_all_the_time`). In simulation four
+  servers that jitter by 1 ms on paths of 0.2 ms are asked 43 times an hour
+  each, 61 with 30 % of the answers lost; quiet ones 6 to 7 times.
 - **A crystal that changes** (its frequency by tens of ppm, at a poll of
   1024 s) shows in the rates of a majority of the servers; a server that
   was set shows one that no other does. (A server alone has to show it
   twice.) The servo holds such offsets for outliers, some eight of them:
   if all of the interval agreed on is on one side of zero and the servo
-  does not act on it, it starts afresh, and the servers are asked soon. In
+  does not act on it, it starts afresh, and the servers are asked soon. (Not
+  with a reference clock, whose noise it holds back rightly:
+  `a_noisy_card_is_smoothed`.) In
   simulation, for a change of 30 to 100 ppm: within 5 ms again in 5000 s,
   mostly far sooner, and never unserved. Until the first answers after it,
   nothing shows it: the clock leaves by more than the 15 ppm allowed for,
-  and may be off by more than stated: up to 1024 s at 60 to 100 ppm.
-  With 10 ms paths, a change of 30 ppm is told from the paths' own error
-  only at some 3 polls.
+  and may be off by more than stated. At 60 ppm that was for up to 582 s
+  and by up to 26 ms, at 100 ppm 772 s and 66 ms; with 40 % of the answers
+  lost 1669 s and 142 ms. At 30 ppm never, but for 2 of 120 runs with that
+  loss, by 3 ms. With 10 ms paths, a change of 30 ppm is told from the
+  paths' own error only at some 3 polls; and at 100 ppm the clock was off by
+  up to 0.20 s on the way, in 5000 runs.
   (`a_crystal_that_jumps_is_followed`)
 - **The clock gets set, and soon.** `the_clock_gets_set_and_soon` holds
   this over random mishaps, from an error of a millisecond to ten years:

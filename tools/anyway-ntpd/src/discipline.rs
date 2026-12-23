@@ -263,6 +263,8 @@ pub fn contradicted_in_words(off_s: Option<f64>) -> String {
 const OVERDUE_S: f64 = 4.0;
 /// So many polls without a reading are a gap (the servo's holdover).
 const GAP_POLLS: f64 = 2.5;
+/// From this poll on, s, some eight readings held for outliers are minutes.
+const HOLDS_LONG_S: f64 = 16.0;
 /// The servo may steer this much away from a reading, ppb.
 const MOST_AWAY_PPB: f64 = 20_000.0;
 
@@ -539,6 +541,9 @@ impl Discipline {
         // in a row do by more than their paths can account for (half of the
         // round trip), it starts afresh with this one, and the next, soon,
         // are steered by. (Not at once again: it needs two or three to act.)
+        // Only by servers at polls of [`HOLDS_LONG_S`] or more: a card gives a
+        // reading a second, whose noise is held back rightly, and three of
+        // one sign in a row are chance.
         let by_ppb = applied.freq_ppb - self.crystal.ppb;
         let held = by_ppb * offset_s * self.sync.interval_s() < 0.1 * offset_s * offset_s * 1e9;
         self.held = match held && offset_s.abs() > update.root_delay_s / 2.0 {
@@ -548,7 +553,8 @@ impl Discipline {
         };
         let started = self.afresh_for == 0;
         self.afresh_for = self.afresh_for.saturating_sub(1);
-        let no_outlier = (sure && clear && held) || self.held.abs() >= 3.0;
+        let by_servers = update.stratum > 1 && self.sync.interval_s() >= HOLDS_LONG_S;
+        let no_outlier = by_servers && ((sure && clear && held) || self.held.abs() >= 3.0);
         if no_outlier && started && applied.step_ns.is_none() && self.decided {
             self.held = 0.0;
             // (What was known of the crystal is not known any more.)

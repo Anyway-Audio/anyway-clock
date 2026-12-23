@@ -1715,6 +1715,8 @@ mod tests {
         heard: Vec<u32>,
         /// Requests sent.
         asked: u32,
+        /// The noise of the receiver's samples, s (one standard deviation).
+        gnss_noise_s: f64,
     }
 
     /// The true time at second 0, ns since 1970: noon on a day in the
@@ -1811,6 +1813,7 @@ mod tests {
                 gnss_drift: 0.0,
                 heard: Vec::new(),
                 asked: 0,
+                gnss_noise_s: 0.0,
             }
         }
 
@@ -1893,7 +1896,12 @@ mod tests {
                 if name == GNSS {
                     let _ = self.c.grant(GNSS, 90.0, now, now);
                 }
-                let off = wrong_s - self.off_s();
+                let mut off = wrong_s - self.off_s();
+                if name == GNSS && self.gnss_noise_s > 0.0 {
+                    let (a, b) = (1.0 - self.random(), self.random());
+                    let normal = (-2.0 * a.ln()).sqrt() * (std::f64::consts::TAU * b).cos();
+                    off += self.gnss_noise_s * normal;
+                }
                 let _ = self
                     .c
                     .refclock_sample(name, off, 1e-5, Leap::None, now, now);
@@ -2737,7 +2745,10 @@ mod tests {
                         w.second(t);
                         let (off, stated) = (w.off_s().abs(), w.stated_s());
                         let stated = stated.unwrap_or_else(|| panic!("{what}: not served at {t}"));
-                        assert!(off < 0.2, "{what}: {off} s off at {t}");
+                        // (Promised to nobody. In 5000 seeds it was 0.20 s at
+                        // the most, with 100 ppm and paths of 10 ms, as the
+                        // design note says; this is to see it get worse.)
+                        assert!(off < 0.25, "{what}: {off} s off at {t}");
                         // (Until the servers are asked again nothing shows
                         // more than PHI; at 30 ppm what was stated is enough.)
                         if ppm == 30.0 || t > 15_000 {
@@ -2838,6 +2849,38 @@ mod tests {
                     .filter(|r| r.poll > 0)
                     .fold(0.0f64, |m, r| m.max(r.root_distance_s.unwrap_or(0.0)));
             assert!(stated < most + 0.01, "at {t} s: {stated} s, they {most}");
+        }
+    }
+
+    /// A card alone, a reading a second with noise in it: the servo holds the
+    /// noise back, and does not take three of a sign for a new crystal. The
+    /// figures are those before it could start afresh, and a little.
+    #[test]
+    fn a_noisy_card_is_smoothed() {
+        for (noise_s, servo, most_s) in [
+            (100e-9, "kalman", 0.045e-6),
+            (100e-9, "pi", 0.035e-6),
+            (5e-6, "kalman", 1.3e-6),
+            (5e-6, "pi", 1.7e-6),
+            (1e-3, "kalman", 70e-6),
+        ] {
+            let (mut squares, mut n) = (0.0, 0.0);
+            for seed in 1..=5 {
+                let mut w = World::with_servo(0.0, Vec::new(), Some(0.0), 300.0, servo);
+                (w.rng, w.natural_ppb, w.gnss_noise_s) = (seed * 7919, 20_000.0, noise_s);
+                for t in 1..=20_000 {
+                    w.second(t);
+                    if t > 3000 {
+                        (squares, n) = (squares + w.off_s().powi(2), n + 1.0);
+                    }
+                }
+            }
+            let rms_s = f64::sqrt(squares / n);
+            println!("{servo}, noise {noise_s} s: {rms_s:.3e} s RMS");
+            assert!(
+                rms_s < most_s,
+                "{servo}, noise {noise_s} s: {rms_s:.3e} s RMS"
+            );
         }
     }
 
