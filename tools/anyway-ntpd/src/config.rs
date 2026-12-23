@@ -34,10 +34,10 @@
 //! steer = "virtual"
 //! bench_steer_system = false
 //! # A first step of more than 1000 s needs a reference clock, or three
-//! # servers within 125 ms of one another that are most of those whose
-//! # answers are fit to use (one that is unsynchronised, or in doubt by 1 s
-//! # or more, does not count). True: any source may ask for it (no RTC, and
-//! # fewer than three servers).
+//! # servers within 125 ms of one another that are most of all that answer
+//! # (heard in their last eight polls). Until they are most of all that are
+//! # configured, it waits up to five minutes for the others. True: any
+//! # source may ask for it (no RTC, and fewer than three servers).
 //! first_step_any = false
 //! leap_file = "/usr/share/zoneinfo/leap-seconds.list"
 //! # Two departures from RFC 5905, on by default; the other value is the

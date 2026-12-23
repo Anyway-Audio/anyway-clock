@@ -627,16 +627,25 @@ is done.
   counted over the servers that passed the selection and those within 125
   ms of them. Without one, every such server is in the error stated.
 - **A step of more than 1000 s needs a date they agree on**: three servers
-  at least, and most of all whose answers are fit to use, within 125 ms of
-  one another. (Not most of those that passed the selection: a server that
-  states a lot of itself passes it far off.) A server that says it is
-  unsynchronised, is synchronised to this machine, or is in doubt by 1 s or
-  more has no answer fit to use, and does not count. The middle of two
-  dates is nobody's. The step itself serves nothing: new answers that pass
-  the ordinary rules do, and the error stated then reaches every server
-  that agreed
-  (`a_step_to_a_date_is_served_by_new_answers_and_states_the_spread`). And
-  the middle decides nothing: once the servers agree, the first step is
+  at least, and most of all that were heard in their last eight polls,
+  within 125 ms of one another. Those must have passed the selection, but
+  most of those that did is not enough (a server that states a lot of itself
+  passes it far off), nor most of those fit to use at the moment (right ones
+  that lose answers often are not). Until those that agree are most of all
+  that are configured, the others have five minutes from then to be heard.
+  The limit: three false servers that agree, and are most of all that answer
+  for those five minutes, set the date. The middle of two dates is nobody's.
+- **A step goes to what they agree on**, or it is not made: within the
+  interval agreed on and what the crystal may do between the two readings
+  it is worked out from, never a share of the step. The step itself serves
+  nothing: new answers that pass the ordinary rules do, and the error stated
+  then reaches every server that agreed
+  (`a_step_to_a_date_is_served_by_new_answers_and_states_the_spread`).
+- **What they say is stated when nothing can be made of it.** If no update
+  comes of new answers (no majority, or a round still coming in), and
+  servers that agreed on the last one say the clock is further off than is
+  stated, that is stated, growing by 121 ppm, and they are asked soon.
+- **The middle decides nothing**: once the servers agree, the first step is
   still to come.
 - **A server whose own clock was set** shows it by an answer that cannot
   be true together with one kept. So does every server when this clock's
@@ -654,6 +663,8 @@ is done.
   mostly far sooner, and never unserved. Until the first answers after it,
   nothing shows it: the clock leaves by more than the 15 ppm allowed for,
   and may be off by more than stated: up to 1024 s at 60 to 100 ppm.
+  With 10 ms paths, a change of 30 ppm is told from the paths' own error
+  only at some 3 polls.
   (`a_crystal_that_jumps_is_followed`)
 - **The clock gets set, and soon.** `the_clock_gets_set_and_soon` holds
   this over random mishaps, from an error of a millisecond to ten years:
@@ -804,8 +815,8 @@ there.
   `a_liar_where_answers_are_lost_is_in_the_error_stated` does it for
   twelve hours with one false server among three or four, its lie growing
   by up to 20 ppm. Not held: with a lie that grows by nearly 100 ppm and a
-  third of the answers lost, the true error was past the one stated in 6
-  of 5000 runs, by 0.1 ms at the most. What it leaves out, since
+  third of the answers lost, the true error was past the one stated in 14
+  of 1500 runs, by 0.4 ms at the most. What it leaves out, since
   no client can know it: false servers in the majority; a wrong reference
   that showed no drift while servers answered, once fewer than two right ones
   were heard in the last 4096 s, or while the network is down; and
