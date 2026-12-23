@@ -62,7 +62,7 @@
   handling (RFC 8633 section 5.4), pool members replaced when they stop,
   go silent or keep being falsetickers, leap seconds only on the last
   day of a month, and the clock steered through Anyway Base's
-  `anyway-clock-discipline` (pinned to a commit until it is released). It steers a
+  `anyway-clock-discipline`. It steers a
   virtual clock unless `steer = "system"` (bench only for now: it
   needs `bench_steer_system = true` too), where it
   takes the clock over only if no other program steers it. A reference
