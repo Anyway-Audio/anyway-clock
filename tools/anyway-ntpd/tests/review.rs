@@ -366,8 +366,15 @@ fn the_clock_is_taken_over_only_once_everything_is_bound() {
             "listen = [\"{listen}\"]\ncontrol = {control:?}\n[client]\nservers = [\"127.0.0.1:9\"]\nsteer = \"system\"\nbench_steer_system = true\n"
         )
     };
-    // The port is another's: never asked for the clock.
-    let theirs = UdpSocket::bind("127.0.0.1:0").unwrap();
+    // The port is another's: never asked for the clock. (On a loopback
+    // address of its own, where there are more than one: the port is given
+    // back below, and a test that runs beside this one could get it.)
+    let own = if cfg!(target_os = "linux") {
+        "127.0.0.77:0"
+    } else {
+        "127.0.0.1:0"
+    };
+    let theirs = UdpSocket::bind(own).unwrap();
     let addr = theirs.local_addr().unwrap().to_string();
     let r = Daemon::bind_taking(&Config::parse(&text(&addr)).unwrap(), || {
         panic!("the clock was taken before the sockets")
