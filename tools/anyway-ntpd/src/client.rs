@@ -1648,7 +1648,9 @@ mod tests {
         // Nor when no nonce or socket is to be had, and no request is made.
         let next = c.peers.next_due_s().unwrap();
         c.peers.postpone(0, next);
-        assert!(c.peers.next_due_s().unwrap() - next >= 32.0);
+        // (On the grid of 64 s, which starts at random, the nearest slot
+        // that is 0.45 of it away at least.)
+        assert!(c.peers.next_due_s().unwrap() - next >= 0.45 * 64.0 - 1e-6);
     }
 
     #[test]

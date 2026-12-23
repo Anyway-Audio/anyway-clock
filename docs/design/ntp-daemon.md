@@ -829,7 +829,7 @@ there.
   twelve hours with one false server among three or four, its lie growing
   by up to 20 ppm. Not held: with a lie that grows by 50 to 100 ppm and a
   third or more of the answers lost, the true error was past the one stated
-  in 3 of 6000 runs, by 0.8 ms at the most. What it leaves out, since
+  in 4 of 6000 runs, by 0.8 ms at the most. What it leaves out, since
   no client can know it: false servers in the majority; a wrong reference
   that showed no drift while servers answered, once fewer than two right ones
   were heard in the last 4096 s, or while the network is down; and
