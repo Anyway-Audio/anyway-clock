@@ -329,10 +329,12 @@ impl Crystal {
     }
 }
 
-/// Whether a step of `by_s` is one the interval agreed on allows for, or one
-/// that the reading does, to a tenth.
-fn within((low_s, high_s): (f64, f64), by_s: f64, reading_s: f64) -> bool {
-    (low_s..=high_s).contains(&by_s) || (by_s - reading_s).abs() <= 0.1 * reading_s.abs()
+/// Whether a step of `by_s` is one the interval agreed on allows for, or by
+/// no more than `give_s` past it: what the crystal may do between the two
+/// readings it is worked out from. Never by a share of the step: a tenth of
+/// a year is a month.
+fn within((low_s, high_s): (f64, f64), by_s: f64, give_s: f64) -> bool {
+    (low_s - give_s..=high_s + give_s).contains(&by_s)
 }
 
 /// The discipline. See the module documentation.
@@ -340,6 +342,12 @@ pub struct Discipline {
     sync: SysSync,
     /// Readings the servo has taken since it started or was restarted.
     readings: u32,
+    /// So many readings are still to come before one held for an outlier
+    /// makes the servo start afresh again.
+    afresh_for: u32,
+    /// So many readings in a row it did not act on, by the sign of what
+    /// they said.
+    held: f64,
     /// Which servo, to start another.
     servo: ServoKind,
     /// Whether it ever took [`LEARNT_READINGS`] in a row.
@@ -378,6 +386,8 @@ impl Discipline {
             ),
             leap: Leap::None,
             readings: 0,
+            afresh_for: 0,
+            held: 0.0,
             servo,
             learnt: false,
             astray_ppb: 0.0,
@@ -475,13 +485,14 @@ impl Discipline {
         // first reading is the burst's, 14 s of samples that no movement of
         // the clock has touched.
         self.sync.set_noise(update.jitter_s * 1e9);
+        let give_s = self.crystal.give_ppb() * 1e-9 * self.sync.interval_s();
         for a in self.sync.reading(reading) {
             match a {
                 // The first step is worked out from two readings. If they
                 // contradict each other it is to where neither is, and
                 // outside what the sources agree on: this one is taken for
                 // the first, and the next decides.
-                Action::Step(by) if !within(update.interval_s, by as f64 * 1e-9, offset_s) => {
+                Action::Step(by) if !within(update.interval_s, by as f64 * 1e-9, give_s) => {
                     let ppb = self.crystal.ppb;
                     self.begin(ppb, true);
                     self.sync.set_noise(update.jitter_s * 1e9);
@@ -520,15 +531,30 @@ impl Discipline {
             clock.set_frequency_ppb(ppb)?;
             applied.freq_ppb = ppb;
         }
-        // Nowhere, though all that agree say the clock is off: held for an
+        // Nowhere, though the servers say the clock is off: held for an
         // outlier, when it is the crystal that changed. The servo would hold
-        // some eight of them, hours at long polls. So it starts afresh with
-        // this one, and the next, soon, are steered by.
+        // some eight of them, hours at long polls, or go on for good if it
+        // goes on changing. When all that agree say so, or three readings
+        // in a row do by more than their paths can account for (half of the
+        // round trip), it starts afresh with this one, and the next, soon,
+        // are steered by. (Not at once again: it needs two or three to act.)
         let by_ppb = applied.freq_ppb - self.crystal.ppb;
         let held = by_ppb * offset_s * self.sync.interval_s() < 0.1 * offset_s * offset_s * 1e9;
-        if sure && clear && held && applied.step_ns.is_none() && self.decided && !after_gap {
+        self.held = match held && offset_s.abs() > update.root_delay_s / 2.0 {
+            true if self.held * offset_s >= 0.0 => self.held + offset_s.signum(),
+            true => offset_s.signum(),
+            false => 0.0,
+        };
+        let started = self.afresh_for == 0;
+        self.afresh_for = self.afresh_for.saturating_sub(1);
+        let no_outlier = (sure && clear && held) || self.held.abs() >= 3.0;
+        if no_outlier && started && applied.step_ns.is_none() && self.decided {
+            self.held = 0.0;
+            // (What was known of the crystal is not known any more.)
+            self.crystal.var = self.crystal.var.max(Crystal::FOUND_STD_PPB.powi(2));
             let ppb = self.crystal.ppb;
             self.begin(ppb, false);
+            self.afresh_for = 3;
             self.sync.set_noise(update.jitter_s * 1e9);
             for a in self.sync.reading(reading) {
                 if let Action::SetFrequency(f) = a {
@@ -734,6 +760,11 @@ impl Discipline {
     /// its frequency is not known to that.
     pub fn unsure_rate(&self) -> f64 {
         (self.crystal.give_ppb() * 1e-9 - anyway_ntp::PHI).max(0.0)
+    }
+
+    /// The same when nothing is known of the crystal, or not any more, s/s.
+    pub fn most_drift_rate() -> f64 {
+        Crystal::new(0.0).give_ppb() * 1e-9
     }
 
     /// How fast the clock may leave the right time from now on, s/s: PHI,

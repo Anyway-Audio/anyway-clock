@@ -608,6 +608,7 @@ fn a_large_step_needs_three_servers_that_agree() {
     };
     let agreed = LargeStep::Agreed {
         servers: 3,
+        configured: 3,
         refclock: false,
     };
     for n in [1, 2] {

@@ -971,6 +971,43 @@ impl ClientCore {
             )
     }
 
+    /// No update could be made, but servers that agreed on the last one say
+    /// since that the clock is further off than is stated: that is stated
+    /// from now on, or, past [`MAXDIST`], nothing is served.
+    /// (`in_round`: other answers are still to come.)
+    fn state_what_is_said(&mut self, now: &ClockReading, in_round: bool) -> Option<Serve> {
+        let (said_s, sure) = self.peers.said_since(now.boot_s, in_round)?;
+        let stated_s = self.root_distance_s(now.boot_s)?;
+        let more = said_s > stated_s;
+        if more || sure || !in_round {
+            // They are to settle it soon, not in a poll of 1024 s.
+            self.peers.poll_shortest(now.boot_s);
+        }
+        if !more && !sure {
+            return None;
+        }
+        // It ran off faster than was allowed for, and goes on.
+        let state_s = stated_s.max(said_s);
+        self.rate = self.rate.max(Discipline::most_drift_rate());
+        if let Some((u, at_s, _)) = &mut self.last {
+            u.root_dispersion_s += state_s - u.root_distance_s();
+            *at_s = now.boot_s;
+        }
+        if state_s >= MAXDIST {
+            return self.serving.take().map(|_| Serve::Withdraw);
+        }
+        let s = self.serving.as_mut()?;
+        s.state.root_dispersion_s = state_s - s.state.root_delay_s / 2.0;
+        (s.made, s.rate) = (*now, self.rate);
+        Some(Serve::Offer(s.offer(now)))
+    }
+
+    /// How many servers there are to be, if every name gives as many as it
+    /// is asked for.
+    fn servers_configured(&self) -> usize {
+        self.cfg.servers.len() + self.cfg.pools.len() * self.cfg.pool_sources
+    }
+
     /// Whether a reference clock may set the clock by more than PANICT
     /// alone: when no server is configured, or once those that are have
     /// had their say. That is when their first bursts are in, or, for those
@@ -1030,12 +1067,15 @@ impl ClientCore {
         } else {
             LARGE_STEP_SERVERS
         };
+        // (Those that put it back are not kept waiting for others.)
+        let configured = if back { 0 } else { self.servers_configured() };
         let r = match r {
             Ok(u) => u,
             Err(_) => self.peers.update(
                 now_s,
                 LargeStep::Agreed {
                     servers,
+                    configured,
                     refclock: false,
                 },
             )?,
@@ -1086,6 +1126,11 @@ impl ClientCore {
             (false, true) => LargeStep::Allow,
             (false, false) => LargeStep::Agreed {
                 servers: self.undo.unwrap_or(LARGE_STEP_SERVERS),
+                configured: if self.undo.is_some() {
+                    0
+                } else {
+                    self.servers_configured()
+                },
                 // (Only at the start: not again after it was misled.)
                 refclock: !self.set_once && self.servers_heard(now_s),
             },
@@ -1099,7 +1144,7 @@ impl ClientCore {
             Ok(u) => u,
             Err(e) => {
                 self.last_miss = Some(e);
-                return None;
+                return self.state_what_is_said(&now, e == NoUpdate::Stale);
             }
         };
         self.stats.updates += 1;
@@ -2254,6 +2299,195 @@ mod tests {
             served > n * 12_000 / 2,
             "served {served} s of {}",
             n * 12_000
+        );
+    }
+
+    /// A harder world than [`random_run`]'s: right servers that start to
+    /// answer late, or lose up to half of their answers; some that jitter by
+    /// more than they state; false ones, fewer than the right, that agree on
+    /// a date or each have their own, or lie by milliseconds; a clock that
+    /// starts right or years off; a crystal that jumps or ramps. In every
+    /// mix. Returns where the clock is served wrong, is set to a time that
+    /// nobody gave or to that of a minority, or does not find back.
+    ///
+    /// What it leaves out, since nobody could know: how far a crystal's jump
+    /// takes the clock before most of the right servers are heard again.
+    fn hostile_run(seed: u64) -> Result<(), String> {
+        const YEAR: f64 = 365.25 * 86_400.0;
+        const END: u32 = 26_000;
+        let mut w = World::of(0.0, Vec::new(), None);
+        w.rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut r = || w.random();
+        let right = 3 + (r() * 4.0) as usize;
+        let false_ones = if r() < 0.6 {
+            1 + (r() * (right - 1) as f64) as usize
+        } else {
+            0
+        };
+        let n = right + false_ones;
+        let sign = if r() < 0.5 { -1.0 } else { 1.0 };
+        let lie = sign * [YEAR, 86_400.0, 3600.0, 0.02 + 0.3 * r()][(r() * 4.0) as usize];
+        let one_lie = r() < 0.6;
+        let base = [0.0001, 0.002, 0.01][(r() * 3.0) as usize];
+        // Each when it likes, or all together, as behind a network that
+        // comes up.
+        let late = r() < 0.5;
+        let together = (r() < 0.5).then(|| (10.0 + 110.0 * r()) as u32);
+        let jitters = r() < 0.3;
+        let mut servers = Vec::new();
+        let mut from = Vec::new();
+        for i in 0..n {
+            let k = if one_lie { 1.0 } else { 1.0 + i as f64 };
+            servers.push(Peer {
+                wrong_s: Some(if i < false_ones { lie * k } else { 0.0 }),
+                path_s: (base, base, base / 10.0),
+                stated_s: 1e-4,
+                leap: Leap::None,
+            });
+            // The false ones are there from the start.
+            let at = if late && i >= false_ones {
+                together.unwrap_or((r() * 240.0) as u32)
+            } else {
+                0
+            };
+            from.push(at);
+        }
+        let loss = if r() < 0.5 { 0.5 * r() } else { 0.0 };
+        let off_s = [0.0, 0.05, -3.0, 5000.0, -10.0 * YEAR][(r() * 5.0) as usize];
+        let ppb = 5e4 * (2.0 * r() - 1.0);
+        let jump_at = 2000 + (r() * 10_000.0) as u32;
+        let jump_ppb = if r() < 0.5 {
+            1e3 * (30.0 + 70.0 * r()) * if r() < 0.5 { -1.0 } else { 1.0 }
+        } else {
+            0.0
+        };
+        let ramp_ppb_h = if r() < 0.3 { 30_000.0 * r() } else { 0.0 };
+        let shift_s = 1024.0 * r();
+        let servo = if r() < 0.2 { "pi" } else { "kalman" };
+        let what = format!(
+            "seed {seed}: {right} right, {false_ones} false by {lie:.3} s (one {one_lie}), paths {base}, late {from:?}, jitters {jitters}, lost {loss:.2}, start {off_s:.0} s, jump {:.0} ppm at {jump_at}, ramp {:.0} ppm/h, {servo}",
+            jump_ppb / 1e3,
+            ramp_ppb_h / 1e3
+        );
+        let mut w = World {
+            rng: w.rng,
+            natural_ppb: ppb,
+            loss,
+            ..World::with_servo(off_s, servers.clone(), None, shift_s, servo)
+        };
+        w.heard = vec![0; n];
+        let mut steps = 0;
+        // Since when more right ones than false ones are heard, and when the
+        // clock was served last.
+        let (mut known, mut served) = (0, 0);
+        // How long the clock ran unseen, by the last half minute.
+        let (mut ran_s, mut ran_at) = (0.0f64, 0);
+        for t in 1..=END {
+            for i in 0..n {
+                let there = servers[i].wrong_s.filter(|_| t >= from[i]);
+                // (The last one, a right one.)
+                let more = if jitters && i == n - 1 {
+                    0.01 * (w.random() - 0.5)
+                } else {
+                    0.0
+                };
+                w.servers[i].wrong_s = there.map(|e| e + more);
+            }
+            if t == jump_at {
+                w.natural_ppb += jump_ppb;
+            }
+            // (Up to 8 h of it are 240 ppm: it turns.)
+            let up = if t / 7200 % 2 == 0 { 1.0 } else { -1.0 };
+            w.natural_ppb += up * ramp_ppb_h / 3600.0;
+            w.second(t);
+            let off = w.off_s().abs();
+            // Those heard by now, in the last polls.
+            let heard = |r: std::ops::Range<usize>| {
+                r.filter(|i| w.heard[*i] > 0 && t - w.heard[*i] < 8192)
+                    .count()
+            };
+            let (rights, falses) = (heard(false_ones..n), heard(0..false_ones));
+            if rights <= falses {
+                known = t;
+            }
+            // (Till then a small lie is not to be known for one; and for
+            // some polls more it is being steered out.)
+            let small = lie.abs() < 1000.0 && t < known + 900;
+            if w.c.stats.steps > steps {
+                steps = w.c.stats.steps;
+                let near = |e: f64| (w.off_s() - e).abs() < 0.2;
+                let to_false = servers[..false_ones]
+                    .iter()
+                    .any(|p| p.wrong_s.is_some_and(near));
+                if !near(0.0) && !to_false {
+                    return Err(format!(
+                        "STEP-NOBODY {what}: at {t} s to {:.3} s",
+                        w.off_s()
+                    ));
+                }
+                if !near(0.0) && rights >= falses && !small {
+                    return Err(format!(
+                        "STEP-FALSE {what}: at {t} s, {rights} right heard, {falses} false"
+                    ));
+                }
+                // (A majority of all that answer: nobody could know.)
+                if !near(0.0) && !small {
+                    return Ok(());
+                }
+            }
+            if let Some(most) = w.stated_s().filter(|_| !small) {
+                served = t;
+                let mut ago: Vec<u32> = w.heard[false_ones..].iter().map(|h| t - h).collect();
+                ago.sort_unstable();
+                // (An answer is not used in the second it comes in.)
+                let unseen_s = f64::from(ago[right / 2].min(t.saturating_sub(jump_at)));
+                if unseen_s >= ran_s || t > ran_at + 30 {
+                    (ran_s, ran_at) = (unseen_s, t);
+                }
+                let unseen_s = ran_s;
+                let unseen = (jump_ppb.abs() * 1e-9 - 15e-6).max(0.0) * unseen_s;
+                let theirs = if jitters { 0.005 } else { 0.0 } + base * 0.1;
+                if off > most + unseen + theirs {
+                    return Err(format!(
+                        "UNDERSTATED {what}: at {t} s {:.2} ms off, {:.2} ms stated",
+                        off * 1e3,
+                        most * 1e3
+                    ));
+                }
+            }
+        }
+        // Found back, 14,000 s after the last that happened. (How far off it is
+        // may take some, on long paths; that is in the error stated.)
+        if END - served > 4096 || w.off_s().abs() > 0.1 {
+            return Err(format!(
+                "LOST {what}: {:.3} s off at the end, last served at {served}",
+                w.off_s()
+            ));
+        }
+        Ok(())
+    }
+
+    /// RUNS and FROM as above.
+    #[test]
+    fn a_hostile_world_never_misleads_it_and_it_finds_back() {
+        let of = |name: &str, or: u64| {
+            let given = std::env::var(name).ok();
+            given.and_then(|n| n.parse().ok()).unwrap_or(or)
+        };
+        let (n, from) = (of("RUNS", 60), of("FROM", 1));
+        let bad: Vec<String> = (from..from + n)
+            .filter_map(|seed| hostile_run(seed).err())
+            .collect();
+        let of_kind = |k: &str| bad.iter().filter(|b| b.starts_with(k)).count();
+        assert!(
+            bad.is_empty(),
+            "{} of {n}: {} to nobody's time, {} to a minority's, {} understated, {} lost:\n{}",
+            bad.len(),
+            of_kind("STEP-NOBODY"),
+            of_kind("STEP-FALSE"),
+            of_kind("UNDERSTATED"),
+            of_kind("LOST"),
+            bad[..bad.len().min(of("SHOW", 20) as usize)].join("\n")
         );
     }
 

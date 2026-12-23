@@ -312,6 +312,11 @@ pub enum SteerOn {
     },
 }
 
+/// How long servers that agree on a step past PANICT wait for the others, s,
+/// unless they are most of those configured: false ones may be the first to
+/// answer. After that, those that answer decide.
+pub const DATE_WAIT_S: f64 = 300.0;
+
 /// Whether an offset past PANICT (1000 s) may be acted on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LargeStep {
@@ -323,6 +328,9 @@ pub enum LargeStep {
     Agreed {
         /// How many servers.
         servers: usize,
+        /// How many there are to be: until most of these agree, others are
+        /// waited for, [`DATE_WAIT_S`] at the most.
+        configured: usize,
         /// Whether a reference clock may do it alone.
         refclock: bool,
     },
@@ -382,6 +390,8 @@ pub struct Peers {
     last: Option<(Update, f64)>,
     candidates: Vec<usize>,
     last_peer_sample: Option<f64>,
+    /// When servers first agreed on a date past PANICT that is not set yet.
+    date_since_s: Option<f64>,
     /// A sample came since the last [`Peers::update`]; from a reference
     /// clock.
     fresh: bool,
@@ -434,6 +444,7 @@ impl Peers {
             last: None,
             candidates: Vec::new(),
             last_peer_sample: None,
+            date_since_s: None,
             fresh: false,
             fresh_ref: false,
             last_update_s: None,
@@ -754,6 +765,36 @@ impl Peers {
         }
     }
 
+    /// Servers that answered one of their last eight polls.
+    fn servers_heard(&self) -> usize {
+        let heard = |e: &&Entry| matches!(&e.kind, Kind::Net(s) if s.reach() != 0);
+        self.entries.iter().flatten().filter(heard).count()
+    }
+
+    /// How far off, s, the servers that agreed on the last update have said
+    /// since that the clock may be: when no other update can be made of it,
+    /// it belongs in the error stated all the same. While a round is still
+    /// coming in (`in_round`) the word of one of several is not enough. And
+    /// whether it is off for sure, by the word of more than one of several:
+    /// it has run off, and goes on.
+    pub fn said_since(&self, now_s: f64, in_round: bool) -> Option<(f64, bool)> {
+        let (u, at_s) = self.last.as_ref()?;
+        let of = |id: &usize| match &self.entries.get(*id)?.as_ref()?.kind {
+            Kind::Net(s) => {
+                let n = s.newest().filter(|n| n.at_s > *at_s)?;
+                Some((n.offset_s.abs(), s.newest_distance_s(now_s)?))
+            }
+            Kind::Ref(_) => None,
+        };
+        let since: Vec<(f64, f64)> = u.truechimers.iter().filter_map(of).collect();
+        let mut said: Vec<f64> = since.iter().map(|(o, d)| o + d).collect();
+        said.sort_by(|a, b| b.total_cmp(a));
+        let several = usize::from(u.truechimers.len() > 1);
+        let sure = since.iter().filter(|(o, d)| o > d).count() > several;
+        let nth = if in_round { several } else { 0 };
+        said.get(nth).map(|s| (*s, sure))
+    }
+
     fn servers_with_a_rate(&self) -> usize {
         let of = |e: &&Entry| matches!(e.kind, Kind::Net(_)) && e.rate.is_some();
         self.entries.iter().flatten().filter(of).count()
@@ -779,7 +820,9 @@ impl Peers {
                 })
             })
             .collect();
-        rates.len() < 2
+        // (The first to show one, while others are there that have not yet,
+        // may be the one that is wrong.)
+        rates.len() < 2 && self.servers_heard() < 2
             || overlap(&rates).is_some_and(|(agreed, _)| {
                 2 * agreed.len() > rates.len() && agreed.iter().any(|a| a.id == id)
             })
@@ -1474,7 +1517,11 @@ impl Peers {
             let may = match large {
                 LargeStep::Refuse => false,
                 LargeStep::Agreed { refclock, .. } if trusted.is_some() => refclock,
-                LargeStep::Agreed { servers, .. } => self.agree_on_date(&u, servers, now_s),
+                LargeStep::Agreed {
+                    servers,
+                    configured,
+                    ..
+                } => self.agree_on_date(&u, servers, configured, now_s),
                 LargeStep::Allow => true,
             };
             if u.offset_s.abs() > PANICT && !may {
@@ -1548,7 +1595,11 @@ impl Peers {
             // the date.)
             let date = match large {
                 LargeStep::Refuse => false,
-                LargeStep::Agreed { servers, .. } => self.agree_on_date(&u, servers, now_s),
+                LargeStep::Agreed {
+                    servers,
+                    configured,
+                    ..
+                } => self.agree_on_date(&u, servers, configured, now_s),
                 LargeStep::Allow => true,
             };
             if u.middle && !date && u.steer_offset_s.is_some_and(|o| o.abs() > PANICT) {
@@ -1875,13 +1926,19 @@ impl Peers {
         Steer::By(sum / weights)
     }
 
-    /// Whether at least `least` servers, and most of all whose answers are
-    /// fit to use, passed the selection and are within [`STEPT`] of one
-    /// another: for a step so large that it is the date they have to agree
-    /// on, not the millisecond. The middle of two dates is nobody's. (Most of
-    /// those that passed is not enough: some may pass, far off, by stating a
-    /// lot of themselves.)
-    fn agree_on_date(&self, u: &Update, least: usize, now_s: f64) -> bool {
+    /// Whether at least `least` servers, and most of all that were heard in
+    /// their last eight polls, passed the selection and are within [`STEPT`]
+    /// of one another: for a step so large that it is the date they have to
+    /// agree on, not the millisecond. The middle of two dates is nobody's.
+    /// (Most of those that passed is not enough: some may pass, far off, by
+    /// stating a lot of themselves. Nor most of those fit to use: right ones
+    /// that lose answers often are not, for a while.) Until they are most of
+    /// the `configured` too, the others have [`DATE_WAIT_S`] to be heard.
+    fn agree_on_date(&mut self, u: &Update, least: usize, configured: usize, now_s: f64) -> bool {
+        if u.offset_s.abs().max(u.steer_offset_s.map_or(0.0, f64::abs)) <= PANICT {
+            self.date_since_s = None;
+            return true;
+        }
         let of = |id: &usize| match &self.entries.get(*id)?.as_ref()?.kind {
             Kind::Net(s) => s.said(now_s).map(|(o, _)| o),
             Kind::Ref(_) => None,
@@ -1893,7 +1950,11 @@ impl Peers {
                 .count()
         };
         let most = said.iter().map(near).max().unwrap_or(0);
-        most >= least && 2 * most > self.candidates.len()
+        if most < least || 2 * most <= self.servers_heard() {
+            return false;
+        }
+        let since_s = *self.date_since_s.get_or_insert(now_s);
+        2 * most > configured || now_s - since_s >= DATE_WAIT_S
     }
 
     /// The most that any that passed the selection allows the clock to be off, by its best
@@ -2012,6 +2073,7 @@ impl Peers {
         self.steady = 0;
         self.last = None;
         self.last_peer_sample = None;
+        self.date_since_s = None;
         self.last_update_s = None;
         self.second_known_s = None;
         self.servers_said_s = None;
