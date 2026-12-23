@@ -1993,7 +1993,18 @@ mod tests {
             if let Some(most) = w.stated_s() {
                 served += 1;
                 let off = w.off_s().abs();
-                if off > most + theirs {
+                // (Two right servers have to have been heard before a wrong
+                // reference is anybody's to know.)
+                let heard = w.c.peers.report(at(f64::from(t)).boot_s);
+                let heard = heard.iter().filter(|r| {
+                    r.reach != 0
+                        && matches!(r.origin, Origin::Server(a) if usize::from(match a.ip() {
+                            IpAddr::V4(ip) => ip.octets()[3],
+                            IpAddr::V6(_) => 0,
+                        }) > false_ones)
+                });
+                let right = [w.gnss, w.pulse].iter().flatten().all(|e| e.abs() < 1e-4);
+                if off > most + theirs && (right || heard.count() >= 2) {
                     return Err(format!(
                         "{what}: at {t} s {:.2} ms off, {:.2} ms stated, servers within {:.2};{changes}",
                         off * 1e3,

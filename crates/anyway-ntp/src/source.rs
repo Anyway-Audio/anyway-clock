@@ -532,6 +532,11 @@ impl Source {
             && self.newest().is_none_or(|n| n.at_s <= since_s)
     }
 
+    /// How many answers its filter holds.
+    pub fn answers(&self) -> usize {
+        self.filter.valid()
+    }
+
     /// The reach register.
     pub fn reach(&self) -> u8 {
         self.reach

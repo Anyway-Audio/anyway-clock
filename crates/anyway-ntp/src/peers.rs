@@ -90,6 +90,9 @@ const MOST_SLEW: f64 = 6e-4;
 /// More than a crystal drifts whose steering is accounted for
 /// ([`Peers::slewed`]), s/s.
 const MOST_DRIFT: f64 = 1e-4;
+/// A filter with fewer samples than this has a dispersion of a second or
+/// more from the missing ones alone (section 10, note (c)).
+const FEW: usize = 4;
 /// Answers this close together are of one burst, s.
 const MINPOLL_S: f64 = 16.0;
 
@@ -305,6 +308,9 @@ pub struct Peers {
     last_update_s: Option<f64>,
     /// When the clock steered was last known to be in the right second.
     second_known_s: Option<f64>,
+    /// How far off the servers' last update put the clock, s, kept up with
+    /// the steering.
+    servers_said_s: Option<f64>,
     /// The grid every source's polls are on: when the first was added,
     /// and [`Peers::shift_grid`].
     grid_s: Option<f64>,
@@ -341,6 +347,7 @@ impl Peers {
             fresh_ref: false,
             last_update_s: None,
             second_known_s: None,
+            servers_said_s: None,
             grid_s: None,
             grid_shift_s: 0.0,
         })
@@ -1019,6 +1026,13 @@ impl Peers {
     /// two agree.
     fn disputed_s(&mut self, c: &Candidate, refs: &[Candidate], settled: bool) -> f64 {
         let now_s = self.contradicted_s(c, refs);
+        // By the servers' last word, before they have checked it.
+        let by_servers_s = match (self.servers_said_s, self.refclock_config(c.id)) {
+            (Some(o), Some(cfg)) if !self.checked_since(c.id) => {
+                whole_seconds_off(cfg.kind, o - c.offset_s).abs()
+            }
+            _ => 0.0,
+        };
         let Some(Some(e)) = self.entries.get_mut(c.id) else {
             return 0.0;
         };
@@ -1026,6 +1040,9 @@ impl Peers {
             e.disputed_s = 0.0;
         } else if refs.len() > 1 {
             e.disputed_s = now_s;
+        }
+        if by_servers_s > 0.0 {
+            return e.disputed_s.max(by_servers_s);
         }
         e.disputed_s
     }
@@ -1237,8 +1254,15 @@ impl Peers {
             if !self.is_refclock(u.system_peer) {
                 let (low_s, high_s) = u.interval_s;
                 let most_s = low_s.abs().max(high_s.abs());
-                let most_s = most_s.max(self.others_s(&u));
+                let outvoted_s = self.outvoted_s(&u, now_s);
+                let most_s = most_s.max(outvoted_s.unwrap_or(0.0));
                 u.root_dispersion_s += (most_s - u.root_distance_s()).max(0.0);
+                if outvoted_s.is_some() {
+                    // Not to be steered by, before the others have been
+                    // heard in full.
+                    u.steer_offset_s = None;
+                    u.outvoted = true;
+                }
             }
             Ok(u)
         });
@@ -1257,7 +1281,12 @@ impl Peers {
                 self.steady = 0;
                 self.each_net(Source::poll_down);
             }
-            self.number(u, now_s);
+            if !u.outvoted {
+                self.number(u, now_s);
+                if !self.is_refclock(u.system_peer) {
+                    self.servers_said_s = Some(u.steer_offset_s.unwrap_or(u.offset_s));
+                }
+            }
             self.last = Some((u.clone(), now_s));
         }
         r
@@ -1384,11 +1413,13 @@ impl Peers {
     }
 
     /// When no more than half of the servers that have answered lately are
-    /// behind the update, the others lacking only answers enough: how far
-    /// off those put the clock, s. A false server can be the only one left
-    /// where answers are lost.
-    fn others_s(&self, u: &Update) -> f64 {
-        let (mut all, mut most_s) = (0, 0.0f64);
+    /// behind the update, the others lacking only answers enough
+    /// ([`FEW`]), and any of those contradicts it: how far off they put the
+    /// clock, s. A false server can be the only one left where answers are
+    /// lost.
+    fn outvoted_s(&self, u: &Update, now_s: f64) -> Option<f64> {
+        let (mut all, mut most_s) = (0, None::<f64>);
+        let (low_s, high_s) = u.interval_s;
         for (id, e) in self.entries.iter().enumerate() {
             let Some(Entry {
                 kind: Kind::Net(s), ..
@@ -1399,16 +1430,17 @@ impl Peers {
             let Some(est) = s.estimate().filter(|_| s.reach() != 0) else {
                 continue;
             };
+            let behind = u.survivors.contains(&id);
+            if !behind && (u.falsetickers.contains(&id) || s.answers() >= FEW) {
+                continue;
+            }
             all += 1;
-            if !u.survivors.contains(&id) && !u.falsetickers.contains(&id) {
-                most_s = most_s.max(est.offset_s.abs());
+            let give_s = s.newest_distance_s(now_s).unwrap_or(est.delay_s);
+            if !behind && (est.offset_s < low_s - give_s || est.offset_s > high_s + give_s) {
+                most_s = Some(most_s.unwrap_or(0.0).max(est.offset_s.abs()));
             }
         }
-        if 2 * u.survivors.len() <= all {
-            most_s
-        } else {
-            0.0
-        }
+        most_s.filter(|_| 2 * u.survivors.len() <= all)
     }
 
     /// The survivors' newest samples combined. They have not been through
@@ -1527,6 +1559,9 @@ impl Peers {
     /// How far the crystal may have taken it beyond PHI, while its frequency
     /// is not known to that, is `within_s`.
     pub fn slewed(&mut self, by_s: f64, within_s: f64) {
+        if let Some(o) = &mut self.servers_said_s {
+            *o -= by_s;
+        }
         for e in self.entries.iter_mut().flatten() {
             match &mut e.kind {
                 Kind::Net(s) => s.slewed(by_s, within_s),
@@ -1559,6 +1594,7 @@ impl Peers {
         self.last_peer_sample = None;
         self.last_update_s = None;
         self.second_known_s = None;
+        self.servers_said_s = None;
         (self.fresh, self.fresh_ref) = (false, false);
     }
 

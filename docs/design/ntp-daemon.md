@@ -601,6 +601,11 @@ is done.
 - **Nothing spins**: a request that cannot be sent waits for the next
   poll, clocks that cannot be read are tried once a second, and one
   request's socket is read 16 datagrams a pass, 64 in all.
+- **A minority does not steer.** Where answers are lost, a false server
+  can be the only one with enough of them to be used. While servers that
+  have answered too, but lack answers in their filters, put the clock
+  somewhere else and outnumber it, the clock is neither steered nor
+  stepped by it, and the error stated reaches to where they put it.
 - **A gap in the answers.** When what the last reading said has been
   steered out and the next is overdue, the steering stops there and the
   clock keeps the crystal's frequency; the servo alone would go on for two
@@ -693,8 +698,7 @@ there.
   network down for up to 4000 s, on made-up time (`RUNS` and `FROM` for
   more seeds than the usual 60). What it leaves out, since
   no client can know it: false servers in the majority; a wrong reference
-  with fewer than two right servers answering, or while the network is
-  down; and servers' own errors under 0.1 s and the unevenness of their
+  with fewer than two right servers heard, or while the network is down; and servers' own errors under 0.1 s and the unevenness of their
   paths, which are allowed for on top.
 - **The right to the devices** is not in `anyway-ntpd.service`, which hides
   them all. `anyway-ntpd-refclock.conf` allows the two kinds, to read, and
