@@ -1192,7 +1192,7 @@ mod tests {
     fn at(s: f64) -> ClockReading {
         ClockReading {
             boot_s: 1000.0 + s,
-            wall_minus_boot_ns: 1_797_900_000_000_000_000,
+            wall_minus_boot_ns: TRUE_NS as i64,
             suspended_ns: 0,
             spread_ns: 100,
         }
@@ -1461,7 +1461,7 @@ mod tests {
     fn it_leaves_the_clock_on_what_it_learnt_or_what_it_found() {
         let left_after = |readings: u32| {
             // The crystal is 20 ppm slow; found at -1234 ppb.
-            let start = 1_797_900_000_000_000_000i128;
+            let start = TRUE_NS;
             let clock = Made(std::sync::Arc::new(std::sync::Mutex::new((start, -1234.0))));
             let cfg = core().cfg.clone();
             let mut c = ClientCore::new(cfg, Box::new(clock.clone()), &[], -20, at(0.0)).unwrap();
@@ -1602,8 +1602,38 @@ mod tests {
         silent_until: u32,
     }
 
-    /// The true time of the [`World`] at its start, ns since 1970.
-    const TRUE_NS: i128 = 1_797_900_000_000_000_000;
+    /// The true time at second 0, ns since 1970: noon on a day in the
+    /// first half of a month, some days after this was built. It follows
+    /// from the build, since the program refuses a time from before that
+    /// ([`BUILT_UNIX_S`]): tests on a fixed date ran out one evening. (At
+    /// the end of a month nothing is updated.)
+    const TRUE_NS: i128 = {
+        let mut day = BUILT_UNIX_S / 86_400 + 2;
+        while !matches!(day_of_month(day), 3..=15) {
+            day += 1;
+        }
+        (day * 86_400 + 43_200) as i128 * 1_000_000_000
+    };
+
+    /// The day of the month, `day` days after 1970-01-01.
+    const fn day_of_month(day: i64) -> i64 {
+        // Counted in eras of 400 years from 0000-03-01.
+        let of_era = (day + 719_468).rem_euclid(146_097);
+        let year = (of_era - of_era / 1_460 + of_era / 36_524 - of_era / 146_096) / 365;
+        let of_year = of_era - (365 * year + year / 4 - year / 100);
+        let month = (5 * of_year + 2) / 153;
+        of_year - (153 * month + 2) / 5 + 1
+    }
+
+    #[test]
+    fn the_made_up_time_is_after_the_build_and_not_at_a_month_s_end() {
+        for (unix_s, day) in [(951_782_400, 29), (951_868_800, 1), (1_798_675_200, 31)] {
+            assert_eq!(day_of_month(unix_s / 86_400), day);
+        }
+        let start_s = (TRUE_NS / 1_000_000_000) as i64;
+        assert!(start_s > BUILT_UNIX_S && start_s < BUILT_UNIX_S + 30 * 86_400);
+        assert!(!near_month_end(start_s, 86_400));
+    }
 
     impl World {
         fn new(off_s: f64, servers: &[Option<f64>], gnss: Option<f64>) -> World {
