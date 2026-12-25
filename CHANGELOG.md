@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Anyway Base 0.1.0-beta.15 (from crates.io): `anyway-stream-proto` and
+  `anyway-clock-discipline` at 0.1.0-beta.15; the git pin of
+  `anyway-clock-discipline` is gone. **Breaking:** nothing for a user of
+  `anyway-clock`; the build needs no other change. Base's beta.15 turns
+  `if-addrs`' feature `link-local` on for builds that use `anyway-dns` or
+  `anyway-http` with `std`, which lists link-local addresses; Clock uses
+  neither, so the status page's peers are unchanged. To keep it so should
+  that change, the listener now makes no prefix from a link-local
+  address (`http::prefixes_of`): peers on the same link are let in by its
+  own link-local rule as before, link-local IPv6 peers exactly where
+  they were, and nobody else.
 - Fixes from the 2026-12-22 review. **Upgrading: run provisioning again
   (or follow getting-started steps 4 and 5, with the restarts): there is
   a new user, a new script, a timer and a path unit, and ptp4l's socket
@@ -62,7 +73,7 @@
   handling (RFC 8633 section 5.4), pool members replaced when they stop,
   go silent or keep being falsetickers, leap seconds only on the last
   day of a month, and the clock steered through Anyway Base's
-  `anyway-clock-discipline` (pinned to a commit until it is released). It steers a
+  `anyway-clock-discipline` (from crates.io, 0.1.0-beta.15). It steers a
   virtual clock unless `steer = "system"` (bench only for now: it
   needs `bench_steer_system = true` too), where it
   takes the clock over only if no other program steers it. A reference

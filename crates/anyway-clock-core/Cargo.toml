@@ -15,7 +15,7 @@ publish = false
 # crates every Anyway product shares: the clockAccuracy table and its
 # wording (ptp::quality). An ordinary requirement, never `=`: its API only
 # grows within 0.1.
-anyway-stream-proto = "0.1.0-beta.7"
+anyway-stream-proto = "0.1.0-beta.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }

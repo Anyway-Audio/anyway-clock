@@ -760,8 +760,7 @@ beside the daemon; phc2sys may not. The daemon does not see the card.
   source and the system (s11.2.3). A step to before the program was built is
   refused (RFC 8633 s5.2). The leap second is armed through
   `SystemClock::set_leap` when the system clock is steered.
-- `anyway-clock-discipline` comes from Anyway Base at a pinned
-  commit (`deny.toml` allows that one repository) until it is published.
+- `anyway-clock-discipline` comes from Anyway Base on crates.io (0.1.0-beta.15).
 - Control socket: `sources`, `tracking`, `refclock` (a sample: offset,
   stated error, leap), `grant` (seconds, 0 revokes). `offer` is refused
   while the client steers the system clock.

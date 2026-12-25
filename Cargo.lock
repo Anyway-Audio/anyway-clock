@@ -25,8 +25,9 @@ dependencies = [
 
 [[package]]
 name = "anyway-clock-discipline"
-version = "0.1.0-beta.9"
-source = "git+https://github.com/Anyway-Audio/anyway-base?rev=1faefb38237371f049bcf9f1bc90cd10e1f46202#1faefb38237371f049bcf9f1bc90cd10e1f46202"
+version = "0.1.0-beta.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8710357c8d4644fe259b469d5e982a66979246288194bdafd9450d8a9ae599b"
 dependencies = [
  "anyway-ptp-servo",
  "libc",
@@ -34,9 +35,9 @@ dependencies = [
 
 [[package]]
 name = "anyway-dns"
-version = "0.1.0-beta.8"
+version = "0.1.0-beta.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f43eca76942f92c689595a59ddc77b10e8f7c0690bfe58deb50c37e8b513ea6"
+checksum = "c0bbd18f426c4b1aff37f49ef99d52875fa9f66fc3a6141c5cd11a3161cdd5ec"
 
 [[package]]
 name = "anyway-ntp"
@@ -61,14 +62,15 @@ dependencies = [
 
 [[package]]
 name = "anyway-ptp-servo"
-version = "0.1.0-beta.9"
-source = "git+https://github.com/Anyway-Audio/anyway-base?rev=1faefb38237371f049bcf9f1bc90cd10e1f46202#1faefb38237371f049bcf9f1bc90cd10e1f46202"
+version = "0.1.0-beta.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a478302bee9796047af2d2e09edc9270b8c35bb0d122659891e1dcd2eb45332"
 
 [[package]]
 name = "anyway-stream-proto"
-version = "0.1.0-beta.8"
+version = "0.1.0-beta.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31b5f8f9cae8e198d8dfb29281795ae2d461e53af7e915293543f3bb2a213280"
+checksum = "3da3ef84fe71b55d63bea0915729aebd7b674569a26c96dfca20b4d6b6c1ea36"
 dependencies = [
  "anyway-dns",
 ]
