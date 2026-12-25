@@ -110,6 +110,21 @@ pub fn peer_allowed(peer: IpAddr, local: IpAddr, prefixes: &[Prefix]) -> bool {
     })
 }
 
+/// The prefixes of interface addresses (address, netmask). A link-local
+/// address gives none, whatever the interface list holds: `if-addrs` lists
+/// them only where some crate of the build turns its `link-local` feature
+/// on (Anyway Base 0.1.0-beta.15's `anyway-dns` and `anyway-http` do), and a
+/// listed one, with a short mask, would let in peers far outside the link.
+/// Link-local peers of a link-local address are let in by `peer_allowed`'s
+/// own rule, as before.
+pub fn prefixes_of(addrs: impl IntoIterator<Item = (IpAddr, IpAddr)>) -> Vec<Prefix> {
+    addrs
+        .into_iter()
+        .filter(|(addr, _)| !link_local(canonical(*addr)))
+        .filter_map(|(addr, mask)| Prefix::from_netmask(addr, mask))
+        .collect()
+}
+
 /// The machine's interface prefixes, read again at most once a second.
 pub struct Prefixes {
     read_at: Option<Instant>,
@@ -133,17 +148,10 @@ impl Prefixes {
         {
             self.read_at = Some(Instant::now());
             if let Ok(ifs) = if_addrs::get_if_addrs() {
-                self.list = ifs
-                    .iter()
-                    .filter_map(|i| match &i.addr {
-                        if_addrs::IfAddr::V4(v4) => {
-                            Prefix::from_netmask(IpAddr::V4(v4.ip), IpAddr::V4(v4.netmask))
-                        }
-                        if_addrs::IfAddr::V6(v6) => {
-                            Prefix::from_netmask(IpAddr::V6(v6.ip), IpAddr::V6(v6.netmask))
-                        }
-                    })
-                    .collect();
+                self.list = prefixes_of(ifs.iter().map(|i| match &i.addr {
+                    if_addrs::IfAddr::V4(v4) => (IpAddr::V4(v4.ip), IpAddr::V4(v4.netmask)),
+                    if_addrs::IfAddr::V6(v6) => (IpAddr::V6(v6.ip), IpAddr::V6(v6.netmask)),
+                }));
             }
         }
         &self.list
@@ -581,6 +589,34 @@ mod tests {
         assert_eq!(v6.len, 64);
         assert!(v6.contains(ip("fd00::9")));
         assert!(!v6.contains(ip("fd01::9")));
+    }
+
+    #[test]
+    fn link_local_interfaces_give_no_prefix() {
+        // What an interface list holds when `if-addrs`' `link-local`
+        // feature is on: a card with a 169.254 address (here with a wrong,
+        // short mask), an IPv6 link-local one, and an ordinary one.
+        let listed = [
+            (ip("169.254.1.1"), ip("255.0.0.0")),
+            (ip("fe80::1"), ip("ffff:ffff:ffff:ffff::")),
+            (ip("192.168.0.10"), ip("255.255.255.0")),
+        ];
+        // Built as before this was filtered, a public-looking peer gets in.
+        let raw: Vec<Prefix> = listed
+            .iter()
+            .filter_map(|(a, m)| Prefix::from_netmask(*a, *m))
+            .collect();
+        assert!(peer_allowed(ip("169.200.0.1"), ip("169.254.1.1"), &raw));
+        let list = prefixes_of(listed);
+        assert_eq!(list.len(), 1);
+        assert!(!peer_allowed(ip("169.200.0.1"), ip("169.254.1.1"), &list));
+        // Those on the same link are let in as before.
+        assert!(peer_allowed(ip("169.254.7.7"), ip("169.254.1.1"), &list));
+        assert!(peer_allowed(ip("fe80::2"), ip("fe80::1"), &list));
+        assert!(peer_allowed(ip("192.168.0.77"), ip("192.168.0.10"), &list));
+        // Across families, or to a non-link-local local address, not.
+        assert!(!peer_allowed(ip("fe80::2"), ip("192.168.0.10"), &list));
+        assert!(!peer_allowed(ip("169.254.7.7"), ip("192.168.0.10"), &list));
     }
 
     #[test]
