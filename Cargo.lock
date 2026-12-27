@@ -34,9 +34,9 @@ dependencies = [
 
 [[package]]
 name = "anyway-dns"
-version = "0.1.0-beta.8"
+version = "0.1.0-beta.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f43eca76942f92c689595a59ddc77b10e8f7c0690bfe58deb50c37e8b513ea6"
+checksum = "4c6961c5838c78b6d5d2d7d155eb68097ad786ab54a3cc5abf6d4080c22b2445"
 
 [[package]]
 name = "anyway-ntp"
@@ -66,9 +66,9 @@ source = "git+https://github.com/Anyway-Audio/anyway-base?rev=1faefb38237371f049
 
 [[package]]
 name = "anyway-stream-proto"
-version = "0.1.0-beta.8"
+version = "0.1.0-beta.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31b5f8f9cae8e198d8dfb29281795ae2d461e53af7e915293543f3bb2a213280"
+checksum = "ba7425ba8bc175fd5a43cb435873b1bc6bb727db265923e56981c1779f45304b"
 dependencies = [
  "anyway-dns",
 ]
