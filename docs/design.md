@@ -43,22 +43,29 @@ Rust servo sit on the same library.
   clock announces better than it can show, and does not judge when it
   cannot read ts2phc's journal.
 - **Losing the lock and getting it back** (`lock.rs`), one rule for the PTP
-  class and NTP's stratum. A clock whose lock has stood for 60 s with no
-  gap over 3 s and then misses more is in holdover (class 7) as long as it
+  class and NTP's stratum. A break is more than 3 s without a sample, a
+  sample out of the lock limit or with the servo unlocked, a receiver
+  without a fix, or a sanity alarm; every one starts the times below
+  anew (a clock that has stood its 60 s stays settled until it falls to
+  187). A clock whose lock has stood for 60 s with no
+  break and then loses it is in holdover (class 7) as long as it
   can show that it is within the specification below, else out of it
   (187). It keeps what it fell to until the lock has stood for 120 s
-  without such a gap; only then does it say class 6, and chrony gets the
+  without a break; only then does it say class 6, and chrony gets the
   card back. Saying 7 or 187 while GNSS steers the card again claims less
   than could be shown, never more, and a receiver that comes and goes does
   not make the class, the accuracy (that of the worst moment since the
   loss) and the stratum come and go. Why: on the first TimeHAT up to 40 %
   of a minute's seconds were missing in gaps of up to 6 s, and the class
   went between 6 and 187 forty times in 14 minutes (the recording is a
-  test). A first lock, and one after a sanity alarm (which has its own
-  hold), is said at once. The gaps are read from ts2phc's journal, so
-  they count at any `--interval`; `serve` keeps the rule's memory in
-  `/run/anyway-clock/lock-state` for `status`, and starts new when it is
-  restarted.
+  test). A first lock is said at once. Breaks in ts2phc's samples are read
+  from its journal, so they count at any `--interval`. `serve` keeps the
+  rule's memory in `/run/anyway-clock/lock-state`, for `status` and for a
+  `serve` restarted during a loss. A doubt that only means that no check
+  could run (`gnss.require_sanity_check`; chrony has no NTP sources for some
+  seconds after its measurements were dropped) announces 187 while it
+  lasts and starts the 120 s anew, but the clock stays settled and goes
+  back to class 7 after it.
   What may show holdover with no stated drift: for 10 s at most, the
   drift the servo itself measured in the minute before: how far its last
   correction is from the mean one (a card left alone keeps the last
@@ -285,7 +292,7 @@ Rust servo sit on the same library.
   for the GET, 3 s for the SET) and ptp4l's stop time (5 s at most,
   `TimeoutStopSec`): about 58 s at worst. The check lowers ptp4l before
   it asks chronyd, so a chronyd that hangs adds nothing to the class's
-  bound; it adds up to 6 s (two commands, 3 s each) to NTP's. These
+  bound; it adds up to 12 s (four commands, 3 s each) to NTP's. These
   bounds are for a `serve` that is gone. A lost pulse is seen by a
   running `serve` on its next pass: within `--interval`, so up to 60 s
   at `--interval 60` (plus the 3 s a sample may be old).

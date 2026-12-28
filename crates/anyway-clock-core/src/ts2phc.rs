@@ -132,8 +132,11 @@ pub struct Recent {
     /// lock limit.
     pub last_good: Option<Duration>,
     /// For how long, up to that sample, there has been a good one at
-    /// least every 3 s, as far back as the lines go.
+    /// least every 3 s and none that was not good, as far back as the
+    /// lines go. Zero when the last sample is not good.
     pub unbroken: Duration,
+    /// When this was read, seconds since boot (the journal's clock).
+    pub read_at: Duration,
     /// How the card's clock runs on without a pulse. None with fewer
     /// than 20 locked samples in the minute up to the last one.
     pub coast: Option<Coast>,
@@ -189,14 +192,17 @@ impl Recent {
         // Whole seconds apart, give or take the journal's stamps.
         let most = crate::lock::FRESH.as_secs_f64() + 0.5;
         let mut run: Option<(f64, f64)> = None;
+        let mut last_good = None;
         for (age, s, _) in &samples {
             let good = s.locked() && s.offset_ns.unsigned_abs() <= lock_limit_ns;
             if good {
-                run = match run {
-                    Some((from, last)) if last - age <= most => Some((from, *age)),
-                    _ => Some((*age, *age)),
-                };
+                last_good = Some(*age);
             }
+            run = match run {
+                _ if !good => None,
+                Some((from, last)) if last - age <= most => Some((from, *age)),
+                _ => Some((*age, *age)),
+            };
         }
 
         let seconds = |s: f64| Duration::try_from_secs_f64(s).unwrap_or_default();
@@ -221,7 +227,8 @@ impl Recent {
         Some(Recent {
             used: used.min(of),
             of,
-            last_good: run.map(|(_, last)| seconds(last)),
+            last_good: last_good.map(seconds),
+            read_at: seconds(now),
             unbroken: run.map_or(Duration::ZERO, |(from, last)| seconds(from - last)),
             coast,
         })
@@ -531,14 +538,17 @@ mod tests {
         assert_eq!((r.used, r.of), (30, 60));
         assert_eq!(r.last_good.unwrap().as_secs(), 30);
         // A sample out of the limit, or an unlocked servo, is used but
-        // not good; the good ones round it are 2 s apart.
+        // not good: the run starts anew after it.
         let mut t = good(1000..1100);
         t += &line(1100, 101, 2);
+        let r = at(&t, 1101.0);
+        assert_eq!((r.used, r.unbroken.as_secs()), (60, 0));
+        assert_eq!(r.last_good.unwrap().as_millis(), 1154);
         t += &good(1101..1110);
-        let r = at(&t, 1110.0);
-        assert_eq!((r.used, r.unbroken.as_secs()), (60, 109));
+        assert_eq!(at(&t, 1110.0).unbroken.as_secs(), 8);
         t += &line(1110, -5, 0);
         let r = at(&t, 1111.0);
+        assert_eq!(r.unbroken.as_secs(), 0);
         assert_eq!(r.last_good.unwrap().as_millis(), 1154);
         // Not a sample at all, or only one from after now.
         assert_eq!(Recent::from_journal("", 1.0, 100), None);

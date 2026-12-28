@@ -872,6 +872,7 @@ pub fn run(
     let mut held_written = String::new();
     let hold_path = last_lock_path.with_file_name("lock-state");
     let mut hold_written = String::new();
+    let hold_left = std::fs::read_to_string(&hold_path).unwrap_or_default();
     if let Ok(text) = std::fs::read_to_string(&held_path) {
         let left = sanity::decode_held(&text, unix_now(), settings.sanity.hold);
         memory_restore = Some(left);
@@ -885,6 +886,8 @@ pub fn run(
         );
     }
     let mut memory = Memory::default();
+    // A loss that began before a restart is not over with the restart.
+    memory.tracker.lock = Hold::restored(&hold_left);
     if let Some(left) = memory_restore {
         memory.tracker.restore(started.elapsed(), left);
         if left.iter().any(Option::is_some) {
@@ -1181,6 +1184,7 @@ mod tests {
             leaps: None,
             chrony_leap: None,
             ts2phc_recent: None,
+            igc_patched: None,
             leaps_refused: None,
             unix_now: 1_798_761_600,
             ntp: None,
@@ -1201,6 +1205,7 @@ mod tests {
             leaps: None,
             chrony_leap: None,
             ts2phc_recent: None,
+            igc_patched: None,
             leaps_refused: None,
             unix_now: 1_798_761_600,
             ntp: None,
@@ -1457,6 +1462,7 @@ mod tests {
             leaps: None,
             chrony_leap: None,
             ts2phc_recent: None,
+            igc_patched: None,
             leaps_refused: None,
             unix_now: 1_798_761_600,
             ntp: None,
@@ -1538,6 +1544,7 @@ mod tests {
             leaps: None,
             chrony_leap: None,
             ts2phc_recent: None,
+            igc_patched: None,
             leaps_refused: None,
             unix_now: 1_798_761_600,
             ntp: None,
@@ -1599,6 +1606,7 @@ mod tests {
             leaps: None,
             chrony_leap: None,
             ts2phc_recent: None,
+            igc_patched: None,
             leaps_refused: None,
             unix_now: 1_798_761_600,
             ntp: None,
@@ -1876,6 +1884,7 @@ mod tests {
             leaps: None,
             chrony_leap: None,
             ts2phc_recent: None,
+            igc_patched: None,
             leaps_refused: None,
             unix_now: 1_798_761_600,
             ntp: None,
@@ -1921,6 +1930,7 @@ mod tests {
             leaps: None,
             chrony_leap: None,
             ts2phc_recent: None,
+            igc_patched: None,
             leaps_refused: None,
             unix_now: 1_798_761_600,
             ntp: None,

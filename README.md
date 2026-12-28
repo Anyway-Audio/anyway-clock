@@ -51,7 +51,7 @@ data sheet: the part number, the frequency tolerance over temperature and
 ageing (for `oscillator.tolerance_ppm`), the holdover drift (for
 `oscillator.holdover_drift_ppb`), and the Allan deviation with its τ (for
 `oscillator.adev` and `adev_tau`). Until they are set in clock.toml the
-clock announces these as unknown, and never claims class 7.
+clock announces these as unknown, and claims class 7 for 10 s at most.
 
 It can serve NTP from the same clock (`[ntp]`, off by default): stratum 1
 only while GNSS is locked, otherwise the stratum its NTP sources give, and

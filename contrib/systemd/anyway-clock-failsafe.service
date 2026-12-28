@@ -13,8 +13,8 @@ Description=Anyway Clock fail-safe: class 248 and no stratum 1 unless serve is h
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/anyway-clock-failsafe check
-# At most its time limits (chronyc twice and pmc twice, 3 s each); a run
-# that hangs must not stand in the way of the next.
+# At most its time limits (chronyc four times and pmc twice, 3 s each:
+# 18 s); a run that hangs must not stand in the way of the next.
 TimeoutStartSec=30
 # What it says (only when it acts) is a warning; the start and finish
 # lines of a unit run every 10 s are not kept.

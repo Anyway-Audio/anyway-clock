@@ -260,6 +260,8 @@ pub struct Gnss {
     /// igc) needs the receiver's real width here: with more, the falling
     /// edge could be taken for a second.
     pub pulse_width_ns: u64,
+    /// The settings file gives it (it is not the default).
+    pub pulse_width_stated: bool,
     /// Added to every pulse timestamp: antenna, cable and receiver delay
     /// (about 5 ns a metre of cable).
     pub correction_ns: i64,
@@ -618,6 +620,7 @@ impl Settings {
                 baud: g.baud.unwrap_or(38400),
                 pps_pin: g.pps_pin.unwrap_or(2),
                 pps_channel: g.pps_channel.unwrap_or(0),
+                pulse_width_stated: g.pulse_width_ns.is_some(),
                 pulse_width_ns: g.pulse_width_ns.unwrap_or(DEFAULT_PULSE_WIDTH_NS),
                 correction_ns: g.correction_ns.unwrap_or(0),
                 leapfile: g.leapfile.unwrap_or_else(|| DEFAULT_LEAPFILE.into()),

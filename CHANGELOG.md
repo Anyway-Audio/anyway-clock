@@ -7,7 +7,11 @@
   `pulse_width_ns = 100000000`. With the patched igc set it to 500000000,
   run provisioning again (or `anyway-clock config` and a restart of
   anyway-ts2phc): a clock that keeps losing seconds no longer shows class 6
-  or NTP stratum 1 in between.**
+  or NTP stratum 1 in between. With the STOCK igc, which stamps both edges,
+  and no `pulse_width_ns` in `clock.toml`, set it to the receiver's real
+  pulse width (NEO-M9N: 100000000) BEFORE upgrading: the default goes from
+  100 to 500 ms, and the falling edge can then be taken for a second.
+  `status` and provisioning warn about it.**
   - `gnss.pulse_width_ns` defaults to 500 ms (was 100 ms). It is less a
     width than a tolerance: ts2phc drops a pulse, without a word, when the
     receiver's time message comes later than half of it. A NEO-M9N at
@@ -24,10 +28,13 @@
     more than 3 s is in holdover, class 7, also with no stated drift, for
     up to 10 s on the drift it measured itself; it says class 6 again, and
     NTP stratum 1, once the lock has stood for two minutes without a
-    gap. After a longer loss 187 therefore stays two minutes longer than
-    before. A stated drift gives class 7 only after that minute of lock
-    too, and never against a fresh sample that shows the clock out of
-    specification. `serve` writes `/run/anyway-clock/lock-state`.
+    break: a gap over 3 s, a sample out of the lock limit or with the servo
+    unlocked, no fix, or a sanity alarm. After a longer loss or an alarm
+    187 therefore stays two minutes longer than before. A stated drift
+    gives class 7 only after that minute of lock too, and never against a
+    fresh sample that shows the clock out of specification. `serve` writes
+    `/run/anyway-clock/lock-state` and reads it when it starts, so a restart
+    during a loss does not end the wait.
     A lock from before the machine slept is forgotten before the pass
     judges, not after it.
   - After a loss of GNSS chronyd kept answering stratum 1 until its next
@@ -35,7 +42,7 @@
     the card was `noselect`. The fail-safe script now has it drop its
     measurements and ask the NTP servers at once.
   - **Breaking** `anyway-clock-core`: new `lock` module; `Readings` has
-    `ts2phc_recent`, `Report` has `believed` and `back`;
+    `ts2phc_recent` and `igc_patched`, `Report` has `believed` and `back`;
     `ts2phc::read_journal` takes the lock limit and returns a `Journal`;
     `Tracker::doubted_since_lock`, `Tracker::note_state` and
     `quality::state` are gone (`Tracker.lock`, `lock::Hold::step`).

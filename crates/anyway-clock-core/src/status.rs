@@ -7,6 +7,7 @@
 
 use std::fmt::Write;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::time::Duration;
 
 use crate::chrony::{self, Tracking};
@@ -31,6 +32,9 @@ pub struct Readings {
     /// ts2phc's last minutes, from the same read (None: not read, or no
     /// sample in them).
     pub ts2phc_recent: Option<Recent>,
+    /// Whether the igc module of the running kernel is the patched one
+    /// (None: not an igc card, or not known; see [`igc_patched`]).
+    pub igc_patched: Option<bool>,
     /// gpsd.
     pub gpsd: Result<gpsd::Report, String>,
     /// chrony.
@@ -185,6 +189,32 @@ impl Default for Programs {
     }
 }
 
+/// Whether the card behind `interface` runs on the TimeHAT project's patched
+/// igc (built with DKMS, under `updates/dkms`), which stamps rising edges
+/// only, or on the stock one, which stamps both. None when the card is not
+/// an igc, or the running kernel's modules cannot be looked at (`serve`'s
+/// unit hides them; `status` sees them). `root` is `/`.
+pub fn igc_patched(root: &Path, interface: &str) -> Option<bool> {
+    let driver = std::fs::read_link(
+        root.join("sys/class/net")
+            .join(interface)
+            .join("device/driver"),
+    )
+    .ok()?;
+    if driver.file_name()? != "igc" {
+        return None;
+    }
+    let release = std::fs::read_to_string(root.join("proc/sys/kernel/osrelease")).ok()?;
+    let modules = root.join("lib/modules").join(release.trim());
+    // It must be there and readable, or its silence says nothing.
+    std::fs::metadata(modules.join("modules.dep")).ok()?;
+    let patched = std::fs::read_dir(modules.join("updates/dkms")).is_ok_and(|d| {
+        d.flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("igc.ko"))
+    });
+    Some(patched)
+}
+
 /// Reads every source.
 pub fn read(settings: &Settings, management: &dyn Management, programs: &Programs) -> Readings {
     let journal = settings.gnss.as_ref().map(|_| {
@@ -204,6 +234,10 @@ pub fn read(settings: &Settings, management: &dyn Management, programs: &Program
             .and_then(|j| j.as_ref().ok())
             .and_then(|j| j.recent),
         ts2phc: journal.map(|j| j.map(|j| j.sample)),
+        igc_patched: settings
+            .gnss
+            .as_ref()
+            .and_then(|_| igc_patched(Path::new("/"), &settings.interface)),
         gpsd: gpsd::read(programs.gpsd, Duration::from_millis(1500)).map_err(|e| e.to_string()),
         chrony: chrony::read_tracking(&programs.chronyc, programs.timeout),
         chrony_sources: if settings.sanity.enabled || settings.ntp.serve || settings.gnss.is_some()
@@ -431,7 +465,9 @@ pub fn assess_with(
     let state = tracker.lock.step(
         &lock::Seen {
             gnss,
+            now,
             doubted,
+            unchecked: doubted && sanity.alarms().is_empty(),
             since_lock,
             contradicted: contradicted(&readings.ts2phc),
             no_fix: without_fix,
@@ -455,8 +491,7 @@ pub fn assess_with(
         )
     };
     // Locked again, and not said yet.
-    let back =
-        (believed && state != State::Locked).then(|| recent.map_or(Duration::ZERO, |r| r.unbroken));
+    let back = (believed && state != State::Locked).then_some(tracker.lock.stood);
     let mut lock = pin::lock(&readings.pmc, state, settings.policy.lock_limit_ns);
     if settings.gnss.is_some() {
         // A GNSS clock starts at priority1 255 and rises only once the
@@ -605,7 +640,7 @@ pub fn assess_with(
                 "locked, ts2phc offset {offset_ns} ns (limit {} ns){}",
                 settings.policy.lock_limit_ns,
                 back.map_or(String::new(), |b| format!(
-                    "; back for {} s after a loss, class 6 again at {} s without a gap",
+                    "; back for {} s after a loss, class 6 again at {} s without a break",
                     b.as_secs(),
                     lock::BACK.as_secs()
                 ))
@@ -652,6 +687,18 @@ pub fn assess_with(
         if !matches!(gnss, Gnss::Absent | Gnss::NoPulse | Gnss::Unknown) {
             let (level, detail) = seconds_judgement(r, g.pulse_width_ns);
             add(level, "gnss seconds", detail);
+        }
+    }
+    if let (Some(g), Some(false)) = (&settings.gnss, readings.igc_patched) {
+        if !g.pulse_width_stated {
+            add(
+                Level::Warn,
+                "gnss pulse",
+                format!(
+                    "the stock igc stamps both edges of the pulse and gnss.pulse_width_ns is not set: the default ({} ms, for the patched igc) can take the falling edge for a second. Set it to the receiver's real pulse width (NEO-M9N: 100000000)",
+                    g.pulse_width_ns / 1_000_000
+                ),
+            );
         }
     }
     if !sanity.checks.is_empty() {
@@ -1043,6 +1090,7 @@ mod tests {
             chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
             chrony_leap: None,
             ts2phc_recent: None,
+            igc_patched: None,
             leaps: None,
             leaps_refused: None,
             unix_now: 1_798_761_600,
@@ -1281,10 +1329,13 @@ mod tests {
         assert!(!r.sanity.doubted(), "{:?}", r.sanity);
         assert_eq!(r.state, State::Degraded(at(20)));
         assert_eq!(r.honest.quality.class, 187);
-        // A fresh believed lock, then lost: holdover again.
-        let r = assess_with(&s, good, Role::Auto, None, &mut t, at(62));
+        // A believed lock for two minutes, then lost: holdover again.
+        let since = Some(at(0));
+        let r = assess_with(&s, good.clone(), Role::Auto, since, &mut t, at(62));
+        assert_eq!(r.state, State::Degraded(at(0)));
+        let r = assess_with(&s, good, Role::Auto, since, &mut t, at(180));
         assert_eq!(r.state, State::Locked);
-        let r = assess_with(&s, lost, Role::Auto, Some(at(20)), &mut t, at(82));
+        let r = assess_with(&s, lost, Role::Auto, Some(at(20)), &mut t, at(200));
         assert_eq!(r.state, State::Holdover(at(20)));
         assert_eq!(r.honest.quality.class, 7);
     }
@@ -1296,6 +1347,58 @@ mod tests {
             ts2phc_recent: Recent::from_journal(text, now, 100),
             ..rd.clone()
         }
+    }
+
+    #[test]
+    fn the_stock_igc_needs_the_pulse_width_stated() {
+        let mut rd = readings("pmc-leading.txt", "ts2phc-journal.txt");
+        let stated = Settings::parse(
+            "profile = \"timehat\"\ninterface = \"eth1\"\n[gnss]\npulse_width_ns = 500000000\n",
+        )
+        .unwrap();
+        let pulse = |s: &Settings, rd: &Readings| {
+            assess(s, rd.clone(), Role::Auto, None)
+                .findings
+                .into_iter()
+                .find(|f| f.what == "gnss pulse")
+        };
+        for (igc, warned) in [(None, false), (Some(true), false), (Some(false), true)] {
+            rd.igc_patched = igc;
+            let f = pulse(&settings("timehat"), &rd);
+            assert_eq!(f.is_some(), warned, "{igc:?}");
+            if let Some(f) = f {
+                assert_eq!(f.level, Level::Warn);
+                assert!(f.detail.contains("falling edge"), "{}", f.detail);
+            }
+            assert_eq!(pulse(&stated, &rd), None);
+        }
+    }
+
+    #[test]
+    fn the_patched_igc_is_told_from_the_stock_one() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("anyway-clock-igc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |path: &str| {
+            let p = root.join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "6.0-test\n").unwrap();
+        };
+        for (interface, driver) in [("eth1", "igc"), ("eth0", "macb")] {
+            let dir = root.join("sys/class/net").join(interface).join("device");
+            std::fs::create_dir_all(&dir).unwrap();
+            symlink(format!("../../bus/drivers/{driver}"), dir.join("driver")).unwrap();
+        }
+        write("proc/sys/kernel/osrelease");
+        // The modules hidden or not there: not known.
+        assert_eq!(igc_patched(&root, "eth1"), None);
+        write("lib/modules/6.0-test/modules.dep");
+        assert_eq!(igc_patched(&root, "eth1"), Some(false));
+        write("lib/modules/6.0-test/updates/dkms/igc.ko.xz");
+        assert_eq!(igc_patched(&root, "eth1"), Some(true));
+        assert_eq!(igc_patched(&root, "eth0"), None);
+        assert_eq!(igc_patched(&root, "eth9"), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1349,7 +1452,7 @@ mod tests {
             ..Recent::default()
         });
         // 30 s without a pulse: 400 ns at the worst.
-        let mut t = Tracker::with_lock(Hold::decode("holdover 1 30000").unwrap());
+        let mut t = Tracker::with_lock(Hold::decode("holdover 1 30000 -").unwrap());
         let r = assess_with(
             &s,
             rd,
@@ -1369,7 +1472,7 @@ mod tests {
         assert_eq!(f.level, Level::Warn);
         assert!(
             f.detail
-                .ends_with("back for 70 s after a loss, class 6 again at 120 s without a gap"),
+                .ends_with("back for 70 s after a loss, class 6 again at 120 s without a break"),
             "{}",
             f.detail
         );

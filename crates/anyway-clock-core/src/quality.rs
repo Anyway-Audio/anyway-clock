@@ -394,7 +394,9 @@ mod tests {
         Hold::once(since_lock).step(
             &Seen {
                 gnss,
+                now: Duration::ZERO,
                 doubted,
+                unchecked: false,
                 since_lock,
                 contradicted: false,
                 no_fix: false,

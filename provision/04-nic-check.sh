@@ -20,7 +20,7 @@ if [ "$profile" = timehat ]; then
         log "igc module: patched (DKMS)"
     else
         warn "igc is the stock module; the pulse input may fail (03-igc-ppsfix.sh)"
-        warn "the stock igc stamps both edges: gnss.pulse_width_ns must be the receiver's real pulse width"
+        warn "THE STOCK igc STAMPS BOTH EDGES of the pulse: state the receiver's real width as gnss.pulse_width_ns in clock.toml (NEO-M9N: 100000000). The default, 500 ms, is for the patched igc only: with the stock one the falling edge can be taken for a second"
         ok=0
     fi
 fi

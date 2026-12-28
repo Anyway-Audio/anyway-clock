@@ -502,6 +502,7 @@ mod tests {
             chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
             chrony_leap: None,
             ts2phc_recent: None,
+            igc_patched: None,
             leaps: None,
             leaps_refused: None,
             unix_now: 1_798_761_600,

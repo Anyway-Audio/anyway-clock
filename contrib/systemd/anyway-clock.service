@@ -39,8 +39,8 @@ ExecStart=/usr/local/bin/anyway-clock serve --config /etc/anyway-clock/clock.tom
 # the same, and the guard timer does its work.
 ExecStopPost=-+/usr/local/sbin/anyway-clock-failsafe stop
 # serve ends at SIGTERM; the stop hook needs at most its time limits
-# (chronyc twice and pmc twice, 3 s each).
-TimeoutStopSec=20
+# (chronyc four times and pmc twice, 3 s each: 18 s).
+TimeoutStopSec=30
 Restart=always
 RestartSec=2
 StateDirectory=anyway-clock

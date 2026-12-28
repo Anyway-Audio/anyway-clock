@@ -134,6 +134,7 @@ mod tests {
             leaps: None,
             chrony_leap: None,
             ts2phc_recent: None,
+            igc_patched: None,
             leaps_refused: None,
             unix_now: 1_798_761_600,
             ntp: None,

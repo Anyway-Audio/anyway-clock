@@ -126,6 +126,14 @@ select it only while `serve` says GNSS is locked
 the address of the port they reach; DHCP option 42 ("NTP servers") is the
 usual way to hand it out.
 
+## The driver and `gnss.pulse_width_ns`
+
+The default, 500 ms, is for the patched igc, which stamps rising edges only.
+**With the stock igc, which stamps both edges, state the receiver's real
+pulse width in clock.toml (NEO-M9N: `pulse_width_ns = 100000000`): with
+the default the falling edge can be taken for a second.** `04-nic-check.sh`
+and `anyway-clock status` warn about it.
+
 ## The surveyed position (optional)
 
 The GNSS sanity check compares every fix with a surveyed antenna position
