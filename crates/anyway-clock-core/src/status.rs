@@ -904,7 +904,7 @@ mod tests {
         assert_eq!(finding(&r, "role").level, Level::Pass);
         assert_eq!(r.exit_code(), 1);
         let text = summary(&s, &r);
-        assert!(text.contains("PTP       port master, leading\n"), "{text}");
+        assert!(text.contains("PTP       port leader, leading\n"), "{text}");
         assert!(
             text.contains("Honest    locked to GNSS: class 6, accuracy 0x21, variance 0xFFFF\n"),
             "{text}"

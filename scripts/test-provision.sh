@@ -173,7 +173,7 @@ cat > "$work/fake-clock" <<'SH'
 #!/bin/sh
 cat <<'OUT'
 anyway-clock  profile timehat  interface eth1  domain 0
-PTP       port master, leading
+PTP       port leader, leading
 Announces priority1 128 priority2 128, class 6, accuracy 0x22, variance 0xFFFF
 Honest    locked to GNSS: class 6, accuracy 0x22, variance 0xFFFF
           class 6: locked to a primary reference; accuracy within 250 ns
@@ -186,7 +186,7 @@ exit 1
 SH
 chmod +x "$work/fake-clock"
 same "recorder line" "$(ANYWAY_CLOCK="$work/fake-clock" "$top/monitor/anyway-clock-record" --print)" \
-    "rc=1 | PTP port master, leading | Announces priority1 128 priority2 128, class 6, accuracy 0x22, variance 0xFFFF | Honest locked to GNSS: class 6, accuracy 0x22, variance 0xFFFF | WARN chrony not following the card's clock"
+    "rc=1 | PTP port leader, leading | Announces priority1 128 priority2 128, class 6, accuracy 0x22, variance 0xFFFF | Honest locked to GNSS: class 6, accuracy 0x22, variance 0xFFFF | WARN chrony not following the card's clock"
 
 if [ "$fails" -ne 0 ]; then
     echo "test-provision: $fails failed"

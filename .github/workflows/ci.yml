@@ -223,6 +223,10 @@ jobs:
         run: scripts/privacy-scan.sh
       - name: Every source file carries the licence header
         run: scripts/check-licence-notice.sh
+      - name: Clocks are leader and follower, never the old words
+        run: |
+          scripts/check-words.sh --self-test
+          scripts/check-words.sh
       - name: The CLA check's own tests
         run: scripts/check-cla.sh --self-test
 

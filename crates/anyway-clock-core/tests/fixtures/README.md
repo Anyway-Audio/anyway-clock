@@ -14,7 +14,7 @@ leader), addresses are documentation ranges (RFC 5737).
 | `pmc-set-grandmaster.txt` | Captured: `SET GRANDMASTER_SETTINGS_NP` (class 6, accuracy 0x21, variance 0x3bfa) on the read-write socket, ptp4l running the rendered `timehat/ptp4l.conf` on loopback with software stamps. The identity is loopback's all-zero one. |
 | `pmc-set-refused.txt` | Captured: the same SET on the read-only socket (`uds_ro_address`). |
 | `pmc-no-answer.txt` | Captured: pmc pointed at a socket nobody serves. pmc exits 0 and prints only what it sent. |
-| `pmc-following.txt` | Synthetic, edited from `pmc-uncalibrated.txt`: port SLAVE, a priority1-249 leader, offset 42 ns, domain 0. |
+| `pmc-following.txt` | Synthetic, edited from `pmc-uncalibrated.txt`: port TIME_RECEIVER, a priority1-249 leader, offset 42 ns, domain 0. |
 | `pmc-leading-gnss.txt` | Synthetic, edited from `pmc-leading.txt`: clockClass 6, accuracy 0x21, domain 0. |
 | `chronyc-tracking.csv` | Captured: `chronyc -c tracking` (chrony 4.6.1) on a Raspberry Pi syncing from NTP; the server address replaced with a documentation one. |
 | `chronyc-tracking-phc.csv` | Synthetic, in the same format: chrony locked to a PHC reference clock. |

@@ -73,7 +73,7 @@ Leave it untouched for 24 hours. The recorder logs one line every 10 s:
 sudo journalctl -t anyway-clock-record --since -24h --no-pager -o cat > /tmp/record.txt
 wc -l < /tmp/record.txt                         # about 8640
 grep -vc '^rc=0 ' /tmp/record.txt               # lines that were not a pass
-grep -c 'port master, leading' /tmp/record.txt  # every line
+grep -c 'port leader, leading' /tmp/record.txt  # every line
 systemctl show -p NRestarts anyway-ts2phc anyway-ptp4l anyway-clock
 ```
 
@@ -91,7 +91,7 @@ stated), then 187, then locked again after the relock.
 One machine on the LAN follows the clock **on the proving domain**: a Linux
 machine with a hardware-timestamping card running linuxptp as a client,
 with the same domain, UDPv4, E2E and the same message rates as clock.toml's
-`timing`. Record at least an hour of its offset from the master and path
+`timing`. Record at least an hour of its offset from the leader and path
 delay, and the switch path between them (a switch that is not PTP-aware
 adds jitter).
 
@@ -100,12 +100,12 @@ offset RMS under 1 us and peak under 5 us on a quiet LAN, no multi-second
 excursions. Check what the real followers need: AES67 and ST 2059-2 devices
 are often far more tolerant than this.
 
-## Step 5: the best-master choice against the clocks already there
+## Step 5: the best-clock choice against the clocks already there
 
 Analysis, plus a trial on the proving domain. Nothing here touches the
 production domain.
 
-**What the best-master choice compares** (IEEE 1588-2019 9.3.4, Figure 34),
+**What the best-clock choice compares** (IEEE 1588-2019 9.3.4, Figure 34),
 lower wins, in order: priority1, clockClass, clockAccuracy,
 offsetScaledLogVariance, priority2, clockIdentity. priority1 comes first.
 
@@ -133,7 +133,7 @@ offsetScaledLogVariance, priority2, clockIdentity. priority1 comes first.
 - If it compares worse, it stays quiet: with `free_running 1` ptp4l follows
   the better clock in the protocol but never steers the card's clock,
   which ts2phc keeps on GNSS. Confirm this on the proving domain with a
-  second, better master (UNVERIFIED until done).
+  second, better leader (UNVERIFIED until done).
 - If it stops altogether, followers time out after `announceReceiptTimeout`
   Announce intervals (3 s with the media timing) and choose the next best
   clock.
@@ -218,6 +218,6 @@ After steps 1 to 6 and the network owner's agreement:
 | 2 Card's clock (N = 100 ns) | | | max / rms |
 | 3 24 h on the proving domain | | | restarts, exceptions |
 | 4 LAN follower | | | offset rms / peak, path delay |
-| 5 Best-master analysis and trial | | | current grandmaster's values, time difference |
+| 5 Best-clock analysis and trial | | | current grandmaster's values, time difference |
 | 6 Network management refused | | | linuxptp version; counter; reply seen in step 3 |
 | Agreement to move | | | who, when |

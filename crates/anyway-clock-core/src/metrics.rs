@@ -223,8 +223,8 @@ pub fn format(settings: &Settings, r: &Report, cx: &Context) -> String {
             o.one(
                 "offset_seconds",
                 "gauge",
-                "This clock less the leader's (ptp4l master_offset); only when following.",
-                t.master_offset_ns as f64 / 1e9,
+                "This clock less the leader's (ptp4l's TIME_STATUS_NP offset); only when following.",
+                t.leader_offset_ns as f64 / 1e9,
             );
         }
     }
@@ -521,8 +521,8 @@ mod tests {
         for want in [
             "anyway_clock_info{version=\"0.1.0-alpha.1\"} 1\n",
             "anyway_clock_uptime_seconds 12\n",
-            "anyway_clock_port_state{state=\"slave\"} 1\n",
-            "anyway_clock_port_state{state=\"master\"} 0\n",
+            "anyway_clock_port_state{state=\"follower\"} 1\n",
+            "anyway_clock_port_state{state=\"leader\"} 0\n",
             "anyway_clock_leading 0\n",
             "anyway_clock_leader_priority1 249\n",
             "anyway_clock_offset_seconds 4.2e-8\n",

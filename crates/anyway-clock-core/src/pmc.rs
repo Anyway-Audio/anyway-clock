@@ -213,16 +213,16 @@ pub enum PortState {
     Disabled,
     /// LISTENING
     Listening,
-    /// PRE_MASTER (PRE_TIME_TRANSMITTER)
-    PreMaster,
-    /// MASTER (TIME_TRANSMITTER)
-    Master,
+    /// PRE_TIME_TRANSMITTER
+    PreLeader,
+    /// TIME_TRANSMITTER
+    Leader,
     /// PASSIVE
     Passive,
     /// UNCALIBRATED
     Uncalibrated,
-    /// SLAVE (TIME_RECEIVER)
-    Slave,
+    /// TIME_RECEIVER
+    Follower,
     /// GRAND_MASTER (ptp4l's name when it leads as the only port)
     GrandMaster,
 }
@@ -234,11 +234,11 @@ impl PortState {
         PortState::Faulty,
         PortState::Disabled,
         PortState::Listening,
-        PortState::PreMaster,
-        PortState::Master,
+        PortState::PreLeader,
+        PortState::Leader,
         PortState::Passive,
         PortState::Uncalibrated,
-        PortState::Slave,
+        PortState::Follower,
         PortState::GrandMaster,
     ];
 
@@ -249,11 +249,11 @@ impl PortState {
             "FAULTY" => PortState::Faulty,
             "DISABLED" => PortState::Disabled,
             "LISTENING" => PortState::Listening,
-            "PRE_MASTER" | "PRE_TIME_TRANSMITTER" => PortState::PreMaster,
-            "MASTER" | "TIME_TRANSMITTER" => PortState::Master,
+            "PRE_MASTER" | "PRE_TIME_TRANSMITTER" => PortState::PreLeader,
+            "MASTER" | "TIME_TRANSMITTER" => PortState::Leader,
             "PASSIVE" => PortState::Passive,
             "UNCALIBRATED" => PortState::Uncalibrated,
-            "SLAVE" | "TIME_RECEIVER" => PortState::Slave,
+            "SLAVE" | "TIME_RECEIVER" => PortState::Follower,
             "GRAND_MASTER" => PortState::GrandMaster,
             _ => return None,
         })
@@ -266,18 +266,18 @@ impl PortState {
             PortState::Faulty => "faulty",
             PortState::Disabled => "disabled",
             PortState::Listening => "listening",
-            PortState::PreMaster => "pre_master",
-            PortState::Master => "master",
+            PortState::PreLeader => "pre_leader",
+            PortState::Leader => "leader",
             PortState::Passive => "passive",
             PortState::Uncalibrated => "uncalibrated",
-            PortState::Slave => "slave",
-            PortState::GrandMaster => "grand_master",
+            PortState::Follower => "follower",
+            PortState::GrandMaster => "grandmaster",
         }
     }
 
-    /// True when the port sends time (MASTER, GRAND_MASTER).
+    /// True when the port sends time (TIME_TRANSMITTER, GRAND_MASTER).
     pub fn leads(self) -> bool {
-        matches!(self, PortState::Master | PortState::GrandMaster)
+        matches!(self, PortState::Leader | PortState::GrandMaster)
     }
 }
 
@@ -333,8 +333,9 @@ impl ParentDataSet {
 /// TIME_STATUS_NP: linuxptp's view of the offset to the leader.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimeStatus {
-    /// master_offset, nanoseconds: this clock less the leader's.
-    pub master_offset_ns: i64,
+    /// The offset, nanoseconds (`master_offset` in linuxptp's answer): this
+    /// clock less the leader's.
+    pub leader_offset_ns: i64,
     /// gmPresent: a leader other than this clock is followed.
     pub gm_present: bool,
     /// gmIdentity
@@ -345,7 +346,7 @@ impl TimeStatus {
     /// Reads the response.
     pub fn from_response(r: &Response) -> Result<Self, Error> {
         Ok(TimeStatus {
-            master_offset_ns: r.need_i64("master_offset")?,
+            leader_offset_ns: r.need_i64("master_offset")?,
             gm_present: r.need_bool("gmPresent")?,
             gm_identity: r.need("gmIdentity")?.to_string(),
         })
@@ -400,8 +401,8 @@ pub struct DefaultDataSet {
     pub priority2: u8,
     /// The quality announced
     pub quality: ClockQuality,
-    /// slaveOnly
-    pub slave_only: bool,
+    /// Whether the clock only follows (linuxptp's `slaveOnly` key)
+    pub follow_only: bool,
 }
 
 impl DefaultDataSet {
@@ -417,7 +418,7 @@ impl DefaultDataSet {
                 accuracy: r.need_u8("clockAccuracy")?,
                 variance: r.need_u16("offsetScaledLogVariance")?,
             },
-            slave_only: r.need_bool("slaveOnly")?,
+            follow_only: r.need_bool("slaveOnly")?,
         })
     }
 }
@@ -697,9 +698,9 @@ mod tests {
         );
         let time = s.time.as_ref().unwrap();
         assert!(!time.gm_present);
-        assert_eq!(time.master_offset_ns, 0);
+        assert_eq!(time.leader_offset_ns, 0);
         let port = s.port.as_ref().unwrap();
-        assert_eq!(port.state, PortState::Master);
+        assert_eq!(port.state, PortState::Leader);
         assert_eq!(port.log_sync_interval, -3);
         assert_eq!(port.log_announce_interval, 0);
         assert_eq!(port.announce_receipt_timeout, 3);
@@ -707,17 +708,17 @@ mod tests {
         let d = s.default.as_ref().unwrap();
         assert_eq!(d.domain, 110);
         assert_eq!(d.priority1, 128);
-        assert!(!d.slave_only);
+        assert!(!d.follow_only);
         assert_eq!(s.leading(), Some(true));
     }
 
     #[test]
     fn a_following_clock_reads_its_leader_and_offset() {
         let s = Snapshot::from_reply(&parse(&fixture("pmc-following.txt")));
-        assert_eq!(s.port.as_ref().unwrap().state, PortState::Slave);
+        assert_eq!(s.port.as_ref().unwrap().state, PortState::Follower);
         let t = s.time.as_ref().unwrap();
         assert!(t.gm_present);
-        assert_eq!(t.master_offset_ns, 42);
+        assert_eq!(t.leader_offset_ns, 42);
         assert_eq!(s.parent.as_ref().unwrap().gm_priority1, 249);
         assert_eq!(s.leading(), Some(false));
     }
@@ -726,7 +727,7 @@ mod tests {
     fn an_uncalibrated_port_and_a_negative_offset_are_read() {
         let s = Snapshot::from_reply(&parse(&fixture("pmc-uncalibrated.txt")));
         assert_eq!(s.port.as_ref().unwrap().state, PortState::Uncalibrated);
-        assert_eq!(s.time.as_ref().unwrap().master_offset_ns, -197);
+        assert_eq!(s.time.as_ref().unwrap().leader_offset_ns, -197);
         assert_eq!(s.default.as_ref().unwrap().priority1, 250);
     }
 
@@ -766,10 +767,10 @@ mod tests {
     fn new_and_old_port_state_names() {
         assert_eq!(
             PortState::parse("TIME_TRANSMITTER"),
-            Some(PortState::Master)
+            Some(PortState::Leader)
         );
-        assert_eq!(PortState::parse("TIME_RECEIVER"), Some(PortState::Slave));
-        assert_eq!(PortState::parse("SLAVE"), Some(PortState::Slave));
+        assert_eq!(PortState::parse("TIME_RECEIVER"), Some(PortState::Follower));
+        assert_eq!(PortState::parse("SLAVE"), Some(PortState::Follower));
         assert_eq!(PortState::parse("BOGUS"), None);
         assert!(PortState::GrandMaster.leads());
         assert!(!PortState::Passive.leads());
