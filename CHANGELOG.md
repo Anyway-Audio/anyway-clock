@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Clocks are leader and follower in every name and text (the standard's own
+  states are time transmitter and time receiver); nothing on the wire
+  changes. **Breaking** `anyway-clock-core`: `PortState::{PreMaster, Master,
+  Slave}` are `PreLeader`, `Leader` and `Follower`; `TimeStatus::master_offset_ns`
+  is `leader_offset_ns`; `DefaultDataSet::slave_only` is `follow_only`.
+  linuxptp's own names (`master_offset`, `slaveOnly`, `GRAND_MASTER`, the
+  old port-state names) are still what is read from `pmc`. What a person
+  or a scraper sees: the label of `anyway_clock_port_state{state}` says
+  `leader`, `follower`, `pre_leader` and `grandmaster` (the old words with
+  `grand_master`), and the status line says
+  `port leader, leading`. Nothing of ours reads these back, so versions
+  mixed on a network do not matter; a dashboard or alert that matches the
+  old label values needs the new ones.
+- `scripts/check-words.sh` and its allowlist fail a tracked line with the
+  old words; CI runs it.
+
 - Fixes from the 2026-12-22 review. **Upgrading: run provisioning again
   (or follow getting-started steps 4 and 5, with the restarts): there is
   a new user, a new script, a timer and a path unit, and ptp4l's socket
