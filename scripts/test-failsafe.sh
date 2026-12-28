@@ -82,6 +82,9 @@ case "$*" in
         ;;
     "selectopts GNSS +noselect") echo "N----" > "$FAKE_CHRONY"; echo "200 OK" ;;
     "selectopts GNSS -noselect") echo "-----" > "$FAKE_CHRONY"; echo "200 OK" ;;
+    # What chronyd follows: the card until its measurements are dropped.
+    "-c -n tracking") if [ -e "$FAKE_CHRONY.follows" ]; then echo "474E5353,GNSS,1,"; else echo "00000000,,0,"; fi ;;
+    "-m reset sources burst 4/8") rm -f "$FAKE_CHRONY.follows"; echo "200 OK" ;;
     *) exit 2 ;;
 esac
 SH
@@ -369,6 +372,20 @@ same "ntp: no gate file is closed" "$(cat "$FAKE_CHRONY")" "N----"
 reset; gated; locked; echo down > "$FAKE_CHRONY"; echo "990 31" > "$ANYWAY_HEARTBEAT"
 run stop; rc=$?
 same "ntp: chronyd not there, the class is still lowered" "$rc,$(class)" "0,248"
+
+# noselect alone leaves chronyd on the card until an NTP source answers:
+# it is made to let go, once, and only when it still follows the card.
+resets() { grep -c '^-m reset sources' "$FAKE_CHRONYC_LOG" || true; }
+reset; gated; locked; echo "-----" > "$FAKE_CHRONY"; : > "$FAKE_CHRONY.follows"; echo closed > "$ANYWAY_NTP_GATE"; echo "990 31" > "$ANYWAY_HEARTBEAT"
+run ntp
+same "ntp: closed, chronyd lets go of the card" "$(resets),$([ -e "$FAKE_CHRONY.follows" ] && echo follows || echo free)" "1,free"
+run ntp; run check
+same "ntp: closed and standing, nothing more is dropped" "$(resets)" 1
+: > "$FAKE_CHRONY.follows"; run check
+same "ntp, check: noselect already, but still followed: dropped" "$(resets)" 2
+: > "$FAKE_CHRONY.follows"; echo open > "$ANYWAY_NTP_GATE"; run ntp
+same "ntp: open, nothing is dropped" "$(resets)" 2
+rm -f "$FAKE_CHRONY.follows"
 
 # check: ptp4l first, then chrony, so a chronyd that hangs (3 s a
 # command) does not hold the class back.
