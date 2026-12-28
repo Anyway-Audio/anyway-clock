@@ -4,8 +4,8 @@
 
 - Clocks are leader and follower in every name and text (the standard's own
   states are time transmitter and time receiver); nothing on the wire
-  changes. **Breaking** `anyway-clock-core`: `PortState::{PreMaster, Master,
-  Slave}` are `PreLeader`, `Leader` and `Follower`; `TimeStatus::master_offset_ns`
+  changes. **Breaking** `anyway-clock-core`:
+  `PortState::{PreMaster, Master, Slave}` are `PreLeader`, `Leader` and `Follower`; `TimeStatus::master_offset_ns`
   is `leader_offset_ns`; `DefaultDataSet::slave_only` is `follow_only`.
   linuxptp's own names (`master_offset`, `slaveOnly`, `GRAND_MASTER`, the
   old port-state names) are still what is read from `pmc`. What a person

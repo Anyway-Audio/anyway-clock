@@ -1,83 +1,140 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Chase Fiore
-
-# The words rule: clocks are leader and follower, never master and slave
-# ("grandmaster" stays; the standard's own roles are timeTransmitter and
-# timeReceiver). This fails on a tracked text line that has "master" or
-# "slave" in any case, in a name, a comment or a text, unless
-# scripts/check-words-allow.txt lets it by.
 #
-# The allowlist has one entry a line: PATH, TAB, TEXT, TAB, REASON. A line
-# of that file is let by when it contains TEXT; an empty TEXT lets the whole
-# file. A reason is required. Only these belong there: a name a foreign
-# program or schema fixes (linuxptp's and chrony's own options and output,
-# AES70 and NMOS names), a master that is no clock (a git branch, a licence
-# text), the old spelling a command option or a file still accepts, and
-# released text (the CHANGELOG's old entries).
+# Words check: clocks are leader and follower (the standard's own roles:
+# timeTransmitter / timeReceiver), never the old pair of words. "Grandmaster"
+# stays. A hit is allowed only by a line of scripts/check-words-allowlist.txt:
 #
-# The same script is in every Anyway repository.
+#     PATH-GLOB <TAB> REGEX <TAB> REASON
 #
-# Usage: scripts/check-words.sh [--self-test]
-
+# PATH-GLOB is a shell pattern for the file's path from the repository root
+# (* also crosses /), REGEX an extended regular expression the hit's line must
+# match, REASON why the word is a name fixed by a foreign schema or program, or
+# no clock at all. An entry that allows nothing is an error, so the list cannot
+# grow stale. In CHANGELOG.md only the Unreleased part is read (up to the first
+# other "## " heading): released entries stay as they were written. The same
+# script is in each Anyway repository.
+#
+#   scripts/check-words.sh              check the files git tracks
+#   scripts/check-words.sh --self-test  the script's own tests
 set -euo pipefail
-cd "$(git rev-parse --show-toplevel)"
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-allow=${CHECK_WORDS_ALLOW:-scripts/check-words-allow.txt}
+# The two words, in a file path or a line, unless part of "grandmaster".
+WORDS='(?i)(?<!grand)(master|slave)'
+ALLOW=scripts/check-words-allowlist.txt
+SELF=scripts/check-words.sh
 
-scan() {
-  git grep -I -n -i -e master -e slave -- ':!Cargo.lock' ':!*/Cargo.lock' \
-    ':!scripts/check-words.sh' ":!$allow" |
-    awk -v allow="$allow" '
-      BEGIN {
-        FS = "\t"
-        while ((getline line < allow) > 0) {
-          if (line ~ /^#/ || line == "") continue
-          n = split(line, f, "\t")
-          if (n < 3 || f[3] == "") {
-            printf "%s: entry without a reason: %s\n", allow, line > "/dev/stderr"
-            bad = 1
-            continue
-          }
-          cnt++
-          path[cnt] = f[1]; text[cnt] = f[2]
-        }
-      }
-      {
-        i = index($0, ":"); p = substr($0, 1, i - 1)
-        rest = substr($0, i + 1); j = index(rest, ":"); body = substr(rest, j + 1)
-        low = tolower(body)
-        gsub(/grandmaster/, "", low)
-        if (low !~ /master|slave/) next
-        for (k = 1; k <= cnt; k++)
-          if (path[k] == p && (text[k] == "" || index(body, text[k]))) next
-        print
-        found = 1
-      }
-      END { exit (found || bad) ? 1 : 0 }'
+check() {
+    local root=$1 allow=$2 status=0 hits
+    declare -a globs=() regexes=() used=()
+    local g r reason
+    if [ -f "$allow" ]; then
+        while IFS=$'\t' read -r g r reason || [ -n "${g:-}" ]; do
+            case "${g:-}" in '' | '#'*) continue ;; esac
+            if [ -z "${r:-}" ] || [ -z "${reason:-}" ]; then
+                echo "check-words: $allow: entry '$g' needs a path glob, a regex and a reason (tab separated)" >&2
+                status=1
+                continue
+            fi
+            globs+=("$g")
+            regexes+=("$r")
+            used+=(0)
+        done <"$allow"
+    fi
+    allowed() { # path line
+        local i ok=1
+        for i in "${!globs[@]}"; do
+            # shellcheck disable=SC2254
+            case "$1" in
+                ${globs[$i]}) if printf '%s\n' "$2" | grep -q -E -- "${regexes[$i]}"; then
+                    used[i]=1
+                    ok=0
+                fi ;;
+            esac
+        done
+        return $ok
+    }
+    local f
+    while IFS= read -r -d '' f; do
+        [ "$f" = "$SELF" ] && continue
+        [ "$root/$f" = "$allow" ] && continue
+        if printf '%s\n' "$f" | grep -q -P -- "$WORDS"; then
+            if ! allowed "$f" "$f"; then
+                echo "check-words: file name: $f" >&2
+                status=1
+            fi
+        fi
+        [ -f "$root/$f" ] || continue
+        hits=$(grep -I -n -P -- "$WORDS" "$root/$f" 2>/dev/null || true)
+        [ -n "$hits" ] || continue
+        local n line limit=999999999
+        case "$f" in
+            CHANGELOG.md | */CHANGELOG.md)
+                limit=$(awk '/^## / && !/^## Unreleased/ { print NR - 1; exit }' "$root/$f")
+                limit=${limit:-999999999}
+                ;;
+        esac
+        while IFS= read -r line; do
+            n=${line%%:*}
+            line=${line#*:}
+            [ "$n" -le "$limit" ] || continue
+            if ! allowed "$f" "$line"; then
+                echo "check-words: $f:$n: ${line:0:160}" >&2
+                status=1
+            fi
+        done <<<"$hits"
+    done < <(git -C "$root" ls-files -z)
+    local i
+    for i in "${!globs[@]}"; do
+        if [ "${used[$i]}" = 0 ]; then
+            echo "check-words: $allow: entry allows nothing, remove it: ${globs[$i]}" >&2
+            status=1
+        fi
+    done
+    if [ "$status" != 0 ]; then
+        echo "check-words: use leader and follower (timeTransmitter / timeReceiver for the standard's roles)," >&2
+        echo "  or add a reason to $ALLOW if the name is fixed by a foreign schema or program." >&2
+    fi
+    return $status
 }
 
-if [ "${1:-}" = "--self-test" ]; then
-  dir=$(mktemp -d)
-  trap 'rm -rf "$dir"' EXIT
-  git init -q "$dir"
-  mkdir -p "$dir/scripts"
-  printf 'a grandmaster follows\nthe m%s clock\n' aster > "$dir/x.txt"
-  (cd "$dir" && git add x.txt && CHECK_WORDS_ALLOW=none bash "$OLDPWD/scripts/check-words.sh" >/dev/null 2>&1) && {
-    echo "self-test: a master line was let by" >&2; exit 1; }
-  printf 'x.txt\tthe m%sclock\tbecause\n' 'aster ' > "$dir/allow"
-  (cd "$dir" && git add x.txt && CHECK_WORDS_ALLOW=allow bash "$OLDPWD/scripts/check-words.sh" >/dev/null) || {
-    echo "self-test: an allowed line failed" >&2; exit 1; }
-  printf 'x.txt\tthe m%sclock\t\n' 'aster ' > "$dir/allow"
-  (cd "$dir" && CHECK_WORDS_ALLOW=allow bash "$OLDPWD/scripts/check-words.sh" >/dev/null 2>&1) && {
-    echo "self-test: an entry with no reason was accepted" >&2; exit 1; }
-  echo "check-words: self-test passed"
-  exit 0
-fi
+self_test() {
+    local d
+    d=$(mktemp -d)
+    trap 'rm -rf "$d"' RETURN
+    git -C "$d" init -q
+    mkdir -p "$d/scripts"
+    printf 'a grandmaster and a Grandmasters list\nclock leader\n' >"$d/a.txt"
+    : >"$d/allow.txt"
+    git -C "$d" add -A
+    check "$d" "$d/allow.txt" || { echo "self-test: clean tree failed" >&2; return 1; }
+    local w1=ma w2=sla
+    printf 'the %sster clock\n' "$w1" >"$d/b.txt"
+    git -C "$d" add -A
+    if check "$d" "$d/allow.txt" 2>/dev/null; then echo "self-test: a hit passed" >&2; return 1; fi
+    printf 'b.txt\t%sster clock\tfixed by a foreign schema\n' "$w1" >"$d/allow.txt"
+    check "$d" "$d/allow.txt" || { echo "self-test: allowed hit failed" >&2; return 1; }
+    printf 'other.txt\t%sve\tnothing\n' "$w2" >>"$d/allow.txt"
+    if check "$d" "$d/allow.txt" 2>/dev/null; then echo "self-test: stale entry passed" >&2; return 1; fi
+    printf 'x\n' >"$d/${w2}ve.txt"
+    printf 'b.txt\t%sster clock\tfixed by a foreign schema\n' "$w1" >"$d/allow.txt"
+    git -C "$d" add -A
+    if check "$d" "$d/allow.txt" 2>/dev/null; then echo "self-test: a file name passed" >&2; return 1; fi
+    printf '## Unreleased\nfine\n## 1.0\nthe %sster clock\n' "$w1" >"$d/CHANGELOG.md"
+    rm -f "$d/${w2}ve.txt" "$d/b.txt"
+    : >"$d/allow.txt"
+    git -C "$d" add -A
+    check "$d" "$d/allow.txt" || { echo "self-test: a released entry was read" >&2; return 1; }
+    printf '## Unreleased\nthe %sster clock\n## 1.0\n' "$w1" >"$d/CHANGELOG.md"
+    git -C "$d" add -A
+    if check "$d" "$d/allow.txt" 2>/dev/null; then echo "self-test: an Unreleased hit passed" >&2; return 1; fi
+    echo "check-words: self-test ok"
+}
 
-if scan; then
-  echo "check-words: no master or slave"
-else
-  echo "check-words: the lines above use master or slave; write leader and follower (see scripts/check-words.sh)" >&2
-  exit 1
-fi
+case "${1:-}" in
+    --self-test) self_test ;;
+    '') check "$PWD" "$PWD/$ALLOW" && echo "check-words: ok" ;;
+    *) echo "usage: $0 [--self-test]" >&2; exit 2 ;;
+esac
