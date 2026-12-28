@@ -37,8 +37,10 @@ only with priority1, which IEEE 1588-2019 9.3.4 compares first.
 
 Holdover's specification is AES67's: the drift budget (lock limit plus the
 stated holdover drift times the time since the lock) within ±5 % of a
-96 kHz period, about 521 ns, and at most `holdover_s`. No stated drift, no
-class 7. A GNSS sanity alarm (the fix moved from its survey, satellites
+96 kHz period, about 521 ns, and at most `holdover_s`. With no stated
+drift the clock may use the one it measured in the last minute, for 10 s
+at most. It must have been locked for a minute, and once lost, class 6 (and
+NTP's stratum 1) waits until the lock has stood for two minutes. A GNSS sanity alarm (the fix moved from its survey, satellites
 falling sharply, GNSS time against NTP time) withholds class 6 and 7:
 ts2phc still steers from the doubted GNSS, so the clock is not holding
 over either ([docs/design.md](docs/design.md)).

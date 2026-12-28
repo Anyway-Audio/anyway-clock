@@ -15,6 +15,7 @@
 pub mod chrony;
 pub mod files;
 pub mod gpsd;
+pub mod lock;
 pub mod metrics;
 pub mod pin;
 pub mod pmc;

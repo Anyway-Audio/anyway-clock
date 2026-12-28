@@ -48,6 +48,8 @@ expect() {
     fi
 }
 healthy() { expect "$1: class 6 again" 30 is_class 6; }
+# After a loss class 6 waits for two minutes without a gap (lock.rs).
+back() { expect "$1: class 6 again, once back for two minutes" 150 is_class 6; }
 
 # --- install, as provision/06-ptp-services.sh does.
 install -d /etc/anyway-clock
@@ -151,7 +153,10 @@ not6() { [ -n "$(class)" ] && [ "$(class)" != 6 ]; }
 expect "E pulse lost: class 6 is left" 8 not6
 expect "E pulse lost: the card is noselect" 3 is_card "N----"
 touch /run/fake-pulse
-healthy E
+sleep 20
+same "E the pulse is back: not class 6 at once" "$(class)" 187
+same "E the pulse is back: the card is still noselect" "$(card)" "N----"
+back E
 expect "E chrony has the card again" 15 is_card "-----"
 
 # --- F. a ptp4l that does not answer, and `systemctl stop anyway-clock`:

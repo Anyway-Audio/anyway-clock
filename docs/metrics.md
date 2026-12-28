@@ -68,6 +68,7 @@ All gauges unless marked counter.
 |---|---|
 | `anyway_clock_gnss_locked` | ts2phc locked within the lock limit (timehat; left out when the journal cannot be read) |
 | `anyway_clock_gnss_offset_seconds` | ts2phc's last offset: card clock less pulse |
+| `anyway_clock_gnss_seconds_used`, `_gnss_seconds_counted` | Seconds of the last minute in which ts2phc used a pulse, and out of how many (60, or fewer just after its first sample); left out when the journal shows none |
 | `anyway_clock_gnss_fix_mode`, `_gnss_satellites_used` | From gpsd, when it has a receiver |
 | `anyway_clock_gnss_sanity_alarm{check}` | 1 while the `position`, `satellites` or `ntp` alarm holds (class 6 withheld); timehat |
 | `anyway_clock_gnss_sanity_checked{check}` | 1 when that check could run on the last pass |
@@ -92,6 +93,8 @@ All gauges unless marked counter.
 - `anyway_clock_healthy == 0` for 1 min.
 - `anyway_clock_quality_honest == 0` for 5 min: announcing other than it
   can show (with `--apply-quality` this should not last).
+- `anyway_clock_gnss_seconds_counted - anyway_clock_gnss_seconds_used > 2`
+  for 5 min: ts2phc loses seconds (`status` says why and what to do).
 - `anyway_clock_quality_state{state="free_running"} == 1` on a timehat.
 - `max(anyway_clock_gnss_sanity_alarm) == 1`: GNSS doubted (spoofing or
   jamming signs); the clock has stepped down from class 6.

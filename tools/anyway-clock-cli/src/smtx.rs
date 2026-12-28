@@ -133,6 +133,7 @@ mod tests {
             chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
             leaps: None,
             chrony_leap: None,
+            ts2phc_recent: None,
             leaps_refused: None,
             unix_now: 1_798_761_600,
             ntp: None,

@@ -480,6 +480,30 @@ mod tests {
     }
 
     #[test]
+    fn a_late_time_message_has_250_ms_unless_the_card_stamps_both_edges() {
+        let rendered = |extra: &str| {
+            let s = Settings::parse(&format!(
+                "profile = \"timehat\"\ninterface = \"eth1\"\n{extra}"
+            ))
+            .unwrap();
+            ts2phc(&s)
+                .unwrap()
+                .lines()
+                .find_map(|l| {
+                    l.strip_prefix("ts2phc.pulsewidth")
+                        .map(|v| v.trim().to_string())
+                })
+                .unwrap()
+        };
+        assert_eq!(rendered(""), "500000000");
+        // The stock igc: the receiver's real width.
+        assert_eq!(
+            rendered("[gnss]\npulse_width_ns = 100000000\n"),
+            "100000000"
+        );
+    }
+
+    #[test]
     fn the_plain_pi_example_renders_its_golden_files() {
         let s = example("plain-pi.toml");
         let f = files(&s, &LeapEnv::MODERN);

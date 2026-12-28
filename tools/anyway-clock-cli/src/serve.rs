@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyway_clock_core::files::write_atomic;
+use anyway_clock_core::lock::Hold;
 use anyway_clock_core::metrics::{self, Context};
 use anyway_clock_core::pin::{self, Action, Role};
 use anyway_clock_core::pmc::{GrandmasterSettings, Management, Pmc};
@@ -103,8 +104,9 @@ pub struct Memory {
 pub const NTP_GATE_REFRESH: Duration = Duration::from_secs(60);
 
 /// Serving NTP on a GNSS clock: lets chrony select the card's clock only
-/// while GNSS is believed locked (class 6), so chrony answers at stratum 1
-/// only then. chrony cannot see the lock itself: to it a free-running card
+/// while the clock says it is locked (class 6), so chrony answers at
+/// stratum 1 only then, and NTP's stratum goes by the same rule as the
+/// class ([`anyway_clock_core::lock`]). chrony cannot see the lock itself: to it a free-running card
 /// looks as good as a locked one. `set(true)` lifts noselect, `set(false)`
 /// puts it back. Sent on a change and every [`NTP_GATE_REFRESH`]; a line
 /// is returned on a change or a failure.
@@ -301,12 +303,18 @@ pub fn pass_gated(
     before_raise: &mut dyn FnMut() -> Result<(), String>,
 ) -> Vec<String> {
     let mut lines = Vec::new();
-    if report.state == State::Locked {
-        memory.last_lock = Some(Instant::now());
+    if report.believed {
+        // When the sample was taken, not when it was read.
+        let age = match &report.readings.ts2phc {
+            Some(Ok(Some(s))) => Duration::from_millis(s.age_ms),
+            _ => Duration::ZERO,
+        };
+        let now = Instant::now();
+        memory.last_lock = Some(now.checked_sub(age).unwrap_or(now));
     }
     if matches!(report.state, State::Doubted(_)) {
-        // The lock before the doubt is no ground for holdover (the status
-        // tracker degrades it); also forget it on disk, so `status` and a
+        // The lock before the doubt is no ground for holdover (the lock's
+        // rule forgets that it had settled); also forget it on disk, so `status` and a
         // restart do not measure holdover from it.
         memory.forget_lock = true;
         memory.last_lock_written = None;
@@ -805,6 +813,7 @@ pub fn forget_lock_after_sleep(seen: &mut Option<f64>, asleep: f64, memory: &mut
     if slept {
         memory.last_lock = None;
         memory.last_lock_written = None;
+        memory.tracker.lock = Hold::default();
         memory.forget_lock = true;
     }
     slept
@@ -861,6 +870,8 @@ pub fn run(
     let mut leaps = LeapCache::new(status::leapfile_path(settings));
     let held_path = last_lock_path.with_file_name("sanity-held");
     let mut held_written = String::new();
+    let hold_path = last_lock_path.with_file_name("lock-state");
+    let mut hold_written = String::new();
     if let Ok(text) = std::fs::read_to_string(&held_path) {
         let left = sanity::decode_held(&text, unix_now(), settings.sanity.hold);
         memory_restore = Some(left);
@@ -905,6 +916,13 @@ pub fn run(
         let table = leaps.get().clone();
         readings.leaps = Some(table.clone());
         readings.leaps_refused = leaps.refused.clone();
+        // A sleep since the last pass: how long ago the lock was is not
+        // known any more, so no holdover may count from it.
+        if let Ok(asleep) = crate::clock::asleep() {
+            if forget_lock_after_sleep(&mut asleep_seen, asleep, &mut memory) {
+                eprintln!("anyway-clock: the machine slept: the last lock is forgotten (no holdover from it)");
+            }
+        }
         let since = memory.last_lock.map(|t| t.elapsed());
         let report = status::assess_with(
             settings,
@@ -922,13 +940,6 @@ pub fn run(
             let guard = guard_state("systemctl", Duration::from_secs(3));
             guard_again = guard_watch.take(guard, &mut memory.withhold);
             guard_checked = Some(Instant::now());
-        }
-        // A sleep since the last pass: how long ago the lock was is not
-        // known any more.
-        if let Ok(asleep) = crate::clock::asleep() {
-            if forget_lock_after_sleep(&mut asleep_seen, asleep, &mut memory) {
-                eprintln!("anyway-clock: the machine slept: the last lock is forgotten (no holdover from it)");
-            }
         }
         // Our socket silent and linuxptp's default one there: a ptp4l
         // from old units, which nothing else would take a class from.
@@ -1017,6 +1028,11 @@ pub fn run(
         if held != held_written && write_atomic(&held_path, &held, false).is_ok() {
             held_written = held;
         }
+        // What the clock says about its lock, for `status`.
+        let hold = memory.tracker.lock.encode();
+        if hold != hold_written && write_atomic(&hold_path, &hold, false).is_ok() {
+            hold_written = hold;
+        }
         lines.retain(|l| !l.is_empty());
         if lines != memory.said {
             for l in &lines {
@@ -1027,7 +1043,7 @@ pub fn run(
         if std::mem::take(&mut memory.forget_lock) {
             let _ = std::fs::remove_file(last_lock_path);
         }
-        if report.state == State::Locked
+        if report.believed
             && memory
                 .last_lock_written
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
@@ -1164,6 +1180,7 @@ mod tests {
             chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
             leaps: None,
             chrony_leap: None,
+            ts2phc_recent: None,
             leaps_refused: None,
             unix_now: 1_798_761_600,
             ntp: None,
@@ -1183,6 +1200,7 @@ mod tests {
             chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
             leaps: None,
             chrony_leap: None,
+            ts2phc_recent: None,
             leaps_refused: None,
             unix_now: 1_798_761_600,
             ntp: None,
@@ -1254,6 +1272,57 @@ mod tests {
             "{line}"
         );
         assert_eq!(calls, [true, false]);
+    }
+
+    #[test]
+    fn seconds_missing_for_minutes_flap_neither_ptp_nor_ntp() {
+        // The real board's journal (the fixtures' README): up to 40 % of
+        // a minute's seconds missing, for minutes. What ptp4l is given and
+        // what chrony is asked, pass by pass.
+        let s = Settings::parse(
+            "profile = \"timehat\"\ninterface = \"eth1\"\ndomain = 110\n[ntp]\nserve = true\nallow = [\"192.0.2.0/24\"]\n",
+        )
+        .unwrap();
+        let text = fixture("ts2phc-journal-late-rmc.txt");
+        let f = fake("pmc-leading.txt", false);
+        let base = report_for(&s, "ts2phc-journal.txt").readings;
+        let mut m = Memory::default();
+        let t0 = Instant::now();
+        let mut gate = Vec::new();
+        for second in 1001..1820u32 {
+            let now = f64::from(second);
+            let readings = Readings {
+                pmc: f.snapshot(),
+                ts2phc: Some(ts2phc::from_journal(&text, now, Duration::from_secs(20))),
+                ts2phc_recent: ts2phc::Recent::from_journal(&text, now, 100),
+                ..base.clone()
+            };
+            // The passes run at once here: the journal's last good sample
+            // says how long ago the lock was, memory only that there was one.
+            let since = m.last_lock.map(|_| Duration::from_secs(20));
+            let at = Duration::from_secs(u64::from(second));
+            let r = status::assess_with(&s, readings, Role::Auto, since, &mut m.tracker, at);
+            pass(&f, &r, true, &UTC37, &mut m);
+            let mut set = |open: bool| {
+                if gate.last() != Some(&open) {
+                    gate.push(open);
+                }
+                Ok(())
+            };
+            ntp_gate(&s, &r, t0 + at, &mut m, &mut set);
+        }
+        let classes: Vec<String> = f
+            .sets
+            .borrow()
+            .iter()
+            .filter_map(|c| {
+                let mut w = c.split_whitespace();
+                w.find(|x| *x == "clockClass")?;
+                w.next().map(str::to_string)
+            })
+            .collect();
+        assert_eq!(classes, ["6", "7", "6"]);
+        assert_eq!(gate, [true, false, true]);
     }
 
     #[test]
@@ -1387,6 +1456,7 @@ mod tests {
             chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
             leaps: None,
             chrony_leap: None,
+            ts2phc_recent: None,
             leaps_refused: None,
             unix_now: 1_798_761_600,
             ntp: None,
@@ -1467,6 +1537,7 @@ mod tests {
             chrony_sources: Ok(sources),
             leaps: None,
             chrony_leap: None,
+            ts2phc_recent: None,
             leaps_refused: None,
             unix_now: 1_798_761_600,
             ntp: None,
@@ -1527,6 +1598,7 @@ mod tests {
             chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
             leaps: None,
             chrony_leap: None,
+            ts2phc_recent: None,
             leaps_refused: None,
             unix_now: 1_798_761_600,
             ntp: None,
@@ -1803,6 +1875,7 @@ mod tests {
             chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
             leaps: None,
             chrony_leap: None,
+            ts2phc_recent: None,
             leaps_refused: None,
             unix_now: 1_798_761_600,
             ntp: None,
@@ -1847,6 +1920,7 @@ mod tests {
             chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
             leaps: None,
             chrony_leap: None,
+            ts2phc_recent: None,
             leaps_refused: None,
             unix_now: 1_798_761_600,
             ntp: None,

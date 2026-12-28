@@ -30,10 +30,18 @@ class 248.
    (`gnss.baud`). With glibc 2.42 or later ts2phc cannot set a serial
    port's speed (the TimeHAT project's NixOS notes; Debian 13 has 2.41).
 5. `sudo anyway-clock status`: `Honest    locked to GNSS`.
-6. The receiver's pulse width equals `gnss.pulse_width_ns` in clock.toml.
-   The stock igc stamps both edges and ts2phc keeps the one the width says
-   is leading: a wrong width shows as offsets near half a second, or
-   flapping. The TimeHAT's patched igc passes the rising edge only.
+6. `status` says `PASS  gnss seconds  ts2phc used 60 of the last 60
+   seconds` (59 now and then is the moment of counting). Fewer: ts2phc
+   drops a pulse, without a word, when the receiver's time message comes
+   later than half of `gnss.pulse_width_ns` after it.
+   - Patched igc (rising edges only): 500000000, the default. The
+     receiver's real pulse width does not matter.
+   - Stock igc (both edges, UNVERIFIED here): the setting must be the
+     receiver's real pulse width, or the falling edge can be taken for a
+     second, which shows as offsets of the pulse's width or flapping. A
+     100 ms pulse then leaves the message 50 ms. For more, make the
+     receiver's pulse longer (u-blox: `CFG-TP-LEN_TP1`), and the setting
+     with it, or raise the receiver's speed (`gnss.baud`, both ends).
 
 Pass: locked for 30 minutes, no `s0`/`s1` after the first minute.
 
@@ -83,8 +91,9 @@ warm-up; no service restarts.
 
 Also pull the antenna lead once, for 30 s, early in the run: the honest
 state goes locked, then holdover (class 7, while the drift budget is
-within 521 ns and `gnss.holdover_s`; not at all when no holdover drift is
-stated), then 187, then locked again after the relock.
+within 521 ns and `gnss.holdover_s`; for at most 10 s when no holdover
+drift is stated), then 187, then locked again once the lock has stood for
+two minutes. NTP's stratum 1 ends and returns with class 6.
 
 ## Step 4: a follower measures offset and jitter
 

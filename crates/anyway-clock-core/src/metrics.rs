@@ -287,6 +287,20 @@ pub fn format(settings: &Settings, r: &Report, cx: &Context) -> String {
             b(matches!(g, Gnss::Locked { .. })),
         ),
     }
+    if let Some(m) = &r.readings.ts2phc_recent {
+        o.one(
+            "gnss_seconds_used",
+            "gauge",
+            "Seconds of the last minute in which ts2phc used a pulse.",
+            f64::from(m.used),
+        );
+        o.one(
+            "gnss_seconds_counted",
+            "gauge",
+            "Seconds that figure is out of: 60, or fewer just after ts2phc's first sample.",
+            f64::from(m.of),
+        );
+    }
     if !r.sanity.checks.is_empty() {
         let alarms: Vec<(&str, f64)> = r
             .sanity
@@ -487,6 +501,7 @@ mod tests {
             chrony: Ok(chrony::parse_tracking(&fixture("chronyc-tracking-phc.csv")).unwrap()),
             chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
             chrony_leap: None,
+            ts2phc_recent: None,
             leaps: None,
             leaps_refused: None,
             unix_now: 1_798_761_600,
@@ -553,6 +568,21 @@ mod tests {
         assert!(!t.contains("fffe"));
         let t = format(&s, &r, &cx(true));
         assert!(t.contains("anyway_clock_leader_info{leader=\"001dc1.fffe.000003\"} 1\n"));
+    }
+
+    #[test]
+    fn the_seconds_ts2phc_used() {
+        let (s, mut r) = report("pmc-leading.txt");
+        assert!(!format(&s, &r, &cx(false)).contains("gnss_seconds"));
+        r.readings.ts2phc_recent = Some(ts2phc::Recent {
+            used: 38,
+            of: 60,
+            ..Default::default()
+        });
+        let t = format(&s, &r, &cx(false));
+        well_formed(&t);
+        assert!(t.contains("anyway_clock_gnss_seconds_used 38\n"), "{t}");
+        assert!(t.contains("anyway_clock_gnss_seconds_counted 60\n"));
     }
 
     #[test]

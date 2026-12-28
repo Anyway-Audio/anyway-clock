@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+- From the first hours of ts2phc and `serve` on a real TimeHAT.
+  **Upgrading: a `clock.toml` made from an earlier example says
+  `pulse_width_ns = 100000000`. With the patched igc set it to 500000000,
+  run provisioning again (or `anyway-clock config` and a restart of
+  anyway-ts2phc): a clock that keeps losing seconds no longer shows class 6
+  or NTP stratum 1 in between.**
+  - `gnss.pulse_width_ns` defaults to 500 ms (was 100 ms). It is less a
+    width than a tolerance: ts2phc drops a pulse, without a word, when the
+    receiver's time message comes later than half of it. A NEO-M9N at
+    38400 baud sends it after 46 to 57 ms, and up to 40 % of a minute's
+    seconds were lost. Right for cards that stamp rising edges only (the
+    patched igc); with the stock igc, which stamps both, set the receiver's
+    real pulse width (docs/proving.md step 1).
+  - `status` counts the seconds ts2phc used in the last minute
+    (`gnss seconds`): it warns, with the reason and the remedy, when more
+    than 2 are missing (it said PASS with a third of them gone). New
+    metrics `anyway_clock_gnss_seconds_used` and `_gnss_seconds_counted`.
+  - The class no longer flaps when seconds are missing (it went between 6
+    and 187 every few seconds). A clock locked for a minute that misses
+    more than 3 s is in holdover, class 7, also with no stated drift, for
+    up to 10 s on the drift it measured itself; it says class 6 again, and
+    NTP stratum 1, once the lock has stood for two minutes without a
+    gap. After a longer loss 187 therefore stays two minutes longer than
+    before. A stated drift gives class 7 only after that minute of lock
+    too, and never against a fresh sample that shows the clock out of
+    specification. `serve` writes `/run/anyway-clock/lock-state`.
+    A lock from before the machine slept is forgotten before the pass
+    judges, not after it.
+  - After a loss of GNSS chronyd kept answering stratum 1 until its next
+    NTP sample (up to 1024 s; for good with no server reachable), although
+    the card was `noselect`. The fail-safe script now has it drop its
+    measurements and ask the NTP servers at once.
+  - **Breaking** `anyway-clock-core`: new `lock` module; `Readings` has
+    `ts2phc_recent`, `Report` has `believed` and `back`;
+    `ts2phc::read_journal` takes the lock limit and returns a `Journal`;
+    `Tracker::doubted_since_lock`, `Tracker::note_state` and
+    `quality::state` are gone (`Tracker.lock`, `lock::Hold::step`).
+
 - First installation, from the TimeHAT's first run:
   - `provision/06-ptp-services.sh` no longer ends at its first step on a
     system that has none of the clock yet: the fingerprint it takes before

@@ -15,7 +15,9 @@
 //!   drift budget (the lock limit plus the stated holdover drift times the
 //!   time since the lock) within ±5 % of a 96 kHz word-clock period, the
 //!   bound AES67-2023 A.2.2 (Table A.2 note) sets for every class. No
-//!   stated drift: no budget can be shown, so no 7. Out of that
+//!   stated drift: the one measured just before the loss, for 10 s at
+//!   most ([`crate::lock`], which also says when a lost lock is back). Out
+//!   of that
 //!   specification after a lock: 187, degradation alternative B (the
 //!   IEEE 1588-2008 7.6.2.4 default), or by choice the AES67 Table A.2
 //!   class for the stated free-running tolerance (150 within ±1 ppm, AES11
@@ -238,31 +240,6 @@ pub fn within_holdover(since: Duration, osc: &Oscillator, policy: &Policy) -> bo
         && holdover_budget_ns(since, osc, policy).is_some_and(|b| b <= AES67_HOLDOVER_NS)
 }
 
-/// Decides the state from what is seen now, how long ago GNSS was last
-/// locked (None: never, or not known), and whether a GNSS sanity alarm
-/// holds (`doubted`: GNSS is then not believed, whatever ts2phc says, and
-/// the state is [`State::Doubted`]).
-pub fn state(
-    gnss: Gnss,
-    since_lock: Option<Duration>,
-    doubted: bool,
-    osc: &Oscillator,
-    policy: &Policy,
-) -> State {
-    match gnss {
-        Gnss::Absent => State::FreeRunning,
-        _ if doubted => State::Doubted(since_lock),
-        Gnss::Locked { offset_ns } if offset_ns.unsigned_abs() <= policy.lock_limit_ns => {
-            State::Locked
-        }
-        _ => match since_lock {
-            Some(d) if within_holdover(d, osc, policy) => State::Holdover(d),
-            Some(d) => State::Degraded(d),
-            None => State::FreeRunning,
-        },
-    }
-}
-
 /// The class once out of the holdover specification.
 pub fn degraded_class(osc: &Oscillator, policy: &Policy) -> u8 {
     match policy.degradation {
@@ -404,6 +381,29 @@ pub fn class_text(class: u8) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lock::{Hold, Seen};
+
+    /// One look at a clock ([`crate::lock`] has the rule from look to look).
+    fn state(
+        gnss: Gnss,
+        since_lock: Option<Duration>,
+        doubted: bool,
+        osc: &Oscillator,
+        policy: &Policy,
+    ) -> State {
+        Hold::once(since_lock).step(
+            &Seen {
+                gnss,
+                doubted,
+                since_lock,
+                contradicted: false,
+                no_fix: false,
+                recent: None,
+            },
+            osc,
+            policy,
+        )
+    }
 
     const POLICY: Policy = Policy {
         lock_limit_ns: 100,

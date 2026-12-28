@@ -235,6 +235,10 @@ struct LinuxptpFile {
     ts2phc_unit: Option<String>,
 }
 
+/// `gnss.pulse_width_ns` when the settings do not say: ts2phc's own
+/// default, right for a card that stamps rising edges only.
+pub const DEFAULT_PULSE_WIDTH_NS: u64 = 500_000_000;
+
 /// The GNSS receiver and the pulse path to the network card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Gnss {
@@ -246,8 +250,15 @@ pub struct Gnss {
     pub pps_pin: u32,
     /// The external-timestamp channel of that pin.
     pub pps_channel: u32,
-    /// The pulse's width, nanoseconds (the card stamps both edges; the
-    /// width tells ts2phc which is the leading one).
+    /// `ts2phc.pulsewidth`, nanoseconds: less a width than a tolerance.
+    /// ts2phc takes an edge for the start of a second only when it is
+    /// within half of this of the second the receiver's time message
+    /// gives, so a message that comes later than that loses the pulse,
+    /// without a word in the log. With a card that stamps rising edges
+    /// only (the patched igc) the pulse's real width does not matter and
+    /// the default leaves 250 ms. A card that stamps both edges (the stock
+    /// igc) needs the receiver's real width here: with more, the falling
+    /// edge could be taken for a second.
     pub pulse_width_ns: u64,
     /// Added to every pulse timestamp: antenna, cable and receiver delay
     /// (about 5 ns a metre of cable).
@@ -607,7 +618,7 @@ impl Settings {
                 baud: g.baud.unwrap_or(38400),
                 pps_pin: g.pps_pin.unwrap_or(2),
                 pps_channel: g.pps_channel.unwrap_or(0),
-                pulse_width_ns: g.pulse_width_ns.unwrap_or(100_000_000),
+                pulse_width_ns: g.pulse_width_ns.unwrap_or(DEFAULT_PULSE_WIDTH_NS),
                 correction_ns: g.correction_ns.unwrap_or(0),
                 leapfile: g.leapfile.unwrap_or_else(|| DEFAULT_LEAPFILE.into()),
             };

@@ -31,7 +31,7 @@ Tell the truth about the clock; force rank only with priority1.
 | State | clockClass | clockAccuracy |
 |---|---|---|
 | Locked to GNSS | 6 | lock limit plus the receiver's stated error, else unknown |
-| Holdover | 7 | limit plus stated drift, else unknown |
+| Holdover, after a minute of lock; kept until back for two minutes | 7 | limit plus stated drift, else unknown |
 | Free running | 248 | unknown |
 
 A TCXO or OCXO appliance: priority1 128, locked or not. A plain crystal:

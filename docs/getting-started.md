@@ -33,7 +33,8 @@ sudo install -D -m 644 examples/timehat.toml /etc/anyway-clock/clock.toml
 ```
 
 Edit `/etc/anyway-clock/clock.toml`: `interface`, `domain`, and under
-`[gnss]` the serial port, baud and pulse width of your receiver, the cable
+`[gnss]` the serial port and baud of your receiver (`pulse_width_ns` stays
+at 500 ms with the patched igc, see the comment there), the cable
 delay (`correction_ns`, about 5 ns a metre) and, from its data sheet, the
 receiver's pulse error (`receiver_accuracy_ns`). Leave the
 oscillator figures out unless you have them from a data sheet or a

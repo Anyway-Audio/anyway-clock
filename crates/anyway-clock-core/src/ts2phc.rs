@@ -113,6 +113,128 @@ pub fn from_journal(text: &str, now: f64, window: Duration) -> Result<Option<Sam
     }
 }
 
+/// How far back [`Recent`] counts seconds and measures the drift.
+pub const MINUTE: Duration = Duration::from_secs(60);
+
+/// The fewest samples of the minute that the drift is measured from.
+const COAST_SAMPLES: usize = 20;
+
+/// ts2phc's last minutes, from the same journal lines as the last sample.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Recent {
+    /// The seconds of [`MINUTE`] in which ts2phc used a pulse (it logs
+    /// one servo line for each, and nothing for a second it drops).
+    pub used: u32,
+    /// The seconds counted: 60, or fewer when ts2phc's first sample is
+    /// younger than that.
+    pub of: u32,
+    /// The age of the last good sample: servo locked, offset within the
+    /// lock limit.
+    pub last_good: Option<Duration>,
+    /// For how long, up to that sample, there has been a good one at
+    /// least every 3 s, as far back as the lines go.
+    pub unbroken: Duration,
+    /// How the card's clock runs on without a pulse. None with fewer
+    /// than 20 locked samples in the minute up to the last one.
+    pub coast: Option<Coast>,
+}
+
+/// How the card's clock runs on after its last locked sample with nothing
+/// steering it, as the servo itself shows it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Coast {
+    /// The size of that sample's offset, nanoseconds.
+    pub offset_ns: u64,
+    /// Its age.
+    pub age: Duration,
+    /// How fast the clock can drift from there, parts per billion: how
+    /// far the last correction is from the mean one of the minute before,
+    /// plus one standard deviation of them.
+    pub ppb: f64,
+}
+
+impl Coast {
+    /// The phase error, nanoseconds, the clock can have `age` after the
+    /// sample: its offset, or the lock limit when that is more, plus the
+    /// drift.
+    pub fn budget_ns(&self, lock_limit_ns: u64, age: Duration) -> f64 {
+        self.offset_ns.max(lock_limit_ns) as f64 + self.ppb * age.as_secs_f64()
+    }
+}
+
+impl Recent {
+    /// The seconds in which ts2phc used no pulse.
+    pub fn missed(&self) -> u32 {
+        self.of.saturating_sub(self.used)
+    }
+
+    /// Reads journal lines in `-o short-monotonic` form at `now` (seconds
+    /// since boot). None when there is no servo sample in them.
+    pub fn from_journal(text: &str, now: f64, lock_limit_ns: u64) -> Option<Recent> {
+        // (age, sample, frequency), oldest first. Samples stamped after
+        // `now` are refused, as in `from_journal`.
+        let samples: Vec<(f64, Sample, f64)> = text
+            .lines()
+            .filter_map(|l| {
+                let (t, rest) = split_stamp(l)?;
+                let s = parse_line(rest)?;
+                (now >= t && !s.holdover).then(|| (now - t, s, frequency(rest).unwrap_or(0.0)))
+            })
+            .collect();
+        let minute = MINUTE.as_secs_f64();
+        let oldest = samples.first()?.0;
+        let of = (oldest.floor() + 1.0).min(minute) as u32;
+        let used = samples.iter().filter(|(a, ..)| *a < minute).count() as u32;
+
+        // Whole seconds apart, give or take the journal's stamps.
+        let most = crate::lock::FRESH.as_secs_f64() + 0.5;
+        let mut run: Option<(f64, f64)> = None;
+        for (age, s, _) in &samples {
+            let good = s.locked() && s.offset_ns.unsigned_abs() <= lock_limit_ns;
+            if good {
+                run = match run {
+                    Some((from, last)) if last - age <= most => Some((from, *age)),
+                    _ => Some((*age, *age)),
+                };
+            }
+        }
+
+        let seconds = |s: f64| Duration::try_from_secs_f64(s).unwrap_or_default();
+        let coast = samples.iter().rfind(|(_, s, _)| s.locked()).and_then(
+            |(newest, sample, correction)| {
+                let f: Vec<f64> = samples
+                    .iter()
+                    .filter(|(a, s, _)| s.locked() && a - newest <= minute)
+                    .map(|(_, _, f)| *f)
+                    .collect();
+                let n = f.len() as f64;
+                let mean = f.iter().sum::<f64>() / n;
+                let var = f.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n;
+                (f.len() >= COAST_SAMPLES).then(|| Coast {
+                    offset_ns: sample.offset_ns.unsigned_abs(),
+                    age: seconds(*newest),
+                    ppb: (correction - mean).abs() + var.sqrt(),
+                })
+            },
+        );
+
+        Some(Recent {
+            used: used.min(of),
+            of,
+            last_good: run.map(|(_, last)| seconds(last)),
+            unbroken: run.map_or(Duration::ZERO, |(from, last)| seconds(from - last)),
+            coast,
+        })
+    }
+}
+
+/// The frequency correction of a servo line, parts per billion.
+fn frequency(line: &str) -> Option<f64> {
+    let mut w = line.split_whitespace();
+    w.find(|x| *x == "freq")?;
+    w.next()?.parse().ok().filter(|f: &f64| f.is_finite())
+}
+
 /// The first field of `/proc/uptime`: seconds since boot.
 pub fn parse_uptime(text: &str) -> Option<f64> {
     let t: f64 = text.split_whitespace().next()?.parse().ok()?;
@@ -139,7 +261,7 @@ pub fn journal_args(unit: &str) -> Vec<String> {
         "-u",
         unit,
         "-n",
-        "64",
+        "512",
         "--no-pager",
         "-q",
         "-o",
@@ -150,23 +272,38 @@ pub fn journal_args(unit: &str) -> Vec<String> {
     .collect()
 }
 
-/// Reads the last servo sample of the systemd unit `unit` from this
-/// boot's journal (its last 64 lines), within the last `window`. `now`
+/// What one read of the journal gives.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Journal {
+    /// The last servo sample in the window.
+    pub sample: Option<Sample>,
+    /// The last minutes.
+    pub recent: Option<Recent>,
+}
+
+/// Reads the systemd unit `unit`'s part of this boot's journal (its last
+/// 512 lines): the last servo sample within the last `window`, and the
+/// last minutes ([`Recent`], with `lock_limit_ns` for a good sample). `now`
 /// gives the time on the journal's own clock: CLOCK_MONOTONIC, seconds
 /// (sd_journal_get_monotonic_usec(3)). See [`from_journal`].
 pub fn read_journal(
     journalctl: &str,
     unit: &str,
     window: Duration,
+    lock_limit_ns: u64,
     timeout: Duration,
     now: fn() -> Result<f64, String>,
-) -> Result<Option<Sample>, String> {
+) -> Result<Journal, String> {
     let args = journal_args(unit);
     let out = Command::new(journalctl, &args, timeout)
         .output()
         .map_err(|e| e.to_string())?;
     // Read after journalctl returns: a sample cannot be stamped later.
-    from_journal(&out, now()?, window)
+    let now = now()?;
+    Ok(Journal {
+        sample: from_journal(&out, now, window)?,
+        recent: Recent::from_journal(&out, now, lock_limit_ns),
+    })
 }
 
 #[cfg(test)]
@@ -303,13 +440,20 @@ mod tests {
                 fake.to_str().unwrap(),
                 "anyway-ts2phc",
                 Duration::from_secs(20),
+                100,
                 Duration::from_secs(5),
                 now,
             )
         };
-        assert_eq!(run(|| Ok(101.0)).unwrap().unwrap().age_ms, 1000);
+        assert_eq!(run(|| Ok(101.0)).unwrap().sample.unwrap().age_ms, 1000);
         // The clock says the sample is not yet: refused.
-        assert_eq!(run(|| Ok(99.0)), Ok(None));
+        assert_eq!(
+            run(|| Ok(99.0)),
+            Ok(Journal {
+                sample: None,
+                recent: None
+            })
+        );
         // No clock to compare with: not readable, never a lock.
         assert!(run(|| Err("no clock".into())).is_err());
         let _ = std::fs::remove_dir_all(&dir);
@@ -351,6 +495,88 @@ mod tests {
                 age_ms: 0
             })
         );
+    }
+
+    #[test]
+    fn the_seconds_used_in_the_last_minute() {
+        let line = |t: u32, offset: i64, state: u8| {
+            format!("[{t:>5}.846000] clock ts2phc[612]: /dev/ptp1 offset {offset:>10} s{state} freq     -10\n")
+        };
+        let good = |r: std::ops::Range<u32>| r.map(|t| line(t, 5, 2)).collect::<String>();
+        let at = |text: &str, now: f64| Recent::from_journal(text, now, 100).unwrap();
+        // Every second there.
+        let r = at(&good(1000..1200), 1200.0);
+        assert_eq!((r.used, r.of, r.missed()), (60, 60, 0));
+        assert_eq!(r.unbroken.as_secs(), 199);
+        assert_eq!(r.last_good.unwrap().as_millis(), 154);
+        assert_eq!(
+            r.coast.map(|c| (c.offset_ns, c.age.as_millis(), c.ppb)),
+            Some((5, 154, 0.0))
+        );
+        // Ten seconds missing, 5 s ago.
+        let r = at(&(good(1000..1185) + &good(1195..1200)), 1200.0);
+        assert_eq!((r.used, r.missed()), (50, 10));
+        assert_eq!(r.unbroken.as_secs(), 4);
+        // Two in a row missing is no break (3 s between two samples)...
+        let r = at(&(good(1000..1180) + &good(1182..1200)), 1200.0);
+        assert_eq!((r.missed(), r.unbroken.as_secs()), (2, 199));
+        // ... three are.
+        let r = at(&(good(1000..1180) + &good(1183..1200)), 1200.0);
+        assert_eq!((r.missed(), r.unbroken.as_secs()), (3, 16));
+        // Just started: only the seconds since its first sample count.
+        let r = at(&good(1000..1012), 1012.0);
+        assert_eq!((r.used, r.of, r.coast), (12, 12, None));
+        // The pulse gone: the seconds since are missed ones.
+        let r = at(&good(1000..1100), 1130.0);
+        assert_eq!((r.used, r.of), (30, 60));
+        assert_eq!(r.last_good.unwrap().as_secs(), 30);
+        // A sample out of the limit, or an unlocked servo, is used but
+        // not good; the good ones round it are 2 s apart.
+        let mut t = good(1000..1100);
+        t += &line(1100, 101, 2);
+        t += &good(1101..1110);
+        let r = at(&t, 1110.0);
+        assert_eq!((r.used, r.unbroken.as_secs()), (60, 109));
+        t += &line(1110, -5, 0);
+        let r = at(&t, 1111.0);
+        assert_eq!(r.last_good.unwrap().as_millis(), 1154);
+        // Not a sample at all, or only one from after now.
+        assert_eq!(Recent::from_journal("", 1.0, 100), None);
+        assert_eq!(Recent::from_journal(&good(1000..1001), 900.0, 100), None);
+    }
+
+    #[test]
+    fn a_receiver_whose_time_message_comes_late_loses_seconds() {
+        // The real board (see the fixtures' README).
+        let text = fixture("ts2phc-journal-late-rmc.txt");
+        let r = Recent::from_journal(&text, 1120.0, 100).unwrap();
+        assert_eq!((r.used, r.of), (60, 60));
+        let r = Recent::from_journal(&text, 1180.0, 100).unwrap();
+        assert_eq!((r.used, r.of), (38, 60));
+        // The drift it measured covers what the card did in every gap:
+        // the next offset is within the lock limit plus that drift.
+        let s: Vec<(f64, i64)> = text
+            .lines()
+            .map(|l| {
+                let (t, rest) = split_stamp(l).unwrap();
+                (t, parse_line(rest).unwrap().offset_ns)
+            })
+            .collect();
+        let mut gaps = 0;
+        for w in s.windows(2) {
+            let gap = w[1].0 - w[0].0;
+            if gap < 3.5 {
+                continue;
+            }
+            gaps += 1;
+            let coast = Recent::from_journal(&text, w[0].0, 100)
+                .unwrap()
+                .coast
+                .unwrap();
+            let budget = coast.budget_ns(100, Duration::from_secs_f64(gap));
+            assert!(w[1].1.unsigned_abs() as f64 <= budget, "{w:?} {coast:?}");
+        }
+        assert_eq!(gaps, 20);
     }
 
     #[test]

@@ -38,10 +38,16 @@ baud = 38400
 # igc for 6.18.45 and later loses the timestamps of channel 1.
 pps_pin = 2
 pps_channel = 0
-# Must equal the receiver's pulse width: the stock igc stamps both edges
-# and ts2phc tells them apart by it. (The TimeHAT's patched igc passes the
-# rising edge only.) The TimeHAT project gives 100 ms as the NEO-M9N's default.
-pulse_width_ns = 100000000
+# ts2phc.pulsewidth: less a width than a tolerance. ts2phc drops a pulse,
+# without a word, when the receiver's time message (RMC) comes later than
+# half of this after it. A NEO-M9N at 38400 baud sends it 46 to 57 ms after
+# the pulse: 100 ms here lost up to 40 % of the seconds of a minute, 500 ms
+# loses none. `anyway-clock status` counts them ("gnss seconds").
+# 500 ms is right for the TimeHAT's patched igc, which stamps rising edges
+# only. The stock igc stamps both edges: there this must be the receiver's
+# real pulse width, or the falling edge can be taken for a second. For more
+# room there, make the receiver's own pulse 500 ms long first.
+pulse_width_ns = 500000000
 # Antenna cable and receiver delay, added to each pulse timestamp.
 correction_ns = 0
 # Locked: ts2phc's servo locked and its offset within this bound.
@@ -54,7 +60,7 @@ lock_limit_ns = 100
 # Class 7 also ends once the drift budget (lock_limit_ns plus
 # holdover_drift_ppb times the time since the lock) passes 520.8 ns, 5 % of
 # a 96 kHz period (AES67-2023 A.2.2); with no holdover_drift_ppb stated
-# there is no budget to show, and the clock goes straight past 7.
+# the clock goes by the drift it measured itself, for 10 s at most.
 holdover_s = 300
 # After a reboot ptp4l starts at priority1 255: the card's clock is not
 # set until ts2phc locks. serve raises it to priority1 above once GNSS has
