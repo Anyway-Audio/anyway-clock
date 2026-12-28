@@ -135,6 +135,95 @@ pub fn ts2phc(s: &Settings) -> Option<String> {
     Some(t)
 }
 
+/// What the machine offers chrony for leap seconds: the facts that decide
+/// which directive chrony.conf gets. Rendering is a function of the
+/// settings and these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeapEnv {
+    /// The installed chrony's (major, minor), None when not known (not
+    /// installed, or `chronyd --version` unreadable).
+    pub chrony: Option<(u32, u32)>,
+    /// The leap-seconds list (`chrony.leapseclist`) is there and has
+    /// entries.
+    pub list_present: bool,
+    /// The time zone `chrony.leapsectz` names exists under the system's
+    /// zoneinfo. Debian 13's tzdata has no `right/` zones.
+    pub zone_present: bool,
+}
+
+/// The first chrony that reads `leapseclist` (its NEWS: new in 4.6).
+pub const LEAPSECLIST_SINCE: (u32, u32) = (4, 6);
+
+/// The leap seconds directive chrony.conf gets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeapChoice {
+    /// `leapseclist <path>`
+    List(String),
+    /// `leapsectz <zone>`
+    Zone(String),
+    /// Neither can be used here: chrony would know no leap seconds, so
+    /// its `tai` card clock is ignored. `leapsectz` is written anyway (the
+    /// machine may get its tzdata later) with a comment saying so.
+    Neither(String),
+}
+
+impl LeapEnv {
+    /// A machine with a current chrony and the system's list: what the
+    /// golden files show.
+    pub const MODERN: LeapEnv = LeapEnv {
+        chrony: Some((4, 6)),
+        list_present: true,
+        zone_present: false,
+    };
+
+    /// Looks at this machine: `chronyd --version` and the files.
+    pub fn detect(s: &Settings) -> LeapEnv {
+        let zone = std::path::Path::new("/usr/share/zoneinfo").join(&s.chrony.leapsectz);
+        LeapEnv {
+            chrony: ["chronyd", "/usr/sbin/chronyd"].iter().find_map(|p| {
+                let out = crate::run::Command::new(
+                    p,
+                    &["--version".to_string()],
+                    std::time::Duration::from_secs(3),
+                )
+                .output()
+                .ok()?;
+                chrony_version(&out)
+            }),
+            list_present: std::fs::read_to_string(&s.chrony.leapseclist)
+                .is_ok_and(|t| !crate::sm::LeapTable::parse(&t).entries.is_empty()),
+            zone_present: zone.is_file(),
+        }
+    }
+
+    /// The directive to write. The list wins where chrony reads it: it is
+    /// the file ts2phc and `serve` use too. A chrony of unknown version
+    /// gets the zone when there is one (an old chrony refuses the
+    /// directive it does not know and does not start).
+    pub fn choose(&self, s: &Settings) -> LeapChoice {
+        let list = || LeapChoice::List(s.chrony.leapseclist.clone());
+        let zone = || LeapChoice::Zone(s.chrony.leapsectz.clone());
+        match self.chrony {
+            Some(v) if v >= LEAPSECLIST_SINCE && self.list_present => list(),
+            Some(_) if self.zone_present => zone(),
+            Some(_) => LeapChoice::Neither(s.chrony.leapsectz.clone()),
+            None if self.zone_present => zone(),
+            None if self.list_present => list(),
+            None => LeapChoice::Neither(s.chrony.leapsectz.clone()),
+        }
+    }
+}
+
+/// The version in `chronyd --version` ("chronyd (chrony) version 4.6.1 (...)").
+pub fn chrony_version(text: &str) -> Option<(u32, u32)> {
+    let rest = text.split("version ").nth(1)?;
+    let mut n = rest
+        .split(|c: char| !c.is_ascii_digit() && c != '.')
+        .next()?
+        .split('.');
+    Some((n.next()?.parse().ok()?, n.next()?.parse().ok()?))
+}
+
 /// The reference ID chrony.conf gives the card's clock: what NTP clients
 /// see as this server's reference, and what `chronyc selectopts` names.
 pub const GNSS_REFID: &str = "GNSS";
@@ -148,11 +237,11 @@ pub const GNSS_REFID: &str = "GNSS";
 /// so on the TimeHAT the card's clock starts `noselect`, and
 /// `anyway-clock serve` lifts that only while GNSS is believed locked
 /// (class 6). No `local` line: chrony never claims a stratum on its own.
-pub fn chrony(s: &Settings) -> String {
+pub fn chrony(s: &Settings, env: &LeapEnv) -> String {
     let serving = !s.ntp.serving().is_empty();
     let mut t = String::from(HEADER);
     if s.profile == Profile::TimeHat {
-        t.push_str("\n# The system clock follows the card's clock, which ts2phc keeps on GNSS\n# time. The card's clock runs on TAI; `tai` makes chrony subtract the\n# TAI-UTC offset (from leapsectz).\n");
+        t.push_str("\n# The system clock follows the card's clock, which ts2phc keeps on GNSS\n# time. The card's clock runs on TAI; `tai` makes chrony subtract the\n# TAI-UTC offset (from the leap seconds below).\n");
         if serving {
             t.push_str("# Serving NTP: noselect until `anyway-clock serve` sees GNSS locked; it\n# puts noselect back when the lock goes (chronyc selectopts GNSS).\n");
         }
@@ -183,7 +272,22 @@ pub fn chrony(s: &Settings) -> String {
         t.push_str("ntsdumpdir /var/lib/chrony\n");
     }
     t.push('\n');
-    let _ = writeln!(t, "leapsectz {}", s.chrony.leapsectz);
+    match env.choose(s) {
+        LeapChoice::List(p) => {
+            let _ = writeln!(t, "leapseclist {p}");
+        }
+        LeapChoice::Zone(z) => {
+            let _ = writeln!(t, "leapsectz {z}");
+        }
+        LeapChoice::Neither(z) => {
+            let _ = writeln!(
+                t,
+                "# No leap seconds known when this was rendered: {} is missing, and chrony\n# {} read the list. Install tzdata and render again.\nleapsectz {z}",
+                s.chrony.leapseclist,
+                if env.chrony.is_some() { "cannot" } else { "may not" }
+            );
+        }
+    }
     t.push_str("makestep 1 3\n");
     t.push_str("driftfile /var/lib/chrony/chrony.drift\n");
     t.push_str("# Copy the system time to the real-time clock every 11 minutes.\n");
@@ -213,7 +317,7 @@ pub fn ntp_allow(s: &Settings) -> String {
 }
 
 /// Every file for the profile, in order.
-pub fn files(s: &Settings) -> Vec<File> {
+pub fn files(s: &Settings, env: &LeapEnv) -> Vec<File> {
     let mut out = vec![File {
         name: "ptp4l.conf",
         text: ptp4l(s),
@@ -226,7 +330,7 @@ pub fn files(s: &Settings) -> Vec<File> {
     }
     out.push(File {
         name: "chrony.conf",
-        text: chrony(s),
+        text: chrony(s, env),
     });
     out.push(File {
         name: "ntp-allow.txt",
@@ -285,19 +389,89 @@ mod tests {
             "profile = \"plain-pi\"\ninterface = \"eth0\"\n[chrony]\nservers = [\"pool.ntp.org\"]\nnts_servers = [\"nts.example.net\"]\n",
         )
         .unwrap();
-        let t = chrony(&s);
+        let t = chrony(&s, &LeapEnv::MODERN);
         assert!(t.contains("\nserver nts.example.net iburst nts\n"), "{t}");
         assert!(t.contains("\npool pool.ntp.org iburst\n"), "{t}");
         assert!(t.contains("\nntsdumpdir /var/lib/chrony\n"), "{t}");
         // Without any, nothing about NTS is written.
-        assert!(!chrony(&example("plain-pi.toml")).contains(" nts"));
-        assert!(!chrony(&example("plain-pi.toml")).contains("ntsdumpdir"));
+        assert!(!chrony(&example("plain-pi.toml"), &LeapEnv::MODERN).contains(" nts"));
+        assert!(!chrony(&example("plain-pi.toml"), &LeapEnv::MODERN).contains("ntsdumpdir"));
+    }
+
+    fn leap_lines(s: &Settings, env: &LeapEnv) -> Vec<String> {
+        chrony(s, env)
+            .lines()
+            .filter(|l| l.starts_with("leapse"))
+            .map(String::from)
+            .collect()
+    }
+
+    #[test]
+    fn the_leap_seconds_directive_follows_what_the_machine_has() {
+        let s = example("timehat.toml");
+        let env = |chrony, list_present, zone_present| LeapEnv {
+            chrony,
+            list_present,
+            zone_present,
+        };
+        let list = ["leapseclist /usr/share/zoneinfo/leap-seconds.list"];
+        let zone = ["leapsectz right/UTC"];
+        // Debian 13: chrony 4.6, the list, no right/ zones.
+        assert_eq!(leap_lines(&s, &env(Some((4, 6)), true, false)), list);
+        assert_eq!(leap_lines(&s, &env(Some((4, 9)), true, true)), list);
+        assert_eq!(leap_lines(&s, &env(Some((5, 0)), true, false)), list);
+        // Before 4.6 the directive does not exist: the zone, if there is one.
+        assert_eq!(leap_lines(&s, &env(Some((4, 5)), true, true)), zone);
+        assert_eq!(leap_lines(&s, &env(Some((3, 5)), true, true)), zone);
+        // 4.6 without the list: the zone, if there is one.
+        assert_eq!(leap_lines(&s, &env(Some((4, 6)), false, true)), zone);
+        // chrony not known: the zone when it exists, else the list.
+        assert_eq!(leap_lines(&s, &env(None, true, true)), zone);
+        assert_eq!(leap_lines(&s, &env(None, true, false)), list);
+        // Nothing usable: leapsectz stays, with the reason beside it.
+        for e in [
+            env(Some((4, 5)), true, false),
+            env(Some((4, 6)), false, false),
+        ] {
+            assert_eq!(leap_lines(&s, &e), zone);
+            assert!(chrony(&s, &e).contains("No leap seconds known"));
+            assert_eq!(e.choose(&s), LeapChoice::Neither("right/UTC".into()));
+        }
+        // The plain profile has no card clock but the same file.
+        let p = example("plain-pi.toml");
+        assert_eq!(leap_lines(&p, &env(Some((4, 6)), true, false)), list);
+        // Settings that name them: a zone of the old file, a list of its own.
+        let s = Settings::parse(
+            "profile = \"plain-pi\"\ninterface = \"eth0\"\n[chrony]\nleapsectz = \"right/Etc/UTC\"\nleapseclist = \"/srv/l.list\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            leap_lines(&s, &env(Some((4, 6)), true, true)),
+            ["leapseclist /srv/l.list"]
+        );
+        assert_eq!(
+            leap_lines(&s, &env(Some((4, 4)), true, true)),
+            ["leapsectz right/Etc/UTC"]
+        );
+    }
+
+    #[test]
+    fn chronyd_version_text() {
+        let v = |t| chrony_version(t);
+        assert_eq!(
+            v("chronyd (chrony) version 4.6.1 (+CMDMON +NTP)"),
+            Some((4, 6))
+        );
+        assert_eq!(v("chronyd (chrony) version 4.9 (+CMDMON)\n"), Some((4, 9)));
+        assert_eq!(v("chronyd (chrony) version 3.5-pre1"), Some((3, 5)));
+        assert_eq!(v("chronyd (chrony) version DEVELOPMENT"), None);
+        assert_eq!(v(""), None);
     }
 
     #[test]
     fn the_timehat_example_renders_its_golden_files() {
         let s = example("timehat.toml");
-        let f = files(&s);
+        let f = files(&s, &LeapEnv::MODERN);
         assert_eq!(
             f.iter().map(|f| f.name).collect::<Vec<_>>(),
             ["ptp4l.conf", "ts2phc.conf", "chrony.conf", "ntp-allow.txt"]
@@ -308,7 +482,7 @@ mod tests {
     #[test]
     fn the_plain_pi_example_renders_its_golden_files() {
         let s = example("plain-pi.toml");
-        let f = files(&s);
+        let f = files(&s, &LeapEnv::MODERN);
         assert_eq!(
             f.iter().map(|f| f.name).collect::<Vec<_>>(),
             ["ptp4l.conf", "chrony.conf", "ntp-allow.txt"]
@@ -337,7 +511,7 @@ mod tests {
         ] {
             assert!(p.contains(line), "missing {line:?} in\n{p}");
         }
-        let c = chrony(&s);
+        let c = chrony(&s, &LeapEnv::MODERN);
         assert!(c.contains("refclock PHC eth1 poll 0 dpoll -2 tai refid GNSS prefer\n"));
         assert!(c.contains("pool pool.ntp.org iburst\n"));
         assert!(!c.contains("\nallow "));
@@ -352,7 +526,7 @@ mod tests {
             "profile = \"timehat\"\ninterface = \"eth1\"\n[chrony]\nphc = \"/dev/ptp-eth1\"\n",
         )
         .unwrap();
-        assert!(chrony(&s)
+        assert!(chrony(&s, &LeapEnv::MODERN)
             .contains("refclock PHC /dev/ptp-eth1 poll 0 dpoll -2 tai refid GNSS prefer\n"));
         // ptp4l and ts2phc keep the interface name.
         assert!(ptp4l(&s).contains("\n[eth1]\n"));
@@ -373,7 +547,7 @@ mod tests {
             "profile = \"timehat\"\ninterface = \"eth1\"\n{SERVE}"
         ))
         .unwrap();
-        let c = chrony(&s);
+        let c = chrony(&s, &LeapEnv::MODERN);
         // anyway-clock serve lifts noselect only while GNSS is locked:
         // chrony cannot tell a free-running card from a locked one.
         assert!(
@@ -391,7 +565,7 @@ mod tests {
             "profile = \"plain-pi\"\ninterface = \"eth0\"\n{SERVE}"
         ))
         .unwrap();
-        let c = chrony(&s);
+        let c = chrony(&s, &LeapEnv::MODERN);
         assert!(!c.contains("refclock"));
         assert!(c.contains("\nallow 192.0.2.0/24\n"));
         assert!(c.contains("\nratelimit interval 3 burst 8 leak 2\n"));
@@ -403,7 +577,7 @@ mod tests {
             "profile = \"timehat\"\ninterface = \"eth1\"\n[ntp]\nallow = [\"192.0.2.0/24\"]\n",
         )
         .unwrap();
-        let c = chrony(&s);
+        let c = chrony(&s, &LeapEnv::MODERN);
         assert!(!c.contains("noselect"));
         assert!(!lines(&c).iter().any(|l| l.starts_with("allow")));
         assert!(!c.contains("ratelimit"));
@@ -420,7 +594,7 @@ mod tests {
         ] {
             for extra in ["", SERVE] {
                 let s = Settings::parse(&format!("{profile}{extra}")).unwrap();
-                for l in lines(&chrony(&s)) {
+                for l in lines(&chrony(&s, &LeapEnv::MODERN)) {
                     let word = l.split_whitespace().next().unwrap();
                     assert!(
                         !matches!(

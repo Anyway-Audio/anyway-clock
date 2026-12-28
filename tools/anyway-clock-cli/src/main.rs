@@ -147,7 +147,19 @@ fn status(common: &Common) -> Result<ExitCode, String> {
 
 fn config(common: &Common, out: Option<PathBuf>) -> Result<ExitCode, String> {
     let s = common.settings()?;
-    let files = render::files(&s);
+    let env = render::LeapEnv::detect(&s);
+    let files = render::files(&s, &env);
+    if let render::LeapChoice::Neither(_) = env.choose(&s) {
+        eprintln!(
+            "anyway-clock: no leap seconds known here: {} is missing and chrony{} read it; chrony.conf gets leapsectz {}, which is not there either. Install tzdata and render again.",
+            s.chrony.leapseclist,
+            match env.chrony {
+                Some(_) => " cannot",
+                None => " may not",
+            },
+            s.chrony.leapsectz
+        );
+    }
     match out {
         None => {
             for f in &files {

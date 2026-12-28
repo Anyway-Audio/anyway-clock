@@ -244,6 +244,15 @@ install_if_changed() {
     install -D -m "$mode" "$src" "$dst"
 }
 
+# A fingerprint of the files named (and of the ones that are there): the
+# same text, the same fingerprint. At the first installation none of them
+# exists yet.
+fingerprint_of() {
+    # cat fails on the first one that is not there, and pipefail would end
+    # the script on it: that is no failure here.
+    { cat "$@" 2>/dev/null || true; } | sha256sum
+}
+
 # A marker so provision.sh can say a reboot is needed.
 need_reboot() { mkdir -p "$RUN_DIR" && : > "$RUN_DIR/reboot-needed"; }
 

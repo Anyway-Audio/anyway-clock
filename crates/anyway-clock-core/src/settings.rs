@@ -222,6 +222,7 @@ struct ChronyFile {
     nts_servers: Option<Vec<String>>,
     allow: Option<Vec<String>>,
     leapsectz: Option<String>,
+    leapseclist: Option<String>,
     phc: Option<String>,
 }
 
@@ -264,8 +265,15 @@ pub struct Chrony {
     /// answers are authenticated, so nobody on the path can forge the
     /// time the GNSS-against-NTP check compares with.
     pub nts_servers: Vec<String>,
-    /// The time zone file chrony reads leap seconds from.
+    /// The time zone chrony reads leap seconds from (`leapsectz`). Used
+    /// only where chrony cannot read `leapseclist` (before 4.6) or the
+    /// list is not there, and then only when the zone exists: Debian 13's
+    /// tzdata has no `right/` zones. Read from old settings files.
     pub leapsectz: String,
+    /// The leap-seconds file chrony reads (`leapseclist`, chrony 4.6 and
+    /// later). Default: the `gnss.leapfile` of the profile, else
+    /// `/usr/share/zoneinfo/leap-seconds.list`.
+    pub leapseclist: String,
     /// The card's clock as chrony's `refclock PHC` names it: a device path
     /// (`/dev/ptp1`, or a stable link such as `/dev/ptp-eth1`), or the
     /// interface name, which chrony accepts from 4.7 on. Default: the
@@ -400,6 +408,9 @@ pub fn automatic_priority1(kind: OscillatorKind) -> u8 {
         OscillatorKind::Xo => 250,
     }
 }
+
+/// The leap-seconds file of the system's time zone database.
+pub const DEFAULT_LEAPFILE: &str = "/usr/share/zoneinfo/leap-seconds.list";
 
 fn check_name(what: &str, v: &str) -> Result<(), Error> {
     let ok = !v.is_empty()
@@ -598,9 +609,7 @@ impl Settings {
                 pps_channel: g.pps_channel.unwrap_or(0),
                 pulse_width_ns: g.pulse_width_ns.unwrap_or(100_000_000),
                 correction_ns: g.correction_ns.unwrap_or(0),
-                leapfile: g
-                    .leapfile
-                    .unwrap_or_else(|| "/usr/share/zoneinfo/leap-seconds.list".into()),
+                leapfile: g.leapfile.unwrap_or_else(|| DEFAULT_LEAPFILE.into()),
             };
             check_name("gnss.tty", &gnss.tty)?;
             check_name("gnss.leapfile", &gnss.leapfile)?;
@@ -616,6 +625,7 @@ impl Settings {
             nts_servers: None,
             allow: None,
             leapsectz: None,
+            leapseclist: None,
             phc: None,
         });
         if c.allow.as_ref().is_some_and(|a| !a.is_empty()) {
@@ -628,6 +638,10 @@ impl Settings {
             servers: c.servers.unwrap_or_else(|| vec!["pool.ntp.org".into()]),
             nts_servers: c.nts_servers.unwrap_or_default(),
             leapsectz: c.leapsectz.unwrap_or_else(|| "right/UTC".into()),
+            leapseclist: c.leapseclist.unwrap_or_else(|| {
+                gnss.as_ref()
+                    .map_or_else(|| DEFAULT_LEAPFILE.into(), |g| g.leapfile.clone())
+            }),
             phc: c.phc.unwrap_or_else(|| f.interface.clone()),
         };
         for s in chrony.servers.iter().chain(&chrony.nts_servers) {
@@ -656,6 +670,13 @@ impl Settings {
             ));
         }
         check_name("chrony.leapsectz", &chrony.leapsectz)?;
+        check_name("chrony.leapseclist", &chrony.leapseclist)?;
+        if !chrony.leapseclist.starts_with('/') {
+            return Err(Error(format!(
+                "chrony.leapseclist {:?}: an absolute path",
+                chrony.leapseclist
+            )));
+        }
         check_name("chrony.phc", &chrony.phc)?;
         if chrony.phc.contains('/') && !chrony.phc.starts_with("/dev/") {
             return Err(Error(format!(
@@ -917,6 +938,34 @@ mod tests {
     }
 
     #[test]
+    fn the_leap_second_sources() {
+        // Old settings files name only leapsectz: still read, and the
+        // list gets its default beside it.
+        let s = Settings::parse(
+            "profile = \"plain-pi\"\ninterface = \"eth0\"\n[chrony]\nleapsectz = \"right/Etc/UTC\"\n",
+        )
+        .unwrap();
+        assert_eq!(s.chrony.leapsectz, "right/Etc/UTC");
+        assert_eq!(
+            s.chrony.leapseclist,
+            "/usr/share/zoneinfo/leap-seconds.list"
+        );
+        let s = Settings::parse("profile = \"plain-pi\"\ninterface = \"eth0\"\n").unwrap();
+        assert_eq!(s.chrony.leapsectz, "right/UTC");
+        // The timehat profile's list is the one ts2phc reads.
+        let s = Settings::parse(
+            "profile = \"timehat\"\ninterface = \"eth1\"\n[gnss]\nleapfile = \"/srv/leaps.list\"\n",
+        )
+        .unwrap();
+        assert_eq!(s.chrony.leapseclist, "/srv/leaps.list");
+        let s = Settings::parse(
+            "profile = \"timehat\"\ninterface = \"eth1\"\n[gnss]\nleapfile = \"/srv/leaps.list\"\n[chrony]\nleapseclist = \"/srv/other.list\"\n",
+        )
+        .unwrap();
+        assert_eq!(s.chrony.leapseclist, "/srv/other.list");
+    }
+
+    #[test]
     fn refusals() {
         let base = "profile = \"timehat\"\ninterface = \"eth1\"\n";
         for extra in [
@@ -947,6 +996,8 @@ mod tests {
             "[ntp]\nserve = true\nallow = [\"10.0.0.0/8\"]\nnts = true\n",
             "[chrony]\nphc = \"/tmp/ptp0\"\n",
             "[chrony]\nphc = \"/dev/ptp0 poll 9\"\n",
+            "[chrony]\nleapseclist = \"leap-seconds.list\"\n",
+            "[chrony]\nleapseclist = \"/usr/share/leap seconds\"\n",
             "[gnss]\nlock_limit_ns = 0\n",
             "[gnss]\nlock_limit_ns = 1000001\n",
             "[gnss]\nreceiver_accuracy_ns = -1.0\n",

@@ -105,6 +105,12 @@ servers = ["pool.ntp.org"]
 # interface name (chrony 4.7 or later). Default: the interface.
 # Provisioning sets "/dev/ptp-<port>", a udev link it installs.
 # phc = "/dev/ptp-eth1"
+# Leap seconds, which chrony needs for the card's clock (TAI). chrony 4.6
+# and later read the list: the gnss.leapfile below, or this path. Older
+# ones, or no list, use the zone in leapsectz if it exists (Debian 13's
+# tzdata has no right/ zones). Both default; name one only to change it.
+# leapseclist = "/usr/share/zoneinfo/leap-seconds.list"
+# leapsectz = "right/UTC"
 
 # NTP for other machines. Off by default. Serving, chrony answers the
 # networks in `allow` (addresses or prefixes, IPv4 or IPv6; never a host

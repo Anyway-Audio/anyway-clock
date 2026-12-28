@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- First installation, from the TimeHAT's first run:
+  - `provision/06-ptp-services.sh` no longer ends at its first step on a
+    system that has none of the clock yet: the fingerprint it takes before
+    and after read files that are not there, and `cat`'s failure ended the
+    script under `pipefail`. `scripts/test-first-install.sh` now runs
+    provisioning on a clean Debian 13 container, twice (CI: with the
+    units test).
+  - chrony knows the leap seconds on Debian 13. `chrony.conf` said
+    `leapsectz right/UTC`, a zone that Debian 13's tzdata does not have:
+    chrony logged "failed leap second check, ignoring", had no TAI offset
+    and took nothing from the card's clock (reach 0), while `status` called
+    the system clock a pass. `anyway-clock config` now writes `leapseclist
+    /usr/share/zoneinfo/leap-seconds.list` where chrony reads it (4.6 and
+    later) and the file is there, `leapsectz` where the zone exists and the
+    list cannot be used, and says so when neither works. The `leapsectz`
+    setting stays readable; new `chrony.leapseclist` (default: the
+    `gnss.leapfile`). **Breaking** `anyway-clock-core`: `render::files` and
+    `render::chrony` take a `LeapEnv` (`LeapEnv::detect(&settings)` looks at
+    the machine). Re-run provisioning to get the new chrony.conf.
+  - `status`: not a pass when chrony is set to use the card's clock and
+    cannot: `WARN system clock ... does not use the card's clock (GNSS): no
+    leap seconds known (<file> is missing)` with the remedy; also when the
+    card's source has reach 0. A new `WARN leap seconds` 60 days before the
+    leap-seconds file expires.
+
 - Clocks are leader and follower in every name and text (the standard's own
   states are time transmitter and time receiver); nothing on the wire
   changes. **Breaking** `anyway-clock-core`:

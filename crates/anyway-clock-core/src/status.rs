@@ -34,6 +34,9 @@ pub struct Readings {
     /// chrony's sources (for the GNSS-against-NTP check). Not read on
     /// the plain profile.
     pub chrony_sources: Result<Vec<chrony::Source>, String>,
+    /// The leap seconds chronyd's installed configuration points at (None:
+    /// not read, or no such configuration).
+    pub chrony_leap: Option<chrony::LeapInUse>,
     /// The leap-seconds file, when read ([`read_leaps`]; `serve` keeps
     /// its own copy and re-reads it when it changes).
     pub leaps: Option<Result<LeapTable, String>>,
@@ -56,6 +59,60 @@ pub struct NtpReadings {
     pub serverstats: Result<chrony::ServerStats, String>,
     /// `chronyc clients`.
     pub clients: Result<Vec<chrony::Client>, String>,
+}
+
+/// How long before the leap-seconds file expires `status` starts to say so.
+pub const LEAP_EXPIRY_WARNING: i64 = 60 * 86_400;
+
+/// Why chrony does not use the card's clock although its configuration
+/// says to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CardUnused {
+    /// No leap seconds known: `what` is missing (a path), or chrony.conf
+    /// names no source of them (None).
+    NoLeapSeconds {
+        /// The file chrony.conf points at that is not there.
+        what: Option<String>,
+    },
+    /// The source is configured and chrony has had no sample from it (reach 0).
+    NotReached,
+}
+
+impl std::fmt::Display for CardUnused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CardUnused::NoLeapSeconds { what } => {
+                write!(f, "chrony does not use the card's clock ({}): no leap seconds known", crate::render::GNSS_REFID)?;
+                match what {
+                    Some(w) => write!(f, " ({w} is missing)")?,
+                    None => write!(f, " (chrony.conf has no leapseclist or leapsectz)")?,
+                }
+                write!(f, ". Run `sudo anyway-clock config --out /etc/anyway-clock`, install /etc/anyway-clock/chrony.conf as /etc/chrony/chrony.conf and restart chrony; provisioning does all three.")
+            }
+            CardUnused::NotReached => write!(
+                f,
+                "chrony does not use the card's clock ({}): its source has reach 0. Look at `chronyc sources` and the journal of chrony.",
+                crate::render::GNSS_REFID
+            ),
+        }
+    }
+}
+
+/// Whether chrony, set to use the card's clock, does not (timehat only).
+pub fn card_unused(settings: &Settings, readings: &Readings) -> Option<CardUnused> {
+    settings.gnss.as_ref()?;
+    if let Some(leap) = &readings.chrony_leap {
+        if !leap.usable() {
+            return Some(CardUnused::NoLeapSeconds {
+                what: leap.missing(),
+            });
+        }
+    }
+    let src = readings.chrony_sources.as_ref().ok()?;
+    match chrony::reference(src, crate::render::GNSS_REFID) {
+        Some(g) if g.reach == 0 => Some(CardUnused::NotReached),
+        _ => None,
+    }
 }
 
 /// The window for "recent" NTP clients.
@@ -95,6 +152,10 @@ pub struct Programs {
     pub journalctl: String,
     /// chronyc
     pub chronyc: String,
+    /// chronyd's configuration file.
+    pub chrony_conf: String,
+    /// The time zone database's folder.
+    pub zoneinfo: String,
     /// gpsd's address.
     pub gpsd: SocketAddr,
     /// The time limit of each.
@@ -111,6 +172,8 @@ impl Default for Programs {
         Programs {
             journalctl: "journalctl".into(),
             chronyc: "chronyc".into(),
+            chrony_conf: "/etc/chrony/chrony.conf".into(),
+            zoneinfo: "/usr/share/zoneinfo".into(),
             gpsd: SocketAddr::from(([127, 0, 0, 1], 2947)),
             timeout: Duration::from_secs(3),
             monotonic: ts2phc::uptime,
@@ -134,11 +197,17 @@ pub fn read(settings: &Settings, management: &dyn Management, programs: &Program
         ts2phc,
         gpsd: gpsd::read(programs.gpsd, Duration::from_millis(1500)).map_err(|e| e.to_string()),
         chrony: chrony::read_tracking(&programs.chronyc, programs.timeout),
-        chrony_sources: if settings.sanity.enabled || settings.ntp.serve {
+        chrony_sources: if settings.sanity.enabled || settings.ntp.serve || settings.gnss.is_some()
+        {
             chrony::read_sources(&programs.chronyc, programs.timeout)
         } else {
             Err("not read".into())
         },
+        chrony_leap: settings
+            .gnss
+            .as_ref()
+            .and_then(|_| std::fs::read_to_string(&programs.chrony_conf).ok())
+            .map(|t| chrony::leap_in_use(&t, std::path::Path::new(&programs.zoneinfo))),
         leaps: None,
         leaps_refused: None,
         unix_now: unix_now(),
@@ -578,6 +647,15 @@ pub fn assess_with(
                 l.expires.unwrap_or(0)
             ),
         ),
+        Some(Ok(l)) if l.expires_within(readings.unix_now, LEAP_EXPIRY_WARNING) => add(
+            Level::Warn,
+            "leap seconds",
+            format!(
+                "the leap-seconds file expires in {} days (Unix {}): update the system's tzdata before then, or a newly announced leap second may be missing",
+                (l.expires.unwrap_or(0) - readings.unix_now).max(0) / 86_400,
+                l.expires.unwrap_or(0)
+            ),
+        ),
         Some(Err(e)) => add(Level::Warn, "leap seconds", e.clone()),
         _ => {
             if let Some(r) = &readings.leaps_refused {
@@ -606,10 +684,9 @@ pub fn assess_with(
     }
 
     // The system clock.
-    match &readings.chrony {
-        Ok(t) if t.synchronised() => add(
+    let (mut level, mut detail) = match &readings.chrony {
+        Ok(t) if t.synchronised() => (
             Level::Pass,
-            "system clock",
             format!(
                 "chrony on {}, stratum {}, offset {} (rms {})",
                 if t.reference.is_empty() {
@@ -622,13 +699,18 @@ pub fn assess_with(
                 seconds_text(t.rms_offset_s)
             ),
         ),
-        Ok(_) => add(
-            Level::Warn,
-            "system clock",
-            "chrony is not synchronised".into(),
-        ),
-        Err(e) => add(Level::Warn, "system clock", format!("chrony: {e}")),
+        Ok(_) => (Level::Warn, "chrony is not synchronised".into()),
+        Err(e) => (Level::Warn, format!("chrony: {e}")),
+    };
+    // On the TimeHAT chrony is set to use the card's clock. Without leap
+    // seconds it cannot (the card runs on TAI) and takes the system clock
+    // from NTP alone, which looks like a pass.
+    if let Some(unused) = card_unused(settings, &readings) {
+        level = Level::Warn;
+        detail.push_str("; ");
+        detail.push_str(&unused.to_string());
     }
+    add(level, "system clock", detail);
 
     // The NTP server: what stratum chrony gives clients, against the lock.
     if settings.ntp.serve {
@@ -868,6 +950,7 @@ mod tests {
             gpsd: Ok(gpsd::parse(&fixture("gpsd-no-device.jsonl"))),
             chrony: Ok(chrony::parse_tracking(&fixture("chronyc-tracking-phc.csv")).unwrap()),
             chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
+            chrony_leap: None,
             leaps: None,
             leaps_refused: None,
             unix_now: 1_798_761_600,
@@ -1256,6 +1339,97 @@ mod tests {
         assert!(finding(&r, "gnss sanity")
             .detail
             .contains("class 6 withheld"));
+    }
+
+    #[test]
+    fn chrony_without_leap_seconds_is_not_a_pass() {
+        let s = settings("timehat");
+        let mut rd = readings("pmc-leading.txt", "ts2phc-journal.txt");
+        // chrony is synchronised, on NTP: the plain finding passes.
+        let r = assess(&s, rd.clone(), Role::Auto, None);
+        assert_eq!(finding(&r, "system clock").level, Level::Pass);
+        // The configuration points at a zone this tzdata does not have.
+        rd.chrony_leap = Some(chrony::LeapInUse::Zone {
+            name: "right/UTC".into(),
+            file: "/usr/share/zoneinfo/right/UTC".into(),
+            ok: false,
+        });
+        let r = assess(&s, rd.clone(), Role::Auto, None);
+        let f = finding(&r, "system clock");
+        assert_eq!(f.level, Level::Warn, "{f:?}");
+        for want in [
+            "chrony on",
+            "does not use the card's clock (GNSS)",
+            "no leap seconds known (/usr/share/zoneinfo/right/UTC is missing)",
+            "anyway-clock config --out /etc/anyway-clock",
+            "restart chrony",
+        ] {
+            assert!(f.detail.contains(want), "{want}: {}", f.detail);
+        }
+        assert_eq!(r.exit_code(), 1);
+        // No directive at all.
+        rd.chrony_leap = Some(chrony::LeapInUse::Unset);
+        let r = assess(&s, rd.clone(), Role::Auto, None);
+        assert!(finding(&r, "system clock")
+            .detail
+            .contains("no leapseclist or leapsectz"));
+        // Leap seconds there: back to a pass.
+        rd.chrony_leap = Some(chrony::LeapInUse::List {
+            path: "/usr/share/zoneinfo/leap-seconds.list".into(),
+            ok: true,
+        });
+        let r = assess(&s, rd.clone(), Role::Auto, None);
+        assert_eq!(finding(&r, "system clock").level, Level::Pass);
+        // Plain profile: chrony is on NTP by design, nothing to say.
+        let p = settings("plain-pi");
+        let mut prd = readings("pmc-leading.txt", "ts2phc-journal.txt");
+        prd.chrony_leap = Some(chrony::LeapInUse::Unset);
+        let r = assess(&p, prd, Role::Auto, None);
+        assert_eq!(finding(&r, "system clock").level, Level::Pass);
+    }
+
+    #[test]
+    fn a_card_source_that_chrony_never_reached_is_not_a_pass() {
+        let s = settings("timehat");
+        let mut rd = readings("pmc-leading.txt", "ts2phc-journal.txt");
+        rd.chrony_sources = Ok(chrony::parse_sources(
+            "^,*,203.0.113.45,2,10,377,9,-0.001,-0.001,0.038\n#,?,GNSS,0,0,0,-,0.000000000,0.000000000,0.000000000\n",
+        )
+        .unwrap());
+        let r = assess(&s, rd.clone(), Role::Auto, None);
+        let f = finding(&r, "system clock");
+        assert_eq!(f.level, Level::Warn, "{f:?}");
+        assert!(f.detail.contains("reach 0"), "{}", f.detail);
+        // Reached: fine.
+        rd.chrony_sources = Ok(chrony::parse_sources(
+            "#,*,GNSS,0,0,377,1,0.000000012,0.000000012,0.000000100\n",
+        )
+        .unwrap());
+        let r = assess(&s, rd, Role::Auto, None);
+        assert_eq!(finding(&r, "system clock").level, Level::Pass);
+    }
+
+    #[test]
+    fn the_leap_file_gets_a_warning_before_it_expires() {
+        let s = settings("timehat");
+        let mut rd = readings("pmc-leading.txt", "ts2phc-journal.txt");
+        let now = rd.unix_now;
+        let ntp = |unix: i64| unix + 2_208_988_800;
+        let table =
+            |expires: i64| LeapTable::parse(&format!("#@\t{}\n3692217600\t37\n", ntp(expires)));
+        rd.leaps = Some(Ok(table(now + 30 * 86_400)));
+        let r = assess(&s, rd.clone(), Role::Auto, None);
+        let f = finding(&r, "leap seconds");
+        assert_eq!(f.level, Level::Warn);
+        assert!(
+            f.detail.contains("expires in 29 days") || f.detail.contains("expires in 30 days"),
+            "{}",
+            f.detail
+        );
+        assert!(f.detail.contains("tzdata"), "{}", f.detail);
+        rd.leaps = Some(Ok(table(now + 90 * 86_400)));
+        let r = assess(&s, rd.clone(), Role::Auto, None);
+        assert!(r.findings.iter().all(|f| f.what != "leap seconds"));
     }
 
     #[test]

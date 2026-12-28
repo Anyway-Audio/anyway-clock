@@ -156,6 +156,13 @@ impl LeapTable {
         self.expires.is_some_and(|e| unix > e)
     }
 
+    /// True when the file states an expiry that comes within `window`
+    /// seconds after `unix` and has not passed yet.
+    pub fn expires_within(&self, unix: i64, window: i64) -> bool {
+        self.expires
+            .is_some_and(|e| e >= unix && e - unix <= window)
+    }
+
     /// TAI less UTC at `unix` seconds (None before the first entry or
     /// with no entries).
     pub fn offset_at(&self, unix: i64) -> Option<i16> {

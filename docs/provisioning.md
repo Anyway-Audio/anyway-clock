@@ -71,6 +71,32 @@ What runs afterwards:
 | `anyway-clock` | `serve --apply-quality`: the honest quality, the pinned role, metrics if asked |
 | `anyway-clock-record.timer` | the record line (`journalctl -t anyway-clock-record`) |
 
+## Leap seconds for chrony
+
+On timehat the card's clock runs on TAI (`refclock PHC ... tai`), so chrony
+must know the leap seconds to turn it into UTC. Without them it logs
+"failed leap second check, ignoring", takes nothing from the card
+(`chronyc sources` shows `GNSS` with reach 0) and keeps the system clock on
+NTP. `anyway-clock config` therefore writes, by what the machine has:
+
+- chrony 4.6 or later (Debian 13 has 4.6) and the list there:
+  `leapseclist <chrony.leapseclist>`, by default the `gnss.leapfile` of the
+  profile, else `/usr/share/zoneinfo/leap-seconds.list`: the file ts2phc and
+  `serve` read too. chrony's NEWS has `leapseclist` new in 4.6.
+- an older chrony, or no list, and the zone `chrony.leapsectz` exists
+  (default `right/UTC`): `leapsectz`. Debian 13's tzdata has no `right/`
+  zones. The key stays readable for settings files written before.
+- neither: `leapsectz` with a comment saying so, and `config` says so on
+  standard error. Install `tzdata` and render again.
+
+`anyway-clock status` reads `/etc/chrony/chrony.conf` and says `WARN
+system clock ... chrony does not use the card's clock (GNSS): no leap
+seconds known (<file> is missing)` with the remedy (render again, install
+chrony.conf, restart chrony; re-running provisioning does all three). It
+also warns when chrony has the card's clock as a source and has never had a
+sample from it (reach 0). It warns 60 days before the list expires (`WARN
+leap seconds`): `apt upgrade` brings a newer tzdata and with it a new list.
+
 ## The firewall and PTP management
 
 `09-base-system.sh` installs provision/files/nftables.conf with the two
@@ -126,6 +152,10 @@ next steps), run `provision.sh` (it builds the driver for the new kernel and
 asks for a reboot), reboot, run it again and check `anyway-clock status`.
 Re-running provisioning restarts the services only when something they
 read has changed.
+
+`scripts/test-first-install.sh` runs the steps that need no hardware on a
+clean Debian 13 container (stand-ins for systemd and udev), as a first
+installation and again, and checks chrony accepts the rendered file.
 
 ## Keeping a site in git
 

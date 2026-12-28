@@ -25,11 +25,11 @@ log "$(/usr/local/bin/anyway-clock version)"
 # that changes nothing restarts nothing (a restart drops the grandmaster
 # and starts it again at class 248).
 fingerprint() {
-    cat /usr/local/bin/anyway-clock /usr/local/sbin/anyway-clock-failsafe \
+    fingerprint_of /usr/local/bin/anyway-clock /usr/local/sbin/anyway-clock-failsafe \
         "$ETC_DIR"/clock.toml "$ETC_DIR"/ptp4l.conf \
         "$ETC_DIR"/ts2phc.conf /etc/systemd/system/anyway-*.service \
         /etc/systemd/system/anyway-*.timer /etc/systemd/system/anyway-*.path \
-        /etc/systemd/system/anyway-clock.service.d/*.conf 2>/dev/null | sha256sum
+        /etc/systemd/system/anyway-clock.service.d/*.conf
 }
 before="$(fingerprint)"
 

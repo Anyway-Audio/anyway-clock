@@ -13,7 +13,7 @@ ok()   { printf 'ok   %s\n' "$1"; }
 bad()  { printf 'FAIL %s\n' "$1"; fails=$((fails + 1)); }
 same() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: got '$2', want '$3'"; fi; }
 
-scripts=("$top"/provision/*.sh "$top"/monitor/anyway-clock-record "$top"/scripts/test-firewall.sh)
+scripts=("$top"/provision/*.sh "$top"/monitor/anyway-clock-record "$top"/scripts/test-firewall.sh "$top"/scripts/test-first-install.sh "$top"/scripts/test-first-install-inside.sh)
 for f in "${scripts[@]}"; do
     if bash -n "$f"; then ok "syntax $(basename "$f")"; else bad "syntax $(basename "$f")"; fi
 done
@@ -150,6 +150,21 @@ enable_uart=1' || true
     fi
     same "the management rule matches messageType 13" \
         "$(grep -c 'iif != "lo" udp dport { 319, 320 } @th,68,4 13 jump ptp_management' "$nf")" 1
+
+    # The first installation: none of the files is there, and the script
+    # runs under pipefail (cat's failure ended 06 on the first run).
+    fp_none="$( (set -o pipefail; fingerprint_of "$work/none-1" "$work/none-d"/*.service) 2>&1 )" && rc=0 || rc=$?
+    same "fingerprint of files that are not there: succeeds" "$rc" 0
+    same "fingerprint of files that are not there: the empty one" "$fp_none" "$(printf '' | sha256sum)"
+    printf 'a\n' > "$work/fp-a"
+    printf 'b\n' > "$work/fp-b"
+    fp_a="$(fingerprint_of "$work/fp-a" "$work/none-1")"
+    if [ "$fp_a" != "$fp_none" ] && [ "$fp_a" = "$(fingerprint_of "$work/none-1" "$work/fp-a")" ] \
+        && [ "$fp_a" != "$(fingerprint_of "$work/fp-a" "$work/fp-b")" ]; then
+        ok "fingerprint changes with the files that are there"
+    else
+        bad "fingerprint changes with the files that are there"
+    fi
 
     if is_placeholder CHANGEME && is_placeholder "" && ! is_placeholder x; then ok is_placeholder; else bad is_placeholder; fi
 
