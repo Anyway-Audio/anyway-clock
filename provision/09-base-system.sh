@@ -50,6 +50,11 @@ elif grep -q '^[[:space:]]*\[ntp\]' "$SITE_CLOCK" 2>/dev/null; then
 fi
 nft_with_ntp_clients "$nft_mgrs" "$ntp_clients" "$nft_conf" ||
     die "[ntp] allow in clock.toml: addresses or prefixes"
+if aes70_enabled "$SITE_CLOCK"; then
+    nft_with_aes70 "$nft_conf" "$nft_mgrs"
+    cat "$nft_mgrs" > "$nft_conf"
+    log "AES70 (TCP 65000, 65001) from private and link-local addresses"
+fi
 nft -c -f "$nft_conf" || die "nftables.conf failed the syntax check"
 if ! cmp -s "$nft_conf" /etc/nftables.conf; then
     [ -f /etc/nftables.conf.anyway-clock.orig ] ||

@@ -27,8 +27,8 @@ Why not rewrite the clock now:
 The library (`anyway-clock-core`) has no program in it: the parsers, the
 quality rules, the pin rule, the config rendering and the metrics text are
 plain functions, and ptp4l is behind one trait (`pmc::Management`). The
-next face, an AES70 device ([aes70-face.md](aes70-face.md)), and a later
-Rust servo sit on the same library.
+AES70 face ([aes70-face.md](aes70-face.md)), a program of its own, sits on
+the same library, and a later Rust servo can.
 
 ## The rules it keeps
 

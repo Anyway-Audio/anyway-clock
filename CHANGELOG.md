@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- New, off by default: the clock on Anyway Route's routing page, over AES70
+  ([docs/aes70-face.md](docs/aes70-face.md)). With `enabled = true` in
+  `[aes70]` of `clock.toml`, and provisioning run again, the clock lists
+  itself under Clocks with its name, state, class and accuracy, and takes a
+  role (primary, backup, automatic) from there; `read_only = true` only
+  shows it. A program of its own, `anyway-clock-aes70`, now in the archives.
+  The role selector on the page needs a Route newer than 0.1.0-beta.15.
+- New: `anyway-clock pin --request`, for that program.
+
 ## 0.1.0-beta.1
 
 The first release: an archive for arm64 and one for x86-64 Linux, with the

@@ -12,8 +12,8 @@
 #   chronyd the real one with no control of the clock (-x; its drop-in is
 #           there before init, from test-units.sh) and a card
 #           that needs no hardware (refclock SHM, refid GNSS, noselect)
-# /src is the repo, /bin-src/anyway-clock and /bin-src/anyway-ntpd the
-# programs.
+# /src is the repo, /bin-src has the programs (anyway-clock, anyway-ntpd,
+# anyway-clock-aes70) and examples/ask, a controller.
 set -uo pipefail
 
 fails=0
@@ -122,6 +122,58 @@ same "A a stranger's SET changes nothing" "$(priority1)" 128
 
 # (ANYWAY_TEST_ONLY_SETUP=1, with ANYWAY_TEST_KEEP=1: stop here.)
 [ -n "${ANYWAY_TEST_ONLY_SETUP:-}" ] && exit 0
+
+# --- P. the AES70 face, as provision/10-aes70-face.sh installs it: a user
+# of its own that reads ptp4l and may not write to it, a role set over the
+# network that `serve` applies, and a clock that runs on through all of it.
+# (Not announced here: DNS-SD is tried in network namespaces,
+# scripts/test-aes70-route.sh.)
+ptp4l_was="$(instance)"
+printf '[aes70]\nenabled = true\nname = "Test clock"\n' >> /etc/anyway-clock/clock.toml
+install -m 0755 /bin-src/anyway-clock-aes70 /usr/local/bin/anyway-clock-aes70
+install -m 0644 /src/contrib/sysusers.d/anyway-clock-aes70.conf /etc/sysusers.d/
+systemd-sysusers /etc/sysusers.d/anyway-clock-aes70.conf
+install -D -m 0644 -t /etc/tmpfiles.d /src/contrib/tmpfiles.d/anyway-clock-aes70.conf
+systemd-tmpfiles --create /etc/tmpfiles.d/anyway-clock-aes70.conf
+for u in anyway-clock-role.socket anyway-clock-role@.service anyway-clock-aes70.service; do
+    install -m 0644 "/src/contrib/systemd/$u" "/etc/systemd/system/$u"
+done
+dropin anyway-clock-aes70.service '[Service]\nExecStart=\nExecStart=/usr/local/bin/anyway-clock-aes70 run --config /etc/anyway-clock/clock.toml --no-announce\n'
+systemctl daemon-reload
+systemctl enable --now anyway-clock-role.socket anyway-clock-aes70 >/dev/null 2>&1 || bad "P the face starts"
+ask() { timeout 10 /bin-src/examples/ask 127.0.0.1:65000 "$@" 2>&1; }
+field() { ask | tr ' ' '\n' | sed -n "s/^$1=//p"; }
+is_field() { [ "$(field "$1")" = "$2" ]; }
+expect "P a controller reads the class ptp4l announces" 10 is_field class 6
+same "P it leads" "$(field role)" 1
+same "P the role kept is automatic" "$(field kept)" 250
+same "P the priority1 in force is ptp4l's" "$(field priority1)" "$(priority1)"
+pid="$(systemctl show -p MainPID --value anyway-clock-aes70)"
+same "P the face runs as its own user" "$(ps -o user:32= -p "$pid" | tr -d ' ')" anyway-clock-aes70
+same "P the face has no capability" "$(awk '$1 == "CapEff:" { print $2 }' "/proc/$pid/status")" 0000000000000000
+same "P the face is not in the clock's group" "$(id -nG anyway-clock-aes70)" anyway-clock-aes70
+as_face() { runuser -u anyway-clock-aes70 -- "$@" >/dev/null 2>&1; }
+as_face timeout 4 pmc -u -b 0 -d 110 -s $uds -i /run/anyway-clock-aes70/t 'SET PRIORITY1 5'
+same "P the face's user cannot SET anything" "$(priority1)" 128
+if as_face sh -c 'echo primary > /var/lib/anyway-clock/role'; then bad "P the face's user cannot write the role"; else ok "P the face's user cannot write the role"; fi
+same "P the role socket is root's and the face's" "$(stat -c '%U:%G %a' /run/anyway-clock-role.sock)" "root:anyway-clock-aes70 660"
+out="$(ask primary)"
+case "$out" in kept=1\ *) ok "P a role set over AES70 is kept" ;; *) bad "P a role set over AES70 is kept: $out" ;; esac
+same "P the role file is the clock's user's" "$(stat -c '%U %a' /var/lib/anyway-clock/role) $(cat /var/lib/anyway-clock/role)" "anyway-clock 644 primary"
+is_priority1() { [ "$(priority1)" = "$1" ]; }
+expect "P serve takes it" 10 is_priority1 1
+expect "P the face shows it in force" 10 is_field priority1 1
+systemctl restart anyway-clock-aes70
+expect "P the role stands over a restart of the face" 10 is_field kept 1
+same "P ptp4l was not restarted" "$(instance)" "$ptp4l_was"
+systemctl restart anyway-ptp4l
+expect "P the role is taken again by a ptp4l started anew" 30 is_priority1 1
+healthy P
+ask auto >/dev/null
+expect "P unpinned: 128 again" 10 is_priority1 128
+systemctl stop anyway-clock-aes70 anyway-clock-role.socket
+sleep 2
+same "P without the face the clock is as it was" "$(class) $(priority1)" "6 128"
 
 # --- B. stop.
 systemctl stop anyway-clock

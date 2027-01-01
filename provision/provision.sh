@@ -74,7 +74,7 @@ fi
 # 06 runs the NIC check itself and installs everything either way, but
 # starts the services only when it passes.
 run 04-nic-check || warn "NIC check failed: the services are installed but not started"
-for s in 06-ptp-services 07-monitoring; do
+for s in 06-ptp-services 10-aes70-face 07-monitoring; do
     run "$s"
 done
 echo

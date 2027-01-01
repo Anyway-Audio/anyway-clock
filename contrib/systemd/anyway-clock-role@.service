@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+#
+# Keeps one role asked for on anyway-clock-role.socket, as
+# `anyway-clock pin` does, and ends. It speaks to no clock: `anyway-clock
+# serve` applies the role kept, a higher rank only once locked.
+[Unit]
+Description=Anyway Clock: keep a role asked for over AES70
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/local/bin/anyway-clock pin --request
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+# One line in, one out.
+RuntimeMaxSec=5
+# The owner of the role file, and only that: no network, and not ptp4l's
+# sockets, which this group could reach.
+User=anyway-clock
+Group=anyway-clock
+StateDirectory=anyway-clock
+InaccessiblePaths=-/run/anyway-ptp4l
+PrivateNetwork=yes
+RestrictAddressFamilies=none
+# The role file may be read by all (anyway-clock-aes70 reads it).
+UMask=0022
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

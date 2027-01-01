@@ -23,10 +23,11 @@ log "$(/usr/local/bin/anyway-clock version)"
 
 # Fingerprint of everything a service reads, before and after, so a re-run
 # that changes nothing restarts nothing (a restart drops the grandmaster
-# and starts it again at class 248).
+# and starts it again at class 248). Without [aes70]: no service of this
+# step reads it, and turning the face on must not stop the clock.
 fingerprint() {
     fingerprint_of /usr/local/bin/anyway-clock /usr/local/sbin/anyway-clock-failsafe \
-        "$ETC_DIR"/clock.toml "$ETC_DIR"/ptp4l.conf \
+        <(clock_without_aes70 "$ETC_DIR/clock.toml") "$ETC_DIR"/ptp4l.conf \
         "$ETC_DIR"/ts2phc.conf /etc/systemd/system/anyway-*.service \
         /etc/systemd/system/anyway-*.timer /etc/systemd/system/anyway-*.path \
         /etc/systemd/system/anyway-clock.service.d/*.conf

@@ -61,6 +61,7 @@ files. It needs no reboot and serves no PTP.
 | `03-igc-ppsfix.sh` | timehat: downloads the zip you named, checks its SHA-256, builds and installs it with DKMS | full |
 | `04-nic-check.sh` | hardware timestamps and a PTP clock on the port; on timehat the patched igc and the GNSS serial port | full |
 | `06-ptp-services.sh` | installs the program and the settings, renders the configs with `anyway-clock config`, replaces chrony.conf, installs and starts the units in `contrib/systemd`; on timehat a udev link `/dev/ptp-<port>` for the card's clock, which chrony.conf names (chrony before 4.7 takes no interface name) | full |
+| `10-aes70-face.sh` | the clock on Anyway Route's routing page, when clock.toml says `[aes70] enabled = true`; takes it away when it does not ([aes70-face.md](aes70-face.md)) | full |
 | `07-monitoring.sh` | the recorder: one `anyway-clock status` line in the journal every 10 s | both |
 
 What runs afterwards:
@@ -112,6 +113,13 @@ default: none from the network. `anyway-clock` itself talks to ptp4l over
 its local sockets. `scripts/test-firewall.sh` runs these rules in a
 private network namespace (no root needed). [proving.md](proving.md) step
 6 is the bench check that ptp4l itself refuses a network SET.
+
+## The firewall and the AES70 face
+
+With `[aes70] enabled = true` in clock.toml, `09-base-system.sh` opens TCP
+65000 and 65001 to private and link-local IPv4 addresses; without it they
+stay shut. The program itself takes connections only from the subnets this
+machine is in.
 
 ## The firewall and NTP
 
