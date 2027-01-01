@@ -223,8 +223,8 @@ pub fn format(settings: &Settings, r: &Report, cx: &Context) -> String {
             o.one(
                 "offset_seconds",
                 "gauge",
-                "This clock less the leader's (ptp4l master_offset); only when following.",
-                t.master_offset_ns as f64 / 1e9,
+                "This clock less the leader's (ptp4l's TIME_STATUS_NP offset); only when following.",
+                t.leader_offset_ns as f64 / 1e9,
             );
         }
     }
@@ -286,6 +286,20 @@ pub fn format(settings: &Settings, r: &Report, cx: &Context) -> String {
             "1 when ts2phc's servo is locked within the lock limit.",
             b(matches!(g, Gnss::Locked { .. })),
         ),
+    }
+    if let Some(m) = &r.readings.ts2phc_recent {
+        o.one(
+            "gnss_seconds_used",
+            "gauge",
+            "Seconds of the last minute in which ts2phc used a pulse.",
+            f64::from(m.used),
+        );
+        o.one(
+            "gnss_seconds_counted",
+            "gauge",
+            "Seconds that figure is out of: 60, or fewer just after ts2phc's first sample.",
+            f64::from(m.of),
+        );
     }
     if !r.sanity.checks.is_empty() {
         let alarms: Vec<(&str, f64)> = r
@@ -464,7 +478,7 @@ mod tests {
 
     fn cx(identities: bool) -> Context<'static> {
         Context {
-            version: "0.1.0-alpha.1",
+            version: "0.1.0-beta.1",
             uptime_s: 12.7,
             start_time_s: 1_797_729_000,
             priority1_changes: 1,
@@ -486,6 +500,9 @@ mod tests {
             gpsd: Ok(gpsd::parse(&fixture("gpsd-3d-fix.jsonl"))),
             chrony: Ok(chrony::parse_tracking(&fixture("chronyc-tracking-phc.csv")).unwrap()),
             chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
+            chrony_leap: None,
+            ts2phc_recent: None,
+            igc_patched: None,
             leaps: None,
             leaps_refused: None,
             unix_now: 1_798_761_600,
@@ -519,10 +536,10 @@ mod tests {
         let t = format(&s, &r, &cx(false));
         well_formed(&t);
         for want in [
-            "anyway_clock_info{version=\"0.1.0-alpha.1\"} 1\n",
+            "anyway_clock_info{version=\"0.1.0-beta.1\"} 1\n",
             "anyway_clock_uptime_seconds 12\n",
-            "anyway_clock_port_state{state=\"slave\"} 1\n",
-            "anyway_clock_port_state{state=\"master\"} 0\n",
+            "anyway_clock_port_state{state=\"follower\"} 1\n",
+            "anyway_clock_port_state{state=\"leader\"} 0\n",
             "anyway_clock_leading 0\n",
             "anyway_clock_leader_priority1 249\n",
             "anyway_clock_offset_seconds 4.2e-8\n",
@@ -552,6 +569,21 @@ mod tests {
         assert!(!t.contains("fffe"));
         let t = format(&s, &r, &cx(true));
         assert!(t.contains("anyway_clock_leader_info{leader=\"001dc1.fffe.000003\"} 1\n"));
+    }
+
+    #[test]
+    fn the_seconds_ts2phc_used() {
+        let (s, mut r) = report("pmc-leading.txt");
+        assert!(!format(&s, &r, &cx(false)).contains("gnss_seconds"));
+        r.readings.ts2phc_recent = Some(ts2phc::Recent {
+            used: 38,
+            of: 60,
+            ..Default::default()
+        });
+        let t = format(&s, &r, &cx(false));
+        well_formed(&t);
+        assert!(t.contains("anyway_clock_gnss_seconds_used 38\n"), "{t}");
+        assert!(t.contains("anyway_clock_gnss_seconds_counted 60\n"));
     }
 
     #[test]

@@ -2,6 +2,105 @@
 
 ## Unreleased
 
+## 0.1.0-beta.1
+
+The first release: an archive for arm64 and one for x86-64 Linux, with the
+program, the units, the provisioning scripts and the docs.
+
+- New: [docs/installing.md](docs/installing.md) (install, upgrade, go back)
+  and [docs/verifying-downloads.md](docs/verifying-downloads.md). Provisioning
+  takes the program of an unpacked release by itself.
+- New: [docs/oscillators.md](docs/oscillators.md), the figures of the
+  TimeHAT's TCXO from its data sheet. The Pi's crystal has none published.
+- Anyway Base 0.1.0-beta.17.
+- `anyway-ntpd` is not in the archives: chrony still does the NTP work.
+
+- From the first hours of ts2phc and `serve` on a real TimeHAT.
+  **Upgrading: a `clock.toml` made from an earlier example says
+  `pulse_width_ns = 100000000`. With the patched igc set it to 500000000,
+  run provisioning again (or `anyway-clock config` and a restart of
+  anyway-ts2phc): a clock that keeps losing seconds no longer shows class 6
+  or NTP stratum 1 in between. With the STOCK igc, which stamps both edges,
+  and no `pulse_width_ns` in `clock.toml`, set it to the receiver's real
+  pulse width (NEO-M9N: 100000000) BEFORE upgrading: the default goes from
+  100 to 500 ms, and the falling edge can then be taken for a second.
+  `status` and provisioning warn about it.**
+  - `gnss.pulse_width_ns` defaults to 500 ms (was 100 ms). It is less a
+    width than a tolerance: ts2phc drops a pulse, without a word, when the
+    receiver's time message comes later than half of it. A NEO-M9N at
+    38400 baud sends it after 46 to 57 ms, and up to 40 % of a minute's
+    seconds were lost. Right for cards that stamp rising edges only (the
+    patched igc); with the stock igc, which stamps both, set the receiver's
+    real pulse width (docs/proving.md step 1).
+  - `status` counts the seconds ts2phc used in the last minute
+    (`gnss seconds`): it warns, with the reason and the remedy, when more
+    than 2 are missing (it said PASS with a third of them gone). New
+    metrics `anyway_clock_gnss_seconds_used` and `_gnss_seconds_counted`.
+  - The class no longer flaps when seconds are missing (it went between 6
+    and 187 every few seconds). A clock locked for a minute that misses
+    more than 3 s is in holdover, class 7, also with no stated drift, for
+    up to 10 s on the drift it measured itself; it says class 6 again, and
+    NTP stratum 1, once the lock has stood for two minutes without a
+    break: a gap over 3 s, a sample out of the lock limit or with the servo
+    unlocked, no fix, or a sanity alarm. After a longer loss or an alarm
+    187 therefore stays two minutes longer than before. A stated drift
+    gives class 7 only after that minute of lock too, and never against a
+    fresh sample that shows the clock out of specification. `serve` writes
+    `/run/anyway-clock/lock-state` and reads it when it starts, so a restart
+    during a loss does not end the wait.
+    A lock from before the machine slept is forgotten before the pass
+    judges, not after it.
+  - After a loss of GNSS chronyd kept answering stratum 1 until its next
+    NTP sample (up to 1024 s; for good with no server reachable), although
+    the card was `noselect`. The fail-safe script now has it drop its
+    measurements and ask the NTP servers at once.
+  - **Breaking** `anyway-clock-core`: new `lock` module; `Readings` has
+    `ts2phc_recent` and `igc_patched`, `Report` has `believed` and `back`;
+    `ts2phc::read_journal` takes the lock limit and returns a `Journal`;
+    `Tracker::doubted_since_lock`, `Tracker::note_state` and
+    `quality::state` are gone (`Tracker.lock`, `lock::Hold::step`).
+
+- First installation, from the TimeHAT's first run:
+  - `provision/06-ptp-services.sh` no longer ends at its first step on a
+    system that has none of the clock yet: the fingerprint it takes before
+    and after read files that are not there, and `cat`'s failure ended the
+    script under `pipefail`. `scripts/test-first-install.sh` now runs
+    provisioning on a clean Debian 13 container, twice (CI: with the
+    units test).
+  - chrony knows the leap seconds on Debian 13. `chrony.conf` said
+    `leapsectz right/UTC`, a zone that Debian 13's tzdata does not have:
+    chrony logged "failed leap second check, ignoring", had no TAI offset
+    and took nothing from the card's clock (reach 0), while `status` called
+    the system clock a pass. `anyway-clock config` now writes `leapseclist
+    /usr/share/zoneinfo/leap-seconds.list` where chrony reads it (4.6 and
+    later) and the file is there, `leapsectz` where the zone exists and the
+    list cannot be used, and says so when neither works. The `leapsectz`
+    setting stays readable; new `chrony.leapseclist` (default: the
+    `gnss.leapfile`). **Breaking** `anyway-clock-core`: `render::files` and
+    `render::chrony` take a `LeapEnv` (`LeapEnv::detect(&settings)` looks at
+    the machine). Re-run provisioning to get the new chrony.conf.
+  - `status`: not a pass when chrony is set to use the card's clock and
+    cannot: `WARN system clock ... does not use the card's clock (GNSS): no
+    leap seconds known (<file> is missing)` with the remedy; also when the
+    card's source has reach 0. A new `WARN leap seconds` 60 days before the
+    leap-seconds file expires.
+
+- Clocks are leader and follower in every name and text (the standard's own
+  states are time transmitter and time receiver); nothing on the wire
+  changes. **Breaking** `anyway-clock-core`:
+  `PortState::{PreMaster, Master, Slave}` are `PreLeader`, `Leader` and `Follower`; `TimeStatus::master_offset_ns`
+  is `leader_offset_ns`; `DefaultDataSet::slave_only` is `follow_only`.
+  linuxptp's own names (`master_offset`, `slaveOnly`, `GRAND_MASTER`, the
+  old port-state names) are still what is read from `pmc`. What a person
+  or a scraper sees: the label of `anyway_clock_port_state{state}` says
+  `leader`, `follower`, `pre_leader` and `grandmaster` (the old words with
+  `grand_master`), and the status line says
+  `port leader, leading`. Nothing of ours reads these back, so versions
+  mixed on a network do not matter; a dashboard or alert that matches the
+  old label values needs the new ones.
+- `scripts/check-words.sh` and its allowlist fail a tracked line with the
+  old words; CI runs it.
+
 - Fixes from the 2026-12-22 review. **Upgrading: run provisioning again
   (or follow getting-started steps 4 and 5, with the restarts): there is
   a new user, a new script, a timer and a path unit, and ptp4l's socket
@@ -62,7 +161,7 @@
   handling (RFC 8633 section 5.4), pool members replaced when they stop,
   go silent or keep being falsetickers, leap seconds only on the last
   day of a month, and the clock steered through Anyway Base's
-  `anyway-clock-discipline` (pinned to a commit until it is released). It steers a
+  `anyway-clock-discipline`. It steers a
   virtual clock unless `steer = "system"` (bench only for now: it
   needs `bench_steer_system = true` too), where it
   takes the clock over only if no other program steers it. A reference
@@ -72,8 +171,18 @@
   can undo that step. When its grant ends the servers are asked at once.
   All sources are asked on one grid of time, and only samples of the
   round itself steer.
+  After a gap in the answers while a large offset was being steered out,
+  it no longer steers the wrong way; and the samples kept move with the
+  steering, so that a right new one is not held to old ones.
   Its state is given with the estimated error and the largest possible
   (`summary` in `tracking`), and stated to the kernel.
+  It reads reference clocks itself (`phc`, `pps`, with `error_s`; a systemd
+  drop-in and a udev rule give it the devices), and serves nothing while
+  the clock is about to be stepped or may be a second off. What the
+  servers, or another reference clock, say against the one that leads is
+  in the error stated, and "locked" is not said beyond 5 ms of it; so is
+  a drift it may have begun since the servers last answered. They are
+  asked at least every 256 s while it leads.
   `sources` and `tracking` queries; reference clock samples and grants
   over the control socket. Two departures from RFC 5905 are on by
   default, each with a setting for the RFC's rule (`steer_on`,

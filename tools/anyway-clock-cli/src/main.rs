@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use anyway_clock_core::lock::Hold;
 use anyway_clock_core::pin::{self, Action, Role};
 use anyway_clock_core::pmc::{Management, Pmc};
 use anyway_clock_core::render;
@@ -123,14 +124,14 @@ fn status(common: &Common) -> Result<ExitCode, String> {
             anyway_clock_core::sanity::decode_held(&text, now, s.sanity.hold),
         );
     }
-    let report = status::assess_with(
-        &s,
-        readings,
-        role,
-        since_lock(&common.last_lock_path()),
-        &mut tracker,
-        Duration::ZERO,
-    );
+    // What `serve` says about the lock, so that one look at the clock goes
+    // by the same rule.
+    let since = since_lock(&common.last_lock_path());
+    tracker.lock = std::fs::read_to_string(common.runtime.join("lock-state"))
+        .ok()
+        .and_then(|t| Hold::decode(&t))
+        .unwrap_or_else(|| Hold::once(since));
+    let report = status::assess_with(&s, readings, role, since, &mut tracker, Duration::ZERO);
     print!("{}", status::summary(&s, &report));
     // The guard, as serve sees it: without it serve announces class 248.
     match serve::guard_state("systemctl", Duration::from_secs(3)) {
@@ -147,7 +148,19 @@ fn status(common: &Common) -> Result<ExitCode, String> {
 
 fn config(common: &Common, out: Option<PathBuf>) -> Result<ExitCode, String> {
     let s = common.settings()?;
-    let files = render::files(&s);
+    let env = render::LeapEnv::detect(&s);
+    let files = render::files(&s, &env);
+    if let render::LeapChoice::Neither(_) = env.choose(&s) {
+        eprintln!(
+            "anyway-clock: no leap seconds known here: {} is missing and chrony{} read it; chrony.conf gets leapsectz {}, which is not there either. Install tzdata and render again.",
+            s.chrony.leapseclist,
+            match env.chrony {
+                Some(_) => " cannot",
+                None => " may not",
+            },
+            s.chrony.leapsectz
+        );
+    }
     match out {
         None => {
             for f in &files {

@@ -102,7 +102,7 @@ pub struct Lock {
 ///
 /// Locked when any of these holds:
 /// - its own time source is locked (GNSS, class 6);
-/// - its port follows a leader (SLAVE) with the offset inside `limit_ns`;
+/// - its port follows a leader (TIME_RECEIVER) with the offset inside `limit_ns`;
 /// - its port leads and the leader is itself: no other clock is heard, or
 ///   every one heard is worse, so taking the rank moves nobody's time.
 pub fn lock(snapshot: &Snapshot, state: State, limit_ns: u64) -> Lock {
@@ -119,19 +119,19 @@ pub fn lock(snapshot: &Snapshot, state: State, limit_ns: u64) -> Lock {
         };
     };
     match port.state {
-        PortState::Slave => match &snapshot.time {
-            Ok(t) if t.gm_present && t.master_offset_ns.unsigned_abs() <= limit_ns => Lock {
+        PortState::Follower => match &snapshot.time {
+            Ok(t) if t.gm_present && t.leader_offset_ns.unsigned_abs() <= limit_ns => Lock {
                 locked: true,
                 reason: format!(
                     "following the clock serving, offset {} ns",
-                    t.master_offset_ns
+                    t.leader_offset_ns
                 ),
             },
             Ok(t) => Lock {
                 locked: false,
                 reason: format!(
                     "following, offset {} ns, outside {} ns",
-                    t.master_offset_ns, limit_ns
+                    t.leader_offset_ns, limit_ns
                 ),
             },
             Err(_) => Lock {

@@ -14,7 +14,7 @@ leader), addresses are documentation ranges (RFC 5737).
 | `pmc-set-grandmaster.txt` | Captured: `SET GRANDMASTER_SETTINGS_NP` (class 6, accuracy 0x21, variance 0x3bfa) on the read-write socket, ptp4l running the rendered `timehat/ptp4l.conf` on loopback with software stamps. The identity is loopback's all-zero one. |
 | `pmc-set-refused.txt` | Captured: the same SET on the read-only socket (`uds_ro_address`). |
 | `pmc-no-answer.txt` | Captured: pmc pointed at a socket nobody serves. pmc exits 0 and prints only what it sent. |
-| `pmc-following.txt` | Synthetic, edited from `pmc-uncalibrated.txt`: port SLAVE, a priority1-249 leader, offset 42 ns, domain 0. |
+| `pmc-following.txt` | Synthetic, edited from `pmc-uncalibrated.txt`: port TIME_RECEIVER, a priority1-249 leader, offset 42 ns, domain 0. |
 | `pmc-leading-gnss.txt` | Synthetic, edited from `pmc-leading.txt`: clockClass 6, accuracy 0x21, domain 0. |
 | `chronyc-tracking.csv` | Captured: `chronyc -c tracking` (chrony 4.6.1) on a Raspberry Pi syncing from NTP; the server address replaced with a documentation one. |
 | `chronyc-tracking-phc.csv` | Synthetic, in the same format: chrony locked to a PHC reference clock. |
@@ -25,3 +25,4 @@ leader), addresses are documentation ranges (RFC 5737).
 | `gpsd-no-device.jsonl` | Captured: `gpspipe -w` from gpsd 3.25 with no receiver attached. |
 | `gpsd-3d-fix.jsonl`, `gpsd-no-fix.jsonl` | Synthetic, in gpsd's JSON protocol (proto 3.15): a 3D fix with a SKY count and a made-up position (open sea, 0.5 N 30.25 W), and no fix with a satellite list. |
 | `ts2phc-journal.txt`, `ts2phc-journal-unlocked.txt` | Synthetic: `journalctl -o short-monotonic` lines (seconds since boot; the form checked against journalctl 262 on a desktop) (host "clock") carrying the message format of linuxptp 4.4's `ts2phc` (`%s offset %10ld s%d freq %+7.0f`, read from the binary's strings). Not yet captured on a TimeHAT. |
+| `ts2phc-journal-late-rmc.txt` | Captured: 820 s of linuxptp 4.2's `ts2phc` on a Raspberry Pi 5 with a TimeHAT (patched igc, NEO-M9N at 38400 baud) and `ts2phc.pulsewidth 100000000`. Only the servo lines; the stamps shifted by a constant, host and process number replaced, the card renamed `/dev/ptp1`. The receiver's time message came 46 to 57 ms after the pulse, so ts2phc dropped up to 40 % of the seconds of a minute without a word. |

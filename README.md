@@ -37,19 +37,18 @@ only with priority1, which IEEE 1588-2019 9.3.4 compares first.
 
 Holdover's specification is AES67's: the drift budget (lock limit plus the
 stated holdover drift times the time since the lock) within ±5 % of a
-96 kHz period, about 521 ns, and at most `holdover_s`. No stated drift, no
-class 7. A GNSS sanity alarm (the fix moved from its survey, satellites
+96 kHz period, about 521 ns, and at most `holdover_s`. With no stated
+drift the clock may use the one it measured in the last minute, for 10 s
+at most. It must have been locked for a minute, and once lost, class 6 (and
+NTP's stratum 1) waits until the lock has stood for two minutes. A GNSS sanity alarm (the fix moved from its survey, satellites
 falling sharply, GNSS time against NTP time) withholds class 6 and 7:
 ts2phc still steers from the doubted GNSS, so the clock is not holding
 over either ([docs/design.md](docs/design.md)).
 
-**TODO (oscillator figures):** this README states no figures for the
-TimeHAT's TCXO or the Raspberry Pi's crystal. Needed for each, from its
-data sheet: the part number, the frequency tolerance over temperature and
-ageing (for `oscillator.tolerance_ppm`), the holdover drift (for
-`oscillator.holdover_drift_ppb`), and the Allan deviation with its τ (for
-`oscillator.adev` and `adev_tau`). Until they are set in clock.toml the
-clock announces these as unknown, and never claims class 7.
+The oscillator's figures are yours to state: what the data sheets give for
+the TimeHAT's TCXO, and what is not published for the Pi's crystal, is in
+[docs/oscillators.md](docs/oscillators.md). Until they are in clock.toml the
+clock announces them as unknown, and claims class 7 for 10 s at most.
 
 It can serve NTP from the same clock (`[ntp]`, off by default): stratum 1
 only while GNSS is locked, otherwise the stratum its NTP sources give, and
@@ -67,35 +66,37 @@ better clock than an AVIO (249). A plain-crystal Pi takes 250.
 
 ## Quick start
 
+Download a release, check it, and let the scripts set up a fresh Raspberry
+Pi OS: [docs/installing.md](docs/installing.md). By hand, or from source:
+[docs/getting-started.md](docs/getting-started.md).
+
 ```sh
-cargo build --release              # Rust 1.95 or later
-sudo install -m 755 target/release/anyway-clock /usr/local/bin/
-sudo install -D -m 644 examples/timehat.toml /etc/anyway-clock/clock.toml
-sudo $EDITOR /etc/anyway-clock/clock.toml
-anyway-clock config --out /tmp/anyway-clock   # read them, then install them
-sudo anyway-clock status    # root reads ts2phc's journal
+cargo build --release --locked -p anyway-clock-cli    # Rust 1.95 or later
+target/release/anyway-clock config --config examples/timehat.toml   # only prints
 ```
 
-[docs/getting-started.md](docs/getting-started.md) has the whole path by
-hand; [docs/provisioning.md](docs/provisioning.md) scripts it, from a fresh
-Raspberry Pi OS to the running services (`sudo ./provision/provision.sh`),
-and [docs/proving.md](docs/proving.md) is the acceptance procedure before
-the clock leads a network.
+[docs/proving.md](docs/proving.md) is the acceptance procedure before the
+clock leads a network.
 
 ## Status
 
-Alpha. Parsers, quality rules, config rendering and the pin rule are tested
+Beta. Parsers, quality rules, config rendering and the pin rule are tested
 against recorded output and a ptp4l in a private network namespace.
 
-- **Not yet run on a TimeHAT:** the GNSS path is untested on hardware.
+- **TimeHAT:** runs on one, with a patched igc and a NEO-M9N. The whole of
+  [docs/proving.md](docs/proving.md) has not been recorded on it yet.
 - **plain-pi:** nothing yet sets the card's clock to TAI (no phc2sys
   unit), so a leading plain-pi serves the card's own idea of the time,
   honestly marked class 248.
-- Crates not published.
+- `anyway-ntpd` is not in the releases: chrony does the NTP work.
+- Crates not published. No Debian package yet.
 
 ## Docs
 
-- [docs/getting-started.md](docs/getting-started.md): install and first run
+- [docs/installing.md](docs/installing.md): install a release, upgrade, go back
+- [docs/getting-started.md](docs/getting-started.md): every step by hand
+- [docs/verifying-downloads.md](docs/verifying-downloads.md): what a check of a download proves
+- [docs/oscillators.md](docs/oscillators.md): the oscillators' figures and their sources
 - [docs/provisioning.md](docs/provisioning.md): the scripted install, and keeping a site's settings in a private repository
 - [docs/proving.md](docs/proving.md): five steps before it leads a network
 - [docs/design.md](docs/design.md): why a companion now, what would justify a Rust servo later

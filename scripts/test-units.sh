@@ -5,7 +5,7 @@
 # The real units under a real systemd, in a Debian 13 container with the
 # distribution's linuxptp and chrony: scripts/test-units-inside.sh. PTP
 # goes out on the container's own loopback only, on domain 110, and
-# chronyd runs without control of the clock (-x).
+# chronyd runs without control of the clock (-x), from the first start on.
 #
 #   ANYWAY_CLOCK_BIN     the program, built for the container (glibc of
 #                        Debian 13 or older), with anyway-ntpd beside it.
@@ -42,6 +42,16 @@ trap cleanup EXIT
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
             systemd systemd-sysv dbus linuxptp chrony procps util-linux >/var/log/apt-test.log 2>&1 ||
             { echo "apt-get install failed:"; tail -n 20 /var/log/apt-test.log; }
+        # chronyd without control of the clock before init can start it,
+        # and from another path than its own. A host with chrony and
+        # AppArmor (Ubuntu) has a profile for /usr/sbin/chronyd, which
+        # holds in here too, --privileged or not, and lets no signal of
+        # this systemd through, not even SIGKILL: the unit then stops and
+        # the program goes on.
+        cp /usr/sbin/chronyd /usr/local/sbin/chronyd
+        mkdir -p /etc/systemd/system/chrony.service.d
+        printf "[Unit]\nConditionCapability=\n[Service]\nExecStart=\nExecStart=!/usr/local/sbin/chronyd -x\n" \
+            > /etc/systemd/system/chrony.service.d/90-test.conf
         ls -l /sbin/init
         exec /sbin/init' >/dev/null
 # Up: the packages are in, init is systemd and the system bus answers

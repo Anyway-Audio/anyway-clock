@@ -28,11 +28,11 @@ core (`anyway-control-face`) on top of `anyway-clock-core`:
 | Field | From |
 |---|---|
 | Domain | DEFAULT_DATA_SET domainNumber |
-| Role | 1 leading when PARENT_DATA_SET grandmasterIdentity is its own; 2 following when the port is SLAVE; 3 alone otherwise while ptp4l answers; 0 when it does not |
+| Role | 1 leading when PARENT_DATA_SET grandmasterIdentity is its own; 2 following when the port is TIME_RECEIVER; 3 alone otherwise while ptp4l answers; 0 when it does not |
 | Locked | `pin::lock` (GNSS, or following within the limit, or leading) |
 | Leader identity, priority1, class, accuracy, variance | PARENT_DATA_SET, identity written as eight bytes joined by `-` |
 | Own identity and dataset | DEFAULT_DATA_SET |
-| Offset | TIME_STATUS_NP master_offset, while following |
+| Offset | the TIME_STATUS_NP offset, while following |
 | Jitter | unknown (bit clear) |
 | Steadiness | the computed offsetScaledLogVariance, when the oscillator is stated |
 | Timestamping | 2, hardware |

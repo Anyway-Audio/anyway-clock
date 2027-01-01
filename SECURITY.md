@@ -31,8 +31,8 @@ projects: report their bugs to them.
 
 ## Supported versions
 
-Anyway Clock is alpha (`0.1.0-alpha.1`) and its crates are not published.
-Fixes go to `main`; there are no backports.
+Anyway Clock is beta (`0.1.0-beta.1`) and its crates are not published.
+Fixes go to `main` and the next release; there are no backports.
 
 ## What to expect
 

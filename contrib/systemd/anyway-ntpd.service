@@ -16,6 +16,11 @@
 # capability and stops the other programs that steer. Without it, those
 # settings make the daemon fail at the start.
 #
+# To have it read a card's clock or a pulse per second (`phc` or `pps` in a
+# [[refclock]]), install anyway-ntpd-refclock.conf beside that one, as
+# refclock.conf, and contrib/udev/70-anyway-ntpd.rules. Without them it
+# sees no device.
+#
 # It runs as the user anyway-ntpd, made by contrib/sysusers.d/
 # anyway-ntpd.conf (install it in /etc/sysusers.d and run
 # systemd-sysusers). The control socket is /run/anyway-ntpd/control, for

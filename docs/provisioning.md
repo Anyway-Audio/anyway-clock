@@ -28,11 +28,13 @@ an upstream: see "Keeping a site in git" below.
 ## The flow
 
 1. Flash Raspberry Pi OS Lite 64-bit (set the admin account, turn on SSH),
-   fit the hardware, boot, log in over SSH, clone this repository.
+   fit the hardware, boot, log in over SSH, unpack a release
+   ([installing.md](installing.md)) or clone this repository.
 2. Fill in `site/site.env` and `site/clock.toml`. Set `domain` to a free
    proving domain: the services start serving on it, and examples/ say 0.
    Move to the production domain after [proving.md](proving.md).
-3. Build `anyway-clock` for the Pi: `cargo build --release --locked` on the
+3. An unpacked release has the program. From a clone, build `anyway-clock`
+   for the Pi: `cargo build --release --locked` on the
    Pi, or a cross build for `aarch64-unknown-linux-gnu` copied over, named
    in `ANYWAY_CLOCK_BIN`.
 4. `sudo ./provision/provision.sh`. On the timehat profile the first run
@@ -71,6 +73,32 @@ What runs afterwards:
 | `anyway-clock` | `serve --apply-quality`: the honest quality, the pinned role, metrics if asked |
 | `anyway-clock-record.timer` | the record line (`journalctl -t anyway-clock-record`) |
 
+## Leap seconds for chrony
+
+On timehat the card's clock runs on TAI (`refclock PHC ... tai`), so chrony
+must know the leap seconds to turn it into UTC. Without them it logs
+"failed leap second check, ignoring", takes nothing from the card
+(`chronyc sources` shows `GNSS` with reach 0) and keeps the system clock on
+NTP. `anyway-clock config` therefore writes, by what the machine has:
+
+- chrony 4.6 or later (Debian 13 has 4.6) and the list there:
+  `leapseclist <chrony.leapseclist>`, by default the `gnss.leapfile` of the
+  profile, else `/usr/share/zoneinfo/leap-seconds.list`: the file ts2phc and
+  `serve` read too. chrony's NEWS has `leapseclist` new in 4.6.
+- an older chrony, or no list, and the zone `chrony.leapsectz` exists
+  (default `right/UTC`): `leapsectz`. Debian 13's tzdata has no `right/`
+  zones. The key stays readable for settings files written before.
+- neither: `leapsectz` with a comment saying so, and `config` says so on
+  standard error. Install `tzdata` and render again.
+
+`anyway-clock status` reads `/etc/chrony/chrony.conf` and says `WARN
+system clock ... chrony does not use the card's clock (GNSS): no leap
+seconds known (<file> is missing)` with the remedy (render again, install
+chrony.conf, restart chrony; re-running provisioning does all three). It
+also warns when chrony has the card's clock as a source and has never had a
+sample from it (reach 0). It warns 60 days before the list expires (`WARN
+leap seconds`): `apt upgrade` brings a newer tzdata and with it a new list.
+
 ## The firewall and PTP management
 
 `09-base-system.sh` installs provision/files/nftables.conf with the two
@@ -100,6 +128,14 @@ select it only while `serve` says GNSS is locked
 the address of the port they reach; DHCP option 42 ("NTP servers") is the
 usual way to hand it out.
 
+## The driver and `gnss.pulse_width_ns`
+
+The default, 500 ms, is for the patched igc, which stamps rising edges only.
+**With the stock igc, which stamps both edges, state the receiver's real
+pulse width in clock.toml (NEO-M9N: `pulse_width_ns = 100000000`): with
+the default the falling edge can be taken for a second.** `04-nic-check.sh`
+and `anyway-clock status` warn about it.
+
 ## The surveyed position (optional)
 
 The GNSS sanity check compares every fix with a surveyed antenna position
@@ -126,6 +162,10 @@ next steps), run `provision.sh` (it builds the driver for the new kernel and
 asks for a reboot), reboot, run it again and check `anyway-clock status`.
 Re-running provisioning restarts the services only when something they
 read has changed.
+
+`scripts/test-first-install.sh` runs the steps that need no hardware on a
+clean Debian 13 container (stand-ins for systemd and udev), as a first
+installation and again, and checks chrony accepts the rendered file.
 
 ## Keeping a site in git
 

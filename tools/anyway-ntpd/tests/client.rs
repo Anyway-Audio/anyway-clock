@@ -224,7 +224,7 @@ fn a_gated_reference_clock_counts_only_while_granted() {
 /// unless the settings say so.
 #[test]
 fn one_server_may_ask_for_a_large_first_step_only_if_told_so() {
-    let run = |extra: &str| {
+    let run = |extra: &str, wait_s: u64| {
         let a = server();
         let clock = VirtualClock::new(-5000.0);
         let c = start(
@@ -234,14 +234,63 @@ fn one_server_may_ask_for_a_large_first_step_only_if_told_so() {
             ),
             Some(clock.clone()),
         );
-        let stepped = wait_for(Duration::from_secs(45), || {
+        let stepped = wait_for(Duration::from_secs(wait_s), || {
             !clock.0.lock().unwrap().steps.is_empty()
         });
         (stepped, c.ask(&Request::Tracking)["last_miss"].clone())
     };
-    let told = std::thread::spawn(move || run("first_step_any = true\n"));
-    let (stepped, miss) = run("");
+    // The step takes a second reading. That is a poll after the burst, and
+    // where the poll falls is random, and a slow answer is not used: 23 to
+    // 90 s on a busy machine.
+    let told = std::thread::spawn(move || run("first_step_any = true\n", 180));
+    let (stepped, miss) = run("", 45);
     assert!(!stepped);
     assert!(miss.as_str().unwrap().starts_with("Panic"), "{miss}");
     assert!(told.join().unwrap().0);
+}
+
+/// A driver that keeps a reading for ever, and one that fails: the daemon
+/// answers, says so, and stops.
+#[test]
+fn a_device_that_hangs_or_fails_holds_nothing_up() {
+    use anyway_ntpd::daemon::Daemon;
+    let control = control_path();
+    let cfg = Config::parse(&format!(
+        "control = {control:?}\n[client]\n[[refclock]]\nreference_id = \"GNSS\"\nphc = \"/dev/none\"\nerror_s = 1e-6\ngated = false\n"
+    ))
+    .unwrap();
+    let device = cfg.client.as_ref().unwrap().devices[0].clone();
+    let (reading, hung) = std::sync::mpsc::channel();
+    let daemon = Daemon::bind(&cfg).unwrap().reading(device, move || {
+        let reading = reading.clone();
+        Ok(Box::new(move || {
+            let _ = reading.send(());
+            loop {
+                std::thread::park();
+            }
+        }))
+    });
+    let running = daemon.spawn();
+    hung.recv_timeout(Duration::from_secs(5)).unwrap();
+    let t = Instant::now();
+    let r = control::ask(&control, &Request::Sources).unwrap();
+    assert_eq!(r["sources"][0]["unfit"], "NoData", "{r}");
+    // Nobody else may feed a clock that is read here.
+    let fed = control::ask(
+        &control,
+        &Request::Refclock(RefclockSample {
+            made: Made::now().unwrap(),
+            reference_id: "GNSS".into(),
+            offset_s: 0.0,
+            error_s: 1e-7,
+            leap: "none".into(),
+        }),
+    )
+    .unwrap();
+    assert!(
+        fed["error"].as_str().unwrap().contains("read here"),
+        "{fed}"
+    );
+    running.stop();
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
 }

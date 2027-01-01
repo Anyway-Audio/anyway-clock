@@ -62,6 +62,7 @@ pub mod onwire;
 pub mod packet;
 pub mod peers;
 pub mod pool;
+pub mod rate;
 pub mod ratelimit;
 pub mod refclock;
 pub mod select;

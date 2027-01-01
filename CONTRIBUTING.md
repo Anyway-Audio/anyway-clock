@@ -87,6 +87,7 @@ addresses or hosts (CI runs them):
 
     scripts/privacy-scan.sh         # no private network detail in tracked files
     scripts/check-licence-notice.sh # every source file has the licence header
+    scripts/check-words.sh          # clocks are leader and follower (allowlist: scripts/check-words-allowlist.txt)
     cargo deny --locked check       # advisories, licences, sources
 
 Use documentation addresses (192.0.2.x, 198.51.100.x, 203.0.113.x),
