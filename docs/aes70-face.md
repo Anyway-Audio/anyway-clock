@@ -25,7 +25,8 @@ Any AES70 controller can use it, not only Anyway Route.
 
 A program and a unit of its own, so that a clock without it has no AES70
 code running and a fault in it cannot reach the clock. It runs the device
-core of Anyway Control (the crates on crates.io) on one thread.
+core of Anyway Control (the crates on crates.io). In use it took 5.7 MB of
+memory (release build, x86-64); the unit caps it at 64 MB.
 
 | Part | What it does | Runs as |
 |---|---|---|

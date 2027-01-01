@@ -79,3 +79,9 @@ match fe80::1/64 tools/anyway-ntpd/tests/review.rs 1 -- an invented address (no 
 
 # The commercial-enquiry address, owner-approved on 2026-12-17 (also on anyway.audio).
 match licensing@anyway.audio COMMERCIAL.md 2 -- the commercial-licensing contact address, owner-approved
+
+match 169.254.7.1 scripts/test-aes70-route.sh 1 -- an invented address (no machine's) in a private network namespace: Anyway Route lists only devices at local addresses, so a documentation one would be left out
+match 169.254.7.2 scripts/test-aes70-route.sh 3 -- an invented address (no machine's) in a private network namespace: Anyway Route lists only devices at local addresses, so a documentation one would be left out
+match 169.254.7.1 scripts/test-firewall.sh 6 -- an invented address (no machine's) in a private network namespace: the rule under test lets local addresses in and documentation ones not
+match 169.254.7.2 scripts/test-firewall.sh 6 -- an invented address (no machine's) in a private network namespace: the rule under test lets local addresses in and documentation ones not
+match 02-00-5e-ff-fe-10-00-01 tools/anyway-clock-aes70/src/clock.rs 4 -- an invented clock identity (locally administered), to show the form AES70 writes

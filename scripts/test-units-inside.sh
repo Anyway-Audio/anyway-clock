@@ -129,23 +129,28 @@ same "A a stranger's SET changes nothing" "$(priority1)" 128
 # (Not announced here: DNS-SD is tried in network namespaces,
 # scripts/test-aes70-route.sh.)
 ptp4l_was="$(instance)"
-printf '[aes70]\nenabled = true\nname = "Test clock"\n' >> /etc/anyway-clock/clock.toml
-install -m 0755 /bin-src/anyway-clock-aes70 /usr/local/bin/anyway-clock-aes70
-install -m 0644 /src/contrib/sysusers.d/anyway-clock-aes70.conf /etc/sysusers.d/
-systemd-sysusers /etc/sysusers.d/anyway-clock-aes70.conf
-install -D -m 0644 -t /etc/tmpfiles.d /src/contrib/tmpfiles.d/anyway-clock-aes70.conf
-systemd-tmpfiles --create /etc/tmpfiles.d/anyway-clock-aes70.conf
-for u in anyway-clock-role.socket anyway-clock-role@.service anyway-clock-aes70.service; do
-    install -m 0644 "/src/contrib/systemd/$u" "/etc/systemd/system/$u"
-done
 dropin anyway-clock-aes70.service '[Service]\nExecStart=\nExecStart=/usr/local/bin/anyway-clock-aes70 run --config /etc/anyway-clock/clock.toml --no-announce\n'
-systemctl daemon-reload
-systemctl enable --now anyway-clock-role.socket anyway-clock-aes70 >/dev/null 2>&1 || bad "P the face starts"
+install -d /root/site
+: > /root/site/site.env
+# face on|off: clock.toml so, and the provisioning step.
+face() {
+    sed -i '/^\[aes70\]/,$d' /etc/anyway-clock/clock.toml
+    [ "$1" = off ] || printf '[aes70]\nenabled = true\nname = "Test clock"\n' >> /etc/anyway-clock/clock.toml
+    cp /etc/anyway-clock/clock.toml /root/site/clock.toml
+    ANYWAY_SITE_DIR=/root/site ANYWAY_CLOCK_BIN=/bin-src/anyway-clock /src/provision/10-aes70-face.sh 2>&1
+}
+face off >/dev/null
+if [ -e /usr/local/bin/anyway-clock-aes70 ] || id anyway-clock-aes70 >/dev/null 2>&1; then bad "P off: nothing installed"; else ok "P off: nothing installed"; fi
+face on > /run/face.log || { bad "P the provisioning step"; cat /run/face.log; }
+pid="$(systemctl show -p MainPID --value anyway-clock-aes70)"
+face on | grep -q 'nothing changed' || bad "P a second run says that nothing changed"
+same "P a second run restarts nothing" "$(systemctl show -p MainPID --value anyway-clock-aes70)" "$pid"
 ask() { timeout 10 /bin-src/examples/ask 127.0.0.1:65000 "$@" 2>&1; }
 field() { ask | tr ' ' '\n' | sed -n "s/^$1=//p"; }
 is_field() { [ "$(field "$1")" = "$2" ]; }
 expect "P a controller reads the class ptp4l announces" 10 is_field class 6
-same "P it leads" "$(field role)" 1
+# (Its port listens for a while first, and leads nobody meanwhile.)
+expect "P it leads" 20 is_field role 1
 same "P the role kept is automatic" "$(field kept)" 250
 same "P the priority1 in force is ptp4l's" "$(field priority1)" "$(priority1)"
 pid="$(systemctl show -p MainPID --value anyway-clock-aes70)"
@@ -171,7 +176,8 @@ expect "P the role is taken again by a ptp4l started anew" 30 is_priority1 1
 healthy P
 ask auto >/dev/null
 expect "P unpinned: 128 again" 10 is_priority1 128
-systemctl stop anyway-clock-aes70 anyway-clock-role.socket
+face off >/dev/null || bad "P the provisioning step takes it away"
+same "P taken away" "$(systemctl is-active anyway-clock-aes70 anyway-clock-role.socket | sort -u) $(ls /etc/systemd/system | grep -c 'aes70.service$\|clock-role')" "inactive 0"
 sleep 2
 same "P without the face the clock is as it was" "$(class) $(priority1)" "6 128"
 

@@ -74,6 +74,7 @@ face=$!
 computer "$ANYWAY_ROUTE" run --interface 169.254.7.2 --domain 110 --no-speakers --no-version-check --name Console \
     --patch "$work/route/patch.toml" --page "$ANYWAY_ROUTE_PAGE" >"$work/route.log" 2>&1 &
 
+[ -z "${SHOW_LOGS:-}" ] || { sleep 5; grep -E "VmRSS|Threads" "/proc/$face/status"; }
 rc=0
 computer env FACE_PID="$face" ROLE_FILE="$work/state/role" \
     timeout 120 node "$top/scripts/test-aes70-route.mjs" "$ANYWAY_ROUTE_PAGE" ws://169.254.7.2:8080/ || rc=$?
