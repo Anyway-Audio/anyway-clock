@@ -227,8 +227,23 @@ ntp_set() {
             *) limited "$chronyc" selectopts GNSS +noselect >/dev/null 2>&1 ||
                 { [ "$known" -eq 0 ] && say "chrony did not take noselect for the card (is chronyd running?)"; } ;;
         esac
+        ntp_leave
     fi
     return 0
+}
+
+# noselect alone does not end stratum 1: chronyd keeps the card as its
+# reference until an NTP source brings a new sample (up to 1024 s), and
+# for good when none answers. So when it still names the card, the
+# measurements are dropped (`reset sources`: not synchronised, clients are
+# told so) and the NTP servers asked at once.
+ntp_leave() {
+    case "$(limited "$chronyc" -c -n tracking 2>/dev/null)" in
+        474E5353,*)
+            limited "$chronyc" -m 'reset sources' 'burst 4/8' >/dev/null 2>&1 ||
+                say "chrony did not leave the card (reset sources)"
+            ;;
+    esac
 }
 
 # What chrony may have now: the card only when serve asks for it and

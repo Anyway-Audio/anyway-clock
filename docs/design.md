@@ -38,15 +38,48 @@ Rust servo sit on the same library.
   0xFE, variance 0xFFFF), never guessed. Locked accuracy is the lock
   limit plus the receiver's stated error: the limit alone bounds the card
   against the pulse, not against UTC. A lock needs a ts2phc sample at most
-  3 s old, and a fix when gpsd has the receiver. `status` fails when the
+  3 s old, and a fix when gpsd has the receiver (when it is lost and when
+  it is back: the next rule). `status` fails when the
   clock announces better than it can show, and does not judge when it
   cannot read ts2phc's journal.
+- **Losing the lock and getting it back** (`lock.rs`), one rule for the PTP
+  class and NTP's stratum. A break is more than 3 s without a sample, a
+  sample out of the lock limit or with the servo unlocked, a receiver
+  without a fix, or a sanity alarm; every one starts the times below
+  anew (a clock that has stood its 60 s stays settled until it falls to
+  187). A clock whose lock has stood for 60 s with no
+  break and then loses it is in holdover (class 7) as long as it
+  can show that it is within the specification below, else out of it
+  (187). It keeps what it fell to until the lock has stood for 120 s
+  without a break; only then does it say class 6, and chrony gets the
+  card back. Saying 7 or 187 while GNSS steers the card again claims less
+  than could be shown, never more, and a receiver that comes and goes does
+  not make the class, the accuracy (that of the worst moment since the
+  loss) and the stratum come and go. Why: on the first TimeHAT up to 40 %
+  of a minute's seconds were missing in gaps of up to 6 s, and the class
+  went between 6 and 187 forty times in 14 minutes (the recording is a
+  test). A first lock is said at once. Breaks in ts2phc's samples are read
+  from its journal, so they count at any `--interval`. `serve` keeps the
+  rule's memory in `/run/anyway-clock/lock-state`, for `status` and for a
+  `serve` restarted during a loss. A doubt that only means that no check
+  could run (`gnss.require_sanity_check`; chrony has no NTP sources for some
+  seconds after its measurements were dropped) announces 187 while it
+  lasts and starts the 120 s anew, but the clock stays settled and goes
+  back to class 7 after it.
+  What may show holdover with no stated drift: for 10 s at most, the
+  drift the servo itself measured in the minute before: how far its last
+  correction is from the mean one (a card left alone keeps the last
+  correction), plus one standard deviation. In the recording that budget
+  covers the offset found after every gap. A fresh sample that
+  shows the servo unlocked or the offset beyond 521 ns ends holdover at
+  once, whatever the budget says.
 - **Holdover within a specification it can show.** Class 7 lasts while the
   drift budget (the lock limit plus `oscillator.holdover_drift_ppb` times
   the time since the lock) stays within ±5 % of a 96 kHz word-clock
   period, about 521 ns (AES67-2023 A.2.2, the note under Table A.2; the
   word-clock basis is AES11-2020 5.3.1.1), and at most `gnss.holdover_s`.
-  With no stated drift there is no budget, so no 7. Out of it, after a
+  With no stated drift only the measured one above gives a budget, for
+  10 s at most. Out of it, after a
   lock: 187, degradation alternative B (IEEE 1588-2019 Table 4; the
   IEEE 1588-2008 7.6.2.4 default), or with `gnss.degraded_class = "aes67"`
   AES67 Table A.2's 150 (stated `oscillator.tolerance_ppm` within ±1 ppm,
@@ -61,6 +94,16 @@ Rust servo sit on the same library.
   was locked to (the GNSS pulse), not against UTC: the receiver's own
   error is not in it (AES67's holdover specification is about drift from
   the lock), and is added only to clockAccuracy.
+- **Seconds lost are said.** ts2phc drops a pulse it cannot match to the
+  receiver's time message, without a word. `status` counts the seconds of
+  the last minute it used, and warns with the remedy when more than 2 are
+  missing (`gnss seconds`); the metrics carry the figure.
+  `ts2phc.pulsewidth` (`gnss.pulse_width_ns`) decides how late the message
+  may come: half of it (measured: with 100 ms, messages 46 to 57 ms after
+  the pulse lost 11 to 40 % of the seconds, with 500 ms none). The
+  default is 500 ms, for the patched igc, which stamps rising edges only.
+  The stock igc stamps both, and ts2phc tells them apart by this figure
+  alone (ts2phc(8)): it must then be the receiver's real pulse width.
 - **GNSS sanity** (`sanity.rs`, SMPTE ER 1009 5.3). Three signs that the
   GNSS time may be spoofed or jammed: the fix more than
   `gnss.position_limit_m` from the surveyed position (`[gnss.survey]`,
@@ -146,7 +189,11 @@ Rust servo sit on the same library.
   serving on the timehat profile, the card's refclock is therefore
   rendered `noselect`, and it is lifted (`chronyc selectopts GNSS
   -noselect`) only while the state is `locked` (class 6), and put back
-  at once otherwise. In holdover (class 7, honest for PTP) and while
+  at once otherwise. chronyd given `noselect` would keep the card as its
+  reference until an NTP source brought a new sample (up to 1024 s), and
+  for good with none reachable, so the script also has it drop its
+  measurements (`reset sources`: clients are told "not synchronised") and
+  ask the NTP servers at once (`burst`). In holdover (class 7, honest for PTP) and while
   doubted, NTP clients therefore get one more than the stratum of
   chrony's upstream NTP sources, never 1. chronyd takes `selectopts`
   from root or its own user only, and `serve` is neither: it writes the
@@ -245,7 +292,7 @@ Rust servo sit on the same library.
   for the GET, 3 s for the SET) and ptp4l's stop time (5 s at most,
   `TimeoutStopSec`): about 58 s at worst. The check lowers ptp4l before
   it asks chronyd, so a chronyd that hangs adds nothing to the class's
-  bound; it adds up to 6 s (two commands, 3 s each) to NTP's. These
+  bound; it adds up to 12 s (four commands, 3 s each) to NTP's. These
   bounds are for a `serve` that is gone. A lost pulse is seen by a
   running `serve` on its next pass: within `--interval`, so up to 60 s
   at `--interval 60` (plus the 3 s a sample may be old).

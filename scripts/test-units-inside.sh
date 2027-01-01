@@ -9,7 +9,8 @@
 #   ptp4l   the real one, software timestamps on loopback, domain 110
 #   ts2phc  a script that logs a locked sample a second while
 #           /run/fake-pulse exists, under the real unit's confinement
-#   chronyd the real one with no control of the clock (-x) and a card
+#   chronyd the real one with no control of the clock (-x; its drop-in is
+#           there before init, from test-units.sh) and a card
 #           that needs no hardware (refclock SHM, refid GNSS, noselect)
 # /src is the repo, /bin-src/anyway-clock and /bin-src/anyway-ntpd the
 # programs.
@@ -47,6 +48,8 @@ expect() {
     fi
 }
 healthy() { expect "$1: class 6 again" 30 is_class 6; }
+# After a loss class 6 waits for two minutes without a gap (lock.rs).
+back() { expect "$1: class 6 again, once back for two minutes" 150 is_class 6; }
 
 # --- install, as provision/06-ptp-services.sh does.
 install -d /etc/anyway-clock
@@ -89,7 +92,6 @@ printf 'refclock SHM 0 refid GNSS noselect\ncmdport 0\n' > /etc/chrony/chrony.co
 dropin_gate='[Service]\nExecStopPost=\nExecStopPost=-+/usr/bin/chronyc selectopts GNSS +noselect\nExecStopPost=-+/usr/local/sbin/anyway-clock-failsafe stop\n'
 install -d /etc/systemd/system/anyway-clock.service.d
 printf '%b' "$dropin_gate" > /etc/systemd/system/anyway-clock.service.d/20-ntp-gate.conf
-dropin chrony.service '[Unit]\nConditionCapability=\n[Service]\nExecStart=\nExecStart=!/usr/sbin/chronyd -x\n'
 systemctl daemon-reload
 systemctl restart chrony || bad "chronyd starts"
 systemctl enable --now anyway-clock-failsafe.timer anyway-clock-ntp-gate.path anyway-ts2phc anyway-ptp4l anyway-clock >/dev/null 2>&1 ||
@@ -151,7 +153,10 @@ not6() { [ -n "$(class)" ] && [ "$(class)" != 6 ]; }
 expect "E pulse lost: class 6 is left" 8 not6
 expect "E pulse lost: the card is noselect" 3 is_card "N----"
 touch /run/fake-pulse
-healthy E
+sleep 20
+same "E the pulse is back: not class 6 at once" "$(class)" 187
+same "E the pulse is back: the card is still noselect" "$(card)" "N----"
+back E
 expect "E chrony has the card again" 15 is_card "-----"
 
 # --- F. a ptp4l that does not answer, and `systemctl stop anyway-clock`:
@@ -311,6 +316,18 @@ ntpd_expect() {
 # The others go first: ptp4l runs with -S here and so counts as one that
 # steers the system clock.
 systemctl stop anyway-clock-failsafe.timer anyway-clock anyway-clock-failsafe anyway-ts2phc anyway-ptp4l chrony
+# A unit that is stopped is not a program that has ended: see
+# test-units.sh. One chronyd that steers would be found below, and rightly.
+same "O every chronyd was without control of the clock" \
+    "$(journalctl -b -q --no-pager -o cat -t chronyd | grep -c 'Disabled control of system clock')" \
+    "$(journalctl -b -q --no-pager -o cat -t chronyd | grep -c 'version .* starting')"
+if pgrep -x chronyd >/dev/null; then
+    bad "O chronyd is there after its unit was stopped:"
+    for p in $(pgrep -x chronyd); do
+        echo "     | $p, since $(ps -o lstart= -p "$p"), AppArmor '$(cat "/proc/$p/attr/current" 2>/dev/null)', $(cat "/proc/$p/cgroup"): $(tr '\0' ' ' < "/proc/$p/cmdline")"
+    done
+    journalctl -b -q --no-pager -o cat -n 12 -u chrony | sed 's/^/     | /'
+else ok "O chronyd ended with its unit"; fi
 printf 'listen = ["127.0.0.1:123"]\nallow = ["127.0.0.0/8"]\n' > /etc/anyway-ntpd/ntpd.toml
 systemctl daemon-reload
 systemctl start anyway-ntpd

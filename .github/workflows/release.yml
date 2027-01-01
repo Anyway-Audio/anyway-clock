@@ -1,0 +1,290 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+
+# The files of a release (docs/RELEASING.md).
+#
+# On a pushed tag `v<version>` it checks the tag against
+# `[workspace.package] version`, builds `anyway-clock` for arm64 and x86-64
+# Linux, each on a native runner, packs each with the units, the provisioning
+# scripts, the examples, the docs and the licence notices, writes SHA256SUMS,
+# unpacks and runs each archive on a machine of its kind, and creates the tag's
+# GitHub release (a pre-release when the version has a pre-release part) or adds
+# the files to the release if it already exists. It does not publish to
+# crates.io and does not tag (the tag is signed by hand).
+#
+# By hand (workflow_dispatch), on any branch, and on a pull request that changes
+# the release machinery, it is a dry run: the same builds and SHA256SUMS, kept
+# as the run's artifacts, and no release.
+#
+# The token: no job has more than `contents: read`, but the `release` job, on a
+# tag push only: it writes the release and its files, and makes the build
+# provenance attestation of every release file and of SHA256SUMS (GitHub
+# artifact attestations: `id-token` and `attestations`), from the very files it
+# then uploads. docs/verifying-downloads.md says how a download is checked
+# against it. No secret is read.
+#
+# What a release is built with is pinned: the Rust toolchain, the runners by
+# image version, the actions by commit. Each archive's SHA-256 and SHA256SUMS's
+# own pass from job to job as job outputs, beside the files, and a file that does
+# not have its SHA-256 is refused. No build cache: a release is built from nothing.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  # workflow_dispatch works only once the file is on the default branch.
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/pack-release.sh
+      - scripts/third-party-notices.py
+
+# Nothing by default: each job names what it needs.
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Moved by a pull request, whose dry run builds with it.
+  RUST_TOOLCHAIN: "1.100.1"
+
+jobs:
+  version:
+    name: Version and tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # the checkout
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Read the version; on a tag, check the tag against it
+        id: v
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::workspace version '$version' is not a SemVer version"
+            exit 1
+          fi
+          grep -q -E "^## ${version//./\\.}( |\$)" CHANGELOG.md || { echo "::error::CHANGELOG.md has no section $version"; exit 1; }
+          if [ "$EVENT" = push ]; then
+            if [ "$REF_TYPE" != tag ] || [ "$REF_NAME" != "v$version" ]; then
+              echo "::error::tag '$REF_NAME' is not v$version, the workspace's version in Cargo.toml"
+              exit 1
+            fi
+          fi
+          if [[ "$version" == *-* ]]; then prerelease=true; else prerelease=false; fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >>"$GITHUB_OUTPUT"
+          echo "version $version, pre-release $prerelease, event $EVENT"
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: version
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read # the checkout
+    # Each archive's SHA-256, one output per target (each leg of the matrix sets its own).
+    outputs:
+      sha256_x86_64_unknown_linux_gnu: ${{ steps.pack.outputs.sha256_x86_64_unknown_linux_gnu }}
+      sha256_aarch64_unknown_linux_gnu: ${{ steps.pack.outputs.sha256_aarch64_unknown_linux_gnu }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu 22.04 (glibc 2.35), so the program also runs on Debian 12
+          # and 13 and Raspberry Pi OS.
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ matrix.target }}
+      - name: Build
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustc -Vv
+          cargo build --release --locked -p anyway-clock-cli --target "$TARGET"
+      - name: Pack
+        id: pack
+        run: |
+          set -euo pipefail
+          scripts/pack-release.sh "$VERSION" "$TARGET" "target/$TARGET/release/anyway-clock" dist
+          cd dist
+          ls -l
+          sum=$(sha256sum "anyway-clock-$VERSION-$TARGET.tar.gz")
+          echo "sha256_${TARGET//-/_}=${sum%% *}" >>"$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: anyway-clock-${{ matrix.target }}
+          path: dist/anyway-clock-${{ needs.version.outputs.version }}-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  checksums:
+    name: SHA256SUMS
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      sha256sums: ${{ steps.sums.outputs.sha256 }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: anyway-clock-*
+          path: dist
+          merge-multiple: true
+      - name: Write and check SHA256SUMS
+        id: sums
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          SUM_x86_64_unknown_linux_gnu: ${{ needs.build.outputs.sha256_x86_64_unknown_linux_gnu }}
+          SUM_aarch64_unknown_linux_gnu: ${{ needs.build.outputs.sha256_aarch64_unknown_linux_gnu }}
+        run: |
+          set -euo pipefail
+          cd dist
+          n=0
+          for target in aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu; do
+            f="anyway-clock-$VERSION-$target.tar.gz"
+            [ -f "$f" ] || { echo "::error::missing $f"; exit 1; }
+            # The file fetched here is the one its build job packed: the SHA-256 came as the
+            # job's output, not with the file.
+            var="SUM_${target//-/_}"
+            want=${!var}
+            [ "${#want}" = 64 ] || { echo "::error::the build of $target gave no SHA-256"; exit 1; }
+            echo "$want  $f" | sha256sum -c
+            n=$((n + 1))
+          done
+          [ "$(find . -type f | wc -l)" = "$n" ] || { echo "::error::a file no build job is known to have made:"; ls -l; exit 1; }
+          LC_ALL=C sha256sum anyway-clock-* | LC_ALL=C sort -k2 >SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+          sum=$(sha256sum SHA256SUMS)
+          echo "sha256=${sum%% *}" >>"$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ needs.version.outputs.version }}
+          path: dist/
+          if-no-files-found: error
+
+  # Each archive as somebody who downloaded it has it: checked by the line
+  # docs/installing.md gives, unpacked, and its program run.
+  try:
+    name: The archive on ${{ matrix.os }}
+    needs: [version, checksums]
+    runs-on: ${{ matrix.os }}
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-22.04-arm]
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-${{ needs.version.outputs.version }}
+          path: dl
+      - name: Check, unpack, render the configs
+        run: |
+          set -euo pipefail
+          cd dl
+          name="anyway-clock-$VERSION-$(uname -m)-unknown-linux-gnu"
+          sha256sum -c --ignore-missing SHA256SUMS
+          tar -xzf "$name.tar.gz"
+          cd "$name"
+          out=$(./anyway-clock version)
+          [ "$out" = "anyway-clock $VERSION" ] || { echo "::error::it says '$out'"; exit 1; }
+          for f in provision/provision.sh contrib/failsafe/anyway-clock-failsafe monitor/anyway-clock-record; do
+            [ -x "$f" ] || { echo "::error::$f cannot be run"; exit 1; }
+          done
+          for example in examples/*.toml; do
+            ./anyway-clock config --config "$example" --out "$RUNNER_TEMP/$(basename "$example" .toml)"
+          done
+          ls "$RUNNER_TEMP/timehat" "$RUNNER_TEMP/plain-pi"
+          test -s THIRD-PARTY-NOTICES.txt
+
+  release:
+    name: GitHub release
+    needs: [version, checksums, try]
+    if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release and upload its files
+      id-token: write # this run's identity, for the attestation's signing certificate (Sigstore)
+      attestations: write # keep the attestation with this repository
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-${{ needs.version.outputs.version }}
+          path: dist
+      - name: The release's files, and only they
+        env:
+          SHA256SUMS_SHA256: ${{ needs.checksums.outputs.sha256sums }}
+        run: |
+          set -euo pipefail
+          cd dist
+          [ "${#SHA256SUMS_SHA256}" = 64 ] || { echo "::error::the checksums job gave no SHA-256"; exit 1; }
+          echo "$SHA256SUMS_SHA256  SHA256SUMS" | sha256sum -c
+          sha256sum -c SHA256SUMS
+          # Nothing is attested or released that SHA256SUMS does not list.
+          for f in *; do
+            [ "$f" = SHA256SUMS ] || grep -q -F -x -- "$(sha256sum -- "$f")" SHA256SUMS || { echo "::error::$f is not in SHA256SUMS"; exit 1; }
+          done
+      # Build provenance (GitHub artifact attestations, SLSA provenance v1, signed
+      # through Sigstore with this run's identity), made from the very files uploaded
+      # below: a file put into the release any other way has none.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/anyway-clock-*
+            dist/SHA256SUMS
+      - name: Create the release, or add the files to it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.version.outputs.version }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          cd dist
+          files=(anyway-clock-* SHA256SUMS)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # Made by hand first: add the files, never replace one already there.
+            gh release upload "$TAG" "${files[@]}"
+          else
+            notes=$(mktemp)
+            cat >"$notes" <<EOF
+          Anyway Clock $VERSION. What changed: [CHANGELOG.md](https://github.com/$GH_REPO/blob/$TAG/CHANGELOG.md).
+
+          For arm64 (a Raspberry Pi, 64-bit) and x86-64 Linux, glibc 2.35 or later. Install and upgrade: [docs/installing.md](https://github.com/$GH_REPO/blob/$TAG/docs/installing.md).
+
+          Check a download: \`sha256sum -c --ignore-missing SHA256SUMS\` shows that it is whole. That this repository's release workflow built it, at this tag (GitHub CLI): \`gh attestation verify <file> --repo $GH_REPO --signer-workflow $GH_REPO/.github/workflows/release.yml --source-ref refs/tags/$TAG --deny-self-hosted-runners\` ([what that proves](https://github.com/$GH_REPO/blob/$TAG/docs/verifying-downloads.md)).
+          EOF
+            args=(--verify-tag --title "$VERSION" --notes-file "$notes")
+            [ "$PRERELEASE" = true ] && args+=(--prerelease)
+            gh release create "$TAG" "${args[@]}" "${files[@]}"
+          fi

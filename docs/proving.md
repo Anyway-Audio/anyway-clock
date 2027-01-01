@@ -30,10 +30,18 @@ class 248.
    (`gnss.baud`). With glibc 2.42 or later ts2phc cannot set a serial
    port's speed (the TimeHAT project's NixOS notes; Debian 13 has 2.41).
 5. `sudo anyway-clock status`: `Honest    locked to GNSS`.
-6. The receiver's pulse width equals `gnss.pulse_width_ns` in clock.toml.
-   The stock igc stamps both edges and ts2phc keeps the one the width says
-   is leading: a wrong width shows as offsets near half a second, or
-   flapping. The TimeHAT's patched igc passes the rising edge only.
+6. `status` says `PASS  gnss seconds  ts2phc used 60 of the last 60
+   seconds` (59 now and then is the moment of counting). Fewer: ts2phc
+   drops a pulse, without a word, when the receiver's time message comes
+   later than half of `gnss.pulse_width_ns` after it.
+   - Patched igc (rising edges only): 500000000, the default. The
+     receiver's real pulse width does not matter.
+   - Stock igc (both edges, UNVERIFIED here): the setting must be the
+     receiver's real pulse width, or the falling edge can be taken for a
+     second, which shows as offsets of the pulse's width or flapping. A
+     100 ms pulse then leaves the message 50 ms. For more, make the
+     receiver's pulse longer (u-blox: `CFG-TP-LEN_TP1`), and the setting
+     with it, or raise the receiver's speed (`gnss.baud`, both ends).
 
 Pass: locked for 30 minutes, no `s0`/`s1` after the first minute.
 
@@ -73,7 +81,7 @@ Leave it untouched for 24 hours. The recorder logs one line every 10 s:
 sudo journalctl -t anyway-clock-record --since -24h --no-pager -o cat > /tmp/record.txt
 wc -l < /tmp/record.txt                         # about 8640
 grep -vc '^rc=0 ' /tmp/record.txt               # lines that were not a pass
-grep -c 'port master, leading' /tmp/record.txt  # every line
+grep -c 'port leader, leading' /tmp/record.txt  # every line
 systemctl show -p NRestarts anyway-ts2phc anyway-ptp4l anyway-clock
 ```
 
@@ -83,15 +91,16 @@ warm-up; no service restarts.
 
 Also pull the antenna lead once, for 30 s, early in the run: the honest
 state goes locked, then holdover (class 7, while the drift budget is
-within 521 ns and `gnss.holdover_s`; not at all when no holdover drift is
-stated), then 187, then locked again after the relock.
+within 521 ns and `gnss.holdover_s`; for at most 10 s when no holdover
+drift is stated), then 187, then locked again once the lock has stood for
+two minutes. NTP's stratum 1 ends and returns with class 6.
 
 ## Step 4: a follower measures offset and jitter
 
 One machine on the LAN follows the clock **on the proving domain**: a Linux
 machine with a hardware-timestamping card running linuxptp as a client,
 with the same domain, UDPv4, E2E and the same message rates as clock.toml's
-`timing`. Record at least an hour of its offset from the master and path
+`timing`. Record at least an hour of its offset from the leader and path
 delay, and the switch path between them (a switch that is not PTP-aware
 adds jitter).
 
@@ -100,12 +109,12 @@ offset RMS under 1 us and peak under 5 us on a quiet LAN, no multi-second
 excursions. Check what the real followers need: AES67 and ST 2059-2 devices
 are often far more tolerant than this.
 
-## Step 5: the best-master choice against the clocks already there
+## Step 5: the best-clock choice against the clocks already there
 
 Analysis, plus a trial on the proving domain. Nothing here touches the
 production domain.
 
-**What the best-master choice compares** (IEEE 1588-2019 9.3.4, Figure 34),
+**What the best-clock choice compares** (IEEE 1588-2019 9.3.4, Figure 34),
 lower wins, in order: priority1, clockClass, clockAccuracy,
 offsetScaledLogVariance, priority2, clockIdentity. priority1 comes first.
 
@@ -133,7 +142,7 @@ offsetScaledLogVariance, priority2, clockIdentity. priority1 comes first.
 - If it compares worse, it stays quiet: with `free_running 1` ptp4l follows
   the better clock in the protocol but never steers the card's clock,
   which ts2phc keeps on GNSS. Confirm this on the proving domain with a
-  second, better master (UNVERIFIED until done).
+  second, better leader (UNVERIFIED until done).
 - If it stops altogether, followers time out after `announceReceiptTimeout`
   Announce intervals (3 s with the media timing) and choose the next best
   clock.
@@ -218,6 +227,6 @@ After steps 1 to 6 and the network owner's agreement:
 | 2 Card's clock (N = 100 ns) | | | max / rms |
 | 3 24 h on the proving domain | | | restarts, exceptions |
 | 4 LAN follower | | | offset rms / peak, path delay |
-| 5 Best-master analysis and trial | | | current grandmaster's values, time difference |
+| 5 Best-clock analysis and trial | | | current grandmaster's values, time difference |
 | 6 Network management refused | | | linuxptp version; counter; reply seen in step 3 |
 | Agreement to move | | | who, when |

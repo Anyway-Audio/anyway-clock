@@ -270,6 +270,82 @@ pub fn read_clients(program: &str, timeout: Duration) -> Result<Vec<Client>, Str
     parse_clients(&out).map_err(|e| e.to_string())
 }
 
+/// The leap seconds chronyd's configuration points at, and whether what it
+/// points at is there. Without leap seconds chronyd cannot correct a TAI
+/// clock such as the card's (`refclock ... tai`): it logs "failed leap
+/// second check, ignoring" and takes no samples from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeapInUse {
+    /// `leapseclist <path>`; `ok` when the file has entries.
+    List {
+        /// The path as written.
+        path: String,
+        /// The file is there and has entries.
+        ok: bool,
+    },
+    /// `leapsectz <zone>`; `ok` when the zone file exists.
+    Zone {
+        /// The zone as written.
+        name: String,
+        /// Its file under the zone database.
+        file: String,
+        /// The zone file is there.
+        ok: bool,
+    },
+    /// Neither directive.
+    Unset,
+}
+
+impl LeapInUse {
+    /// True when chronyd has leap seconds to read.
+    pub fn usable(&self) -> bool {
+        matches!(
+            self,
+            LeapInUse::List { ok: true, .. } | LeapInUse::Zone { ok: true, .. }
+        )
+    }
+
+    /// What is missing, as a path.
+    pub fn missing(&self) -> Option<String> {
+        match self {
+            LeapInUse::List { path, ok: false } => Some(path.clone()),
+            LeapInUse::Zone {
+                file, ok: false, ..
+            } => Some(file.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// Reads chrony.conf's text: the last `leapseclist` or `leapsectz` line
+/// counts. `zoneinfo` is the time zone database's folder.
+pub fn leap_in_use(conf: &str, zoneinfo: &std::path::Path) -> LeapInUse {
+    let mut found = LeapInUse::Unset;
+    for line in conf.lines() {
+        let mut w = line.split_whitespace();
+        match (w.next(), w.next()) {
+            (Some("leapseclist"), Some(path)) => {
+                let ok = std::fs::read_to_string(path)
+                    .is_ok_and(|t| !crate::sm::LeapTable::parse(&t).entries.is_empty());
+                found = LeapInUse::List {
+                    path: path.to_string(),
+                    ok,
+                };
+            }
+            (Some("leapsectz"), Some(name)) => {
+                let file = zoneinfo.join(name);
+                found = LeapInUse::Zone {
+                    name: name.to_string(),
+                    ok: file.is_file(),
+                    file: file.display().to_string(),
+                };
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
 /// Runs `chronyc -c tracking` (any user may).
 pub fn read_tracking(program: &str, timeout: Duration) -> Result<Tracking, String> {
     let args = vec!["-c".to_string(), "-n".to_string(), "tracking".to_string()];
@@ -298,6 +374,45 @@ mod tests {
             env!("CARGO_MANIFEST_DIR")
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn the_leap_directive_chronyd_has_and_whether_it_is_there() {
+        let dir = std::env::temp_dir().join(format!("anyway-leap-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("right")).unwrap();
+        let list = dir.join("leap-seconds.list");
+        std::fs::write(&list, "#@\t4023129600\n3692217600\t37\n").unwrap();
+        let conf = |l: &str| format!("pool a iburst\n# leapsectz nope\n{l}\nmakestep 1 3\n");
+        let l = list.display().to_string();
+        let got = leap_in_use(&conf(&format!("leapseclist {l}")), &dir);
+        assert_eq!(
+            got,
+            LeapInUse::List {
+                path: l.clone(),
+                ok: true
+            }
+        );
+        assert!(got.usable());
+        let got = leap_in_use(&conf("leapseclist /nonexistent/x.list"), &dir);
+        assert!(!got.usable());
+        assert_eq!(got.missing().as_deref(), Some("/nonexistent/x.list"));
+        // A list without entries is no list.
+        std::fs::write(dir.join("empty.list"), "# nothing\n").unwrap();
+        let l2 = dir.join("empty.list").display().to_string();
+        assert!(!leap_in_use(&conf(&format!("leapseclist {l2}")), &dir).usable());
+        let got = leap_in_use(&conf("leapsectz right/UTC"), &dir);
+        assert_eq!(
+            got.missing(),
+            Some(dir.join("right/UTC").display().to_string())
+        );
+        std::fs::write(dir.join("right/UTC"), "TZif").unwrap();
+        assert!(leap_in_use(&conf("leapsectz right/UTC"), &dir).usable());
+        // The last directive counts; none at all is Unset.
+        let both = conf(&format!("leapsectz right/UTC\nleapseclist {l}"));
+        assert!(matches!(leap_in_use(&both, &dir), LeapInUse::List { .. }));
+        assert_eq!(leap_in_use("pool a iburst\n", &dir), LeapInUse::Unset);
+        assert!(!LeapInUse::Unset.usable());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

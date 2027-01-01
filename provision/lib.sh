@@ -203,10 +203,11 @@ ntp_clients_from_clock() {
 }
 
 # The anyway-clock program: ANYWAY_CLOCK_BIN from site.env, else a release
-# build in this repository, else one on PATH.
+# build in this repository, else the one of an unpacked release, else one on
+# PATH.
 anyway_clock_bin() {
     local b
-    for b in "${ANYWAY_CLOCK_BIN:-}" "${REPO_ROOT}/target/release/anyway-clock" "$(command -v anyway-clock 2>/dev/null || true)"; do
+    for b in "${ANYWAY_CLOCK_BIN:-}" "${REPO_ROOT}/target/release/anyway-clock" "${REPO_ROOT}/anyway-clock" "$(command -v anyway-clock 2>/dev/null || true)"; do
         if [ -n "$b" ] && [ -x "$b" ]; then
             printf '%s\n' "$b"
             return 0
@@ -242,6 +243,15 @@ install_if_changed() {
         return 1
     fi
     install -D -m "$mode" "$src" "$dst"
+}
+
+# A fingerprint of the files named (and of the ones that are there): the
+# same text, the same fingerprint. At the first installation none of them
+# exists yet.
+fingerprint_of() {
+    # cat fails on the first one that is not there, and pipefail would end
+    # the script on it: that is no failure here.
+    { cat "$@" 2>/dev/null || true; } | sha256sum
 }
 
 # A marker so provision.sh can say a reboot is needed.

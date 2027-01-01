@@ -7,17 +7,19 @@
 
 use std::fmt::Write;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::time::Duration;
 
 use crate::chrony::{self, Tracking};
 use crate::gpsd;
+use crate::lock::{self, Hold};
 use crate::pin::{self, Action, Lock, Role};
 use crate::pmc::{ClockQuality, Management, Snapshot};
 use crate::quality::{self, Gnss, Honest, State};
 use crate::sanity::{self, Seen, Tracker, Verdict};
 use crate::settings::Settings;
 use crate::sm::LeapTable;
-use crate::ts2phc::{self, Sample};
+use crate::ts2phc::{self, Recent, Sample};
 
 /// What was read, each source on its own.
 #[derive(Debug, Clone)]
@@ -27,6 +29,12 @@ pub struct Readings {
     /// ts2phc's last servo sample (None: none in the window). Not read on
     /// the plain profile.
     pub ts2phc: Option<Result<Option<Sample>, String>>,
+    /// ts2phc's last minutes, from the same read (None: not read, or no
+    /// sample in them).
+    pub ts2phc_recent: Option<Recent>,
+    /// Whether the igc module of the running kernel is the patched one
+    /// (None: not an igc card, or not known; see [`igc_patched`]).
+    pub igc_patched: Option<bool>,
     /// gpsd.
     pub gpsd: Result<gpsd::Report, String>,
     /// chrony.
@@ -34,6 +42,9 @@ pub struct Readings {
     /// chrony's sources (for the GNSS-against-NTP check). Not read on
     /// the plain profile.
     pub chrony_sources: Result<Vec<chrony::Source>, String>,
+    /// The leap seconds chronyd's installed configuration points at (None:
+    /// not read, or no such configuration).
+    pub chrony_leap: Option<chrony::LeapInUse>,
     /// The leap-seconds file, when read ([`read_leaps`]; `serve` keeps
     /// its own copy and re-reads it when it changes).
     pub leaps: Option<Result<LeapTable, String>>,
@@ -56,6 +67,60 @@ pub struct NtpReadings {
     pub serverstats: Result<chrony::ServerStats, String>,
     /// `chronyc clients`.
     pub clients: Result<Vec<chrony::Client>, String>,
+}
+
+/// How long before the leap-seconds file expires `status` starts to say so.
+pub const LEAP_EXPIRY_WARNING: i64 = 60 * 86_400;
+
+/// Why chrony does not use the card's clock although its configuration
+/// says to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CardUnused {
+    /// No leap seconds known: `what` is missing (a path), or chrony.conf
+    /// names no source of them (None).
+    NoLeapSeconds {
+        /// The file chrony.conf points at that is not there.
+        what: Option<String>,
+    },
+    /// The source is configured and chrony has had no sample from it (reach 0).
+    NotReached,
+}
+
+impl std::fmt::Display for CardUnused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CardUnused::NoLeapSeconds { what } => {
+                write!(f, "chrony does not use the card's clock ({}): no leap seconds known", crate::render::GNSS_REFID)?;
+                match what {
+                    Some(w) => write!(f, " ({w} is missing)")?,
+                    None => write!(f, " (chrony.conf has no leapseclist or leapsectz)")?,
+                }
+                write!(f, ". Run `sudo anyway-clock config --out /etc/anyway-clock`, install /etc/anyway-clock/chrony.conf as /etc/chrony/chrony.conf and restart chrony; provisioning does all three.")
+            }
+            CardUnused::NotReached => write!(
+                f,
+                "chrony does not use the card's clock ({}): its source has reach 0. Look at `chronyc sources` and the journal of chrony.",
+                crate::render::GNSS_REFID
+            ),
+        }
+    }
+}
+
+/// Whether chrony, set to use the card's clock, does not (timehat only).
+pub fn card_unused(settings: &Settings, readings: &Readings) -> Option<CardUnused> {
+    settings.gnss.as_ref()?;
+    if let Some(leap) = &readings.chrony_leap {
+        if !leap.usable() {
+            return Some(CardUnused::NoLeapSeconds {
+                what: leap.missing(),
+            });
+        }
+    }
+    let src = readings.chrony_sources.as_ref().ok()?;
+    match chrony::reference(src, crate::render::GNSS_REFID) {
+        Some(g) if g.reach == 0 => Some(CardUnused::NotReached),
+        _ => None,
+    }
 }
 
 /// The window for "recent" NTP clients.
@@ -95,6 +160,10 @@ pub struct Programs {
     pub journalctl: String,
     /// chronyc
     pub chronyc: String,
+    /// chronyd's configuration file.
+    pub chrony_conf: String,
+    /// The time zone database's folder.
+    pub zoneinfo: String,
     /// gpsd's address.
     pub gpsd: SocketAddr,
     /// The time limit of each.
@@ -111,6 +180,8 @@ impl Default for Programs {
         Programs {
             journalctl: "journalctl".into(),
             chronyc: "chronyc".into(),
+            chrony_conf: "/etc/chrony/chrony.conf".into(),
+            zoneinfo: "/usr/share/zoneinfo".into(),
             gpsd: SocketAddr::from(([127, 0, 0, 1], 2947)),
             timeout: Duration::from_secs(3),
             monotonic: ts2phc::uptime,
@@ -118,27 +189,68 @@ impl Default for Programs {
     }
 }
 
+/// Whether the card behind `interface` runs on the TimeHAT project's patched
+/// igc (built with DKMS, under `updates/dkms`), which stamps rising edges
+/// only, or on the stock one, which stamps both. None when the card is not
+/// an igc, or the running kernel's modules cannot be looked at (`serve`'s
+/// unit hides them; `status` sees them). `root` is `/`.
+pub fn igc_patched(root: &Path, interface: &str) -> Option<bool> {
+    let driver = std::fs::read_link(
+        root.join("sys/class/net")
+            .join(interface)
+            .join("device/driver"),
+    )
+    .ok()?;
+    if driver.file_name()? != "igc" {
+        return None;
+    }
+    let release = std::fs::read_to_string(root.join("proc/sys/kernel/osrelease")).ok()?;
+    let modules = root.join("lib/modules").join(release.trim());
+    // It must be there and readable, or its silence says nothing.
+    std::fs::metadata(modules.join("modules.dep")).ok()?;
+    let patched = std::fs::read_dir(modules.join("updates/dkms")).is_ok_and(|d| {
+        d.flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("igc.ko"))
+    });
+    Some(patched)
+}
+
 /// Reads every source.
 pub fn read(settings: &Settings, management: &dyn Management, programs: &Programs) -> Readings {
-    let ts2phc = settings.gnss.as_ref().map(|_| {
+    let journal = settings.gnss.as_ref().map(|_| {
         ts2phc::read_journal(
             &programs.journalctl,
             &settings.linuxptp.ts2phc_unit,
             Duration::from_secs(20),
+            settings.policy.lock_limit_ns,
             programs.timeout,
             programs.monotonic,
         )
     });
     Readings {
         pmc: management.snapshot(),
-        ts2phc,
+        ts2phc_recent: journal
+            .as_ref()
+            .and_then(|j| j.as_ref().ok())
+            .and_then(|j| j.recent),
+        ts2phc: journal.map(|j| j.map(|j| j.sample)),
+        igc_patched: settings
+            .gnss
+            .as_ref()
+            .and_then(|_| igc_patched(Path::new("/"), &settings.interface)),
         gpsd: gpsd::read(programs.gpsd, Duration::from_millis(1500)).map_err(|e| e.to_string()),
         chrony: chrony::read_tracking(&programs.chronyc, programs.timeout),
-        chrony_sources: if settings.sanity.enabled || settings.ntp.serve {
+        chrony_sources: if settings.sanity.enabled || settings.ntp.serve || settings.gnss.is_some()
+        {
             chrony::read_sources(&programs.chronyc, programs.timeout)
         } else {
             Err("not read".into())
         },
+        chrony_leap: settings
+            .gnss
+            .as_ref()
+            .and_then(|_| std::fs::read_to_string(&programs.chrony_conf).ok())
+            .map(|t| chrony::leap_in_use(&t, std::path::Path::new(&programs.zoneinfo))),
         leaps: None,
         leaps_refused: None,
         unix_now: unix_now(),
@@ -198,6 +310,13 @@ pub struct Report {
     pub gnss: Gnss,
     /// The GNSS sanity checks.
     pub sanity: Verdict,
+    /// GNSS is locked now and no sanity alarm holds: the card's clock is
+    /// being steered. The state may still say holdover or degraded, until
+    /// the lock has stood for [`lock::BACK`].
+    pub believed: bool,
+    /// GNSS is locked again after a loss, for this long, and the state does
+    /// not say so yet.
+    pub back: Option<Duration>,
     /// The clock's state.
     pub state: State,
     /// What it should announce.
@@ -237,9 +356,26 @@ impl Report {
     }
 }
 
-/// The oldest a ts2phc sample may be and still show a lock: ts2phc logs
-/// once a second, and nothing when the pulse stops.
-pub const FRESH: Duration = Duration::from_secs(3);
+pub use crate::lock::FRESH;
+
+/// True when gpsd has the receiver and the receiver has no fix: its pulse
+/// may be running free.
+fn no_fix(gpsd: &Result<gpsd::Report, String>) -> bool {
+    matches!(gpsd, Ok(g) if g.devices.unwrap_or(0) > 0 && !g.has_fix())
+}
+
+/// True when a fresh sample shows that the card's clock is not holding: the
+/// servo is not locked, or the offset is out of the holdover specification.
+fn contradicted(ts2phc: &Option<Result<Option<Sample>, String>>) -> bool {
+    matches!(ts2phc, Some(Ok(Some(s)))
+        if u128::from(s.age_ms) <= FRESH.as_millis()
+            && !s.holdover
+            && (!s.locked() || s.offset_ns.unsigned_abs() as f64 > quality::AES67_HOLDOVER_NS))
+}
+
+/// How many seconds of the last minute ts2phc may miss before `status`
+/// warns.
+pub const MISSED_LIMIT: u32 = 2;
 
 /// Judges GNSS from ts2phc's last sample and, when gpsd has the receiver,
 /// its fix: a receiver without a fix may still send a free-running pulse.
@@ -248,7 +384,7 @@ pub fn gnss(
     ts2phc: &Option<Result<Option<Sample>, String>>,
     gpsd: &Result<gpsd::Report, String>,
 ) -> Gnss {
-    let no_fix = matches!(gpsd, Ok(g) if g.devices.unwrap_or(0) > 0 && !g.has_fix());
+    let no_fix = no_fix(gpsd);
     match ts2phc {
         None => Gnss::Absent,
         Some(Err(_)) => Gnss::Unknown,
@@ -287,14 +423,15 @@ pub fn assess(
         readings,
         role,
         since_lock,
-        &mut Tracker::default(),
+        &mut Tracker::with_lock(Hold::once(since_lock)),
         Duration::ZERO,
     )
 }
 
 /// Assesses what was read. `since_lock` is how long ago GNSS was last
 /// believed locked (kept by `anyway-clock serve`); `role` the role kept;
-/// `tracker` the sanity checks' history and `now` the monotonic time of
+/// `tracker` the history (the sanity checks' and the lock's, see
+/// [`crate::lock`]) and `now` the monotonic time of
 /// this pass.
 pub fn assess_with(
     settings: &Settings,
@@ -315,23 +452,46 @@ pub fn assess_with(
     } else {
         Verdict::default()
     };
-    let mut state = quality::state(
-        gnss,
-        since_lock,
-        sanity.doubted(),
+    let doubted = sanity.doubted();
+    let believed = matches!(gnss, Gnss::Locked { .. }) && !doubted;
+    let recent = readings.ts2phc_recent.as_ref();
+    let without_fix = no_fix(&readings.gpsd);
+    // The journal knows the last good sample to the millisecond; what the
+    // caller remembers is as coarse as its passes, or its file.
+    let since_lock = since_lock.map(|d| match recent.and_then(|r| r.last_good) {
+        Some(good) if !doubted && !without_fix => good,
+        _ => d,
+    });
+    let state = tracker.lock.step(
+        &lock::Seen {
+            gnss,
+            now,
+            doubted,
+            unchecked: doubted && sanity.alarms().is_empty(),
+            since_lock,
+            contradicted: contradicted(&readings.ts2phc),
+            no_fix: without_fix,
+            recent,
+        },
         &settings.oscillator,
         &settings.policy,
     );
-    // After a doubt, the lock before it is no ground for holdover: ts2phc
-    // steered the card's clock from the doubted GNSS. Only a fresh
-    // believed lock gives class 7 again.
-    if let State::Holdover(d) = state {
-        if tracker.doubted_since_lock() {
-            state = State::Degraded(d);
-        }
-    }
-    tracker.note_state(state);
-    let honest = quality::honest(state, &settings.oscillator, &settings.policy);
+    // The accuracy is that of the worst moment since class 6 was left.
+    let worst = tracker.lock.worst;
+    let honest = Honest {
+        state,
+        ..quality::honest(
+            match state {
+                State::Holdover(d) => State::Holdover(d.max(worst)),
+                State::Degraded(d) => State::Degraded(d.max(worst)),
+                s => s,
+            },
+            &settings.oscillator,
+            &settings.policy,
+        )
+    };
+    // Locked again, and not said yet.
+    let back = (believed && state != State::Locked).then_some(tracker.lock.stood);
     let mut lock = pin::lock(&readings.pmc, state, settings.policy.lock_limit_ns);
     if settings.gnss.is_some() {
         // A GNSS clock starts at priority1 255 and rises only once the
@@ -470,11 +630,20 @@ pub fn assess_with(
     match gnss {
         Gnss::Absent => {}
         Gnss::Locked { offset_ns } => add(
-            Level::Pass,
+            if back.is_some() {
+                Level::Warn
+            } else {
+                Level::Pass
+            },
             "gnss",
             format!(
-                "locked, ts2phc offset {offset_ns} ns (limit {} ns)",
-                settings.policy.lock_limit_ns
+                "locked, ts2phc offset {offset_ns} ns (limit {} ns){}",
+                settings.policy.lock_limit_ns,
+                back.map_or(String::new(), |b| format!(
+                    "; back for {} s after a loss, class 6 again at {} s without a break",
+                    b.as_secs(),
+                    lock::BACK.as_secs()
+                ))
             ),
         ),
         Gnss::Unlocked => add(
@@ -486,10 +655,7 @@ pub fn assess_with(
                     s.age_ms / 1000
                 ),
                 Some(Ok(Some(s))) if s.holdover => "not locked: ts2phc coasting (holdover)".into(),
-                Some(Ok(Some(s)))
-                    if s.locked()
-                        && matches!(&readings.gpsd, Ok(g) if g.devices.unwrap_or(0) > 0 && !g.has_fix()) =>
-                {
+                Some(Ok(Some(s))) if s.locked() && no_fix(&readings.gpsd) => {
                     format!(
                         "not locked: ts2phc s{} offset {} ns, but the receiver has no fix",
                         s.state, s.offset_ns
@@ -516,6 +682,24 @@ pub fn assess_with(
                 _ => "unknown".into(),
             },
         ),
+    }
+    if let (Some(g), Some(r)) = (&settings.gnss, &readings.ts2phc_recent) {
+        if !matches!(gnss, Gnss::Absent | Gnss::NoPulse | Gnss::Unknown) {
+            let (level, detail) = seconds_judgement(r, g.pulse_width_ns);
+            add(level, "gnss seconds", detail);
+        }
+    }
+    if let (Some(g), Some(false)) = (&settings.gnss, readings.igc_patched) {
+        if !g.pulse_width_stated {
+            add(
+                Level::Warn,
+                "gnss pulse",
+                format!(
+                    "the stock igc stamps both edges of the pulse and gnss.pulse_width_ns is not set: the default ({} ms, for the patched igc) can take the falling edge for a second. Set it to the receiver's real pulse width (NEO-M9N: 100000000)",
+                    g.pulse_width_ns / 1_000_000
+                ),
+            );
+        }
     }
     if !sanity.checks.is_empty() {
         let alarms = sanity.alarms();
@@ -578,6 +762,15 @@ pub fn assess_with(
                 l.expires.unwrap_or(0)
             ),
         ),
+        Some(Ok(l)) if l.expires_within(readings.unix_now, LEAP_EXPIRY_WARNING) => add(
+            Level::Warn,
+            "leap seconds",
+            format!(
+                "the leap-seconds file expires in {} days (Unix {}): update the system's tzdata before then, or a newly announced leap second may be missing",
+                (l.expires.unwrap_or(0) - readings.unix_now).max(0) / 86_400,
+                l.expires.unwrap_or(0)
+            ),
+        ),
         Some(Err(e)) => add(Level::Warn, "leap seconds", e.clone()),
         _ => {
             if let Some(r) = &readings.leaps_refused {
@@ -606,10 +799,9 @@ pub fn assess_with(
     }
 
     // The system clock.
-    match &readings.chrony {
-        Ok(t) if t.synchronised() => add(
+    let (mut level, mut detail) = match &readings.chrony {
+        Ok(t) if t.synchronised() => (
             Level::Pass,
-            "system clock",
             format!(
                 "chrony on {}, stratum {}, offset {} (rms {})",
                 if t.reference.is_empty() {
@@ -622,13 +814,18 @@ pub fn assess_with(
                 seconds_text(t.rms_offset_s)
             ),
         ),
-        Ok(_) => add(
-            Level::Warn,
-            "system clock",
-            "chrony is not synchronised".into(),
-        ),
-        Err(e) => add(Level::Warn, "system clock", format!("chrony: {e}")),
+        Ok(_) => (Level::Warn, "chrony is not synchronised".into()),
+        Err(e) => (Level::Warn, format!("chrony: {e}")),
+    };
+    // On the TimeHAT chrony is set to use the card's clock. Without leap
+    // seconds it cannot (the card runs on TAI) and takes the system clock
+    // from NTP alone, which looks like a pass.
+    if let Some(unused) = card_unused(settings, &readings) {
+        level = Level::Warn;
+        detail.push_str("; ");
+        detail.push_str(&unused.to_string());
     }
+    add(level, "system clock", detail);
 
     // The NTP server: what stratum chrony gives clients, against the lock.
     if settings.ntp.serve {
@@ -644,6 +841,8 @@ pub fn assess_with(
         readings,
         gnss,
         sanity,
+        believed,
+        back,
         state,
         honest,
         role,
@@ -651,6 +850,27 @@ pub fn assess_with(
         action,
         findings: f,
     }
+}
+
+/// How many seconds ts2phc used in the last minute, and what to do when
+/// some are missing: it drops a pulse without a word.
+fn seconds_judgement(r: &Recent, pulse_width_ns: u64) -> (Level, String) {
+    let used = format!("ts2phc used {} of the last {} seconds", r.used, r.of);
+    if r.missed() <= MISSED_LIMIT {
+        return (Level::Pass, used);
+    }
+    let wide = crate::settings::DEFAULT_PULSE_WIDTH_NS;
+    let ms = |ns: u64| ns as f64 / 1e6;
+    let why = if pulse_width_ns < wide {
+        format!(
+            "it drops a pulse when the receiver's time message comes later than half of gnss.pulse_width_ns (now {} ms, so {} ms). With the patched igc set pulse_width_ns = {wide}, run `sudo anyway-clock config --out /etc/anyway-clock` and restart anyway-ts2phc; with the stock igc make the receiver's own pulse longer first (docs/proving.md step 1)",
+            ms(pulse_width_ns),
+            ms(pulse_width_ns / 2)
+        )
+    } else {
+        "pulses or time messages are missing, or ts2phc was restarted in that minute. Look at the antenna, the receiver's speed (gnss.baud) and the journal of anyway-ts2phc".into()
+    };
+    (Level::Warn, format!("{used}: {why}"))
 }
 
 /// The NTP server's level and its first words: chrony answers clients at
@@ -868,6 +1088,9 @@ mod tests {
             gpsd: Ok(gpsd::parse(&fixture("gpsd-no-device.jsonl"))),
             chrony: Ok(chrony::parse_tracking(&fixture("chronyc-tracking-phc.csv")).unwrap()),
             chrony_sources: Ok(chrony::parse_sources(&fixture("chronyc-sources.csv")).unwrap()),
+            chrony_leap: None,
+            ts2phc_recent: None,
+            igc_patched: None,
             leaps: None,
             leaps_refused: None,
             unix_now: 1_798_761_600,
@@ -904,7 +1127,7 @@ mod tests {
         assert_eq!(finding(&r, "role").level, Level::Pass);
         assert_eq!(r.exit_code(), 1);
         let text = summary(&s, &r);
-        assert!(text.contains("PTP       port master, leading\n"), "{text}");
+        assert!(text.contains("PTP       port leader, leading\n"), "{text}");
         assert!(
             text.contains("Honest    locked to GNSS: class 6, accuracy 0x21, variance 0xFFFF\n"),
             "{text}"
@@ -1106,12 +1329,192 @@ mod tests {
         assert!(!r.sanity.doubted(), "{:?}", r.sanity);
         assert_eq!(r.state, State::Degraded(at(20)));
         assert_eq!(r.honest.quality.class, 187);
-        // A fresh believed lock, then lost: holdover again.
-        let r = assess_with(&s, good, Role::Auto, None, &mut t, at(62));
+        // A believed lock for two minutes, then lost: holdover again.
+        let since = Some(at(0));
+        let r = assess_with(&s, good.clone(), Role::Auto, since, &mut t, at(62));
+        assert_eq!(r.state, State::Degraded(at(0)));
+        let r = assess_with(&s, good, Role::Auto, since, &mut t, at(180));
         assert_eq!(r.state, State::Locked);
-        let r = assess_with(&s, lost, Role::Auto, Some(at(20)), &mut t, at(82));
+        let r = assess_with(&s, lost, Role::Auto, Some(at(20)), &mut t, at(200));
         assert_eq!(r.state, State::Holdover(at(20)));
         assert_eq!(r.honest.quality.class, 7);
+    }
+
+    /// What ts2phc's journal shows at `now`.
+    fn at_second(rd: &Readings, text: &str, now: f64) -> Readings {
+        Readings {
+            ts2phc: Some(ts2phc::from_journal(text, now, Duration::from_secs(20))),
+            ts2phc_recent: Recent::from_journal(text, now, 100),
+            ..rd.clone()
+        }
+    }
+
+    #[test]
+    fn the_stock_igc_needs_the_pulse_width_stated() {
+        let mut rd = readings("pmc-leading.txt", "ts2phc-journal.txt");
+        let stated = Settings::parse(
+            "profile = \"timehat\"\ninterface = \"eth1\"\n[gnss]\npulse_width_ns = 500000000\n",
+        )
+        .unwrap();
+        let pulse = |s: &Settings, rd: &Readings| {
+            assess(s, rd.clone(), Role::Auto, None)
+                .findings
+                .into_iter()
+                .find(|f| f.what == "gnss pulse")
+        };
+        for (igc, warned) in [(None, false), (Some(true), false), (Some(false), true)] {
+            rd.igc_patched = igc;
+            let f = pulse(&settings("timehat"), &rd);
+            assert_eq!(f.is_some(), warned, "{igc:?}");
+            if let Some(f) = f {
+                assert_eq!(f.level, Level::Warn);
+                assert!(f.detail.contains("falling edge"), "{}", f.detail);
+            }
+            assert_eq!(pulse(&stated, &rd), None);
+        }
+    }
+
+    #[test]
+    fn the_patched_igc_is_told_from_the_stock_one() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("anyway-clock-igc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |path: &str| {
+            let p = root.join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "6.0-test\n").unwrap();
+        };
+        for (interface, driver) in [("eth1", "igc"), ("eth0", "macb")] {
+            let dir = root.join("sys/class/net").join(interface).join("device");
+            std::fs::create_dir_all(&dir).unwrap();
+            symlink(format!("../../bus/drivers/{driver}"), dir.join("driver")).unwrap();
+        }
+        write("proc/sys/kernel/osrelease");
+        // The modules hidden or not there: not known.
+        assert_eq!(igc_patched(&root, "eth1"), None);
+        write("lib/modules/6.0-test/modules.dep");
+        assert_eq!(igc_patched(&root, "eth1"), Some(false));
+        write("lib/modules/6.0-test/updates/dkms/igc.ko.xz");
+        assert_eq!(igc_patched(&root, "eth1"), Some(true));
+        assert_eq!(igc_patched(&root, "eth0"), None);
+        assert_eq!(igc_patched(&root, "eth9"), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_minute_with_seconds_missing_is_not_a_pass() {
+        let text = fixture("ts2phc-journal-late-rmc.txt");
+        let base = readings("pmc-leading.txt", "ts2phc-journal.txt");
+        let with = |extra: &str| {
+            Settings::parse(&format!(
+                "profile = \"timehat\"\ninterface = \"eth1\"\ndomain = 110\n[gnss]\nreceiver_accuracy_ns = 0\n{extra}"
+            ))
+            .unwrap()
+        };
+        let look = |s: &Settings, now: f64| {
+            let r = assess(s, at_second(&base, &text, now), Role::Auto, None);
+            finding(&r, "gnss seconds").clone()
+        };
+        let f = look(&with(""), 1120.0);
+        assert_eq!(
+            (f.level, f.detail.as_str()),
+            (Level::Pass, "ts2phc used 60 of the last 60 seconds")
+        );
+        // The setting it ran with: named, with the remedy.
+        let f = look(&with("pulse_width_ns = 100000000\n"), 1180.0);
+        assert_eq!(f.level, Level::Warn);
+        for want in [
+            "ts2phc used 38 of the last 60 seconds",
+            "now 100 ms, so 50 ms",
+            "pulse_width_ns = 500000000",
+            "restart anyway-ts2phc",
+        ] {
+            assert!(f.detail.contains(want), "{want}: {}", f.detail);
+        }
+        // Wide enough already: something else is wrong.
+        let f = look(&with(""), 1180.0);
+        assert_eq!(f.level, Level::Warn);
+        assert!(f.detail.contains("antenna"), "{}", f.detail);
+        assert!(!f.detail.contains("pulse_width_ns ="), "{}", f.detail);
+    }
+
+    #[test]
+    fn back_but_not_yet_said_is_a_warning_with_the_accuracy_of_the_worst_moment() {
+        let s = Settings::parse(
+            "profile = \"timehat\"\ninterface = \"eth1\"\ndomain = 110\n[oscillator]\nholdover_drift_ppb = 10.0\n[gnss]\nreceiver_accuracy_ns = 0\n",
+        )
+        .unwrap();
+        let mut rd = readings("pmc-leading.txt", "ts2phc-journal.txt");
+        rd.ts2phc_recent = Some(Recent {
+            used: 60,
+            of: 60,
+            unbroken: Duration::from_secs(70),
+            ..Recent::default()
+        });
+        // 30 s without a pulse: 400 ns at the worst.
+        let mut t = Tracker::with_lock(Hold::decode("holdover 1 30000 -").unwrap());
+        let r = assess_with(
+            &s,
+            rd,
+            Role::Auto,
+            Some(Duration::from_secs(1)),
+            &mut t,
+            Duration::ZERO,
+        );
+        assert!(r.believed);
+        assert_eq!(r.back, Some(Duration::from_secs(70)));
+        assert_eq!(r.state, State::Holdover(Duration::from_secs(1)));
+        assert_eq!(
+            (r.honest.quality.class, r.honest.quality.accuracy),
+            (7, 0x23)
+        );
+        let f = finding(&r, "gnss");
+        assert_eq!(f.level, Level::Warn);
+        assert!(
+            f.detail
+                .ends_with("back for 70 s after a loss, class 6 again at 120 s without a break"),
+            "{}",
+            f.detail
+        );
+        assert_eq!(finding(&r, "gnss seconds").level, Level::Pass);
+    }
+
+    #[test]
+    fn seconds_missing_for_minutes_do_not_flap_the_class() {
+        // The real board: from 1120 s on up to 40 % of the seconds of a
+        // minute are missing, in gaps of up to 6 s; the last gap over 3 s
+        // ends at 1448 s. No holdover drift is stated.
+        let s = settings("timehat");
+        let text = fixture("ts2phc-journal-late-rmc.txt");
+        let base = readings("pmc-leading.txt", "ts2phc-journal.txt");
+        let mut t = Tracker::default();
+        let mut last_lock: Option<f64> = None;
+        let mut changes = Vec::new();
+        for second in 1001..1820 {
+            let now = f64::from(second);
+            let rd = at_second(&base, &text, now);
+            let since = last_lock.map(|l| Duration::from_secs_f64(now - l));
+            // `status` at the same moment, from serve's files (the time of
+            // the last lock is up to 10 s old there).
+            let mut seen_by_status = Tracker::with_lock(Hold::decode(&t.lock.encode()).unwrap());
+            let at = Duration::from_secs_f64(now);
+            let r = assess_with(&s, rd.clone(), Role::Auto, since, &mut t, at);
+            let stale = since.map(|d| d + Duration::from_secs(9));
+            let one = assess_with(&s, rd, Role::Auto, stale, &mut seen_by_status, at);
+            assert_eq!(one.honest, r.honest, "at {now}");
+            if r.believed {
+                last_lock = Some(now);
+            }
+            let class = r.honest.quality.class;
+            if changes.last().map(|(_, c)| *c) != Some(class) {
+                changes.push((second, class));
+            }
+        }
+        assert_eq!(changes.len(), 3, "{changes:?}");
+        let (at, class) = changes[1];
+        assert!((1127..=1129).contains(&at) && class == 7, "{changes:?}");
+        let (at, class) = changes[2];
+        assert!((1568..=1570).contains(&at) && class == 6, "{changes:?}");
     }
 
     #[test]
@@ -1256,6 +1659,97 @@ mod tests {
         assert!(finding(&r, "gnss sanity")
             .detail
             .contains("class 6 withheld"));
+    }
+
+    #[test]
+    fn chrony_without_leap_seconds_is_not_a_pass() {
+        let s = settings("timehat");
+        let mut rd = readings("pmc-leading.txt", "ts2phc-journal.txt");
+        // chrony is synchronised, on NTP: the plain finding passes.
+        let r = assess(&s, rd.clone(), Role::Auto, None);
+        assert_eq!(finding(&r, "system clock").level, Level::Pass);
+        // The configuration points at a zone this tzdata does not have.
+        rd.chrony_leap = Some(chrony::LeapInUse::Zone {
+            name: "right/UTC".into(),
+            file: "/usr/share/zoneinfo/right/UTC".into(),
+            ok: false,
+        });
+        let r = assess(&s, rd.clone(), Role::Auto, None);
+        let f = finding(&r, "system clock");
+        assert_eq!(f.level, Level::Warn, "{f:?}");
+        for want in [
+            "chrony on",
+            "does not use the card's clock (GNSS)",
+            "no leap seconds known (/usr/share/zoneinfo/right/UTC is missing)",
+            "anyway-clock config --out /etc/anyway-clock",
+            "restart chrony",
+        ] {
+            assert!(f.detail.contains(want), "{want}: {}", f.detail);
+        }
+        assert_eq!(r.exit_code(), 1);
+        // No directive at all.
+        rd.chrony_leap = Some(chrony::LeapInUse::Unset);
+        let r = assess(&s, rd.clone(), Role::Auto, None);
+        assert!(finding(&r, "system clock")
+            .detail
+            .contains("no leapseclist or leapsectz"));
+        // Leap seconds there: back to a pass.
+        rd.chrony_leap = Some(chrony::LeapInUse::List {
+            path: "/usr/share/zoneinfo/leap-seconds.list".into(),
+            ok: true,
+        });
+        let r = assess(&s, rd.clone(), Role::Auto, None);
+        assert_eq!(finding(&r, "system clock").level, Level::Pass);
+        // Plain profile: chrony is on NTP by design, nothing to say.
+        let p = settings("plain-pi");
+        let mut prd = readings("pmc-leading.txt", "ts2phc-journal.txt");
+        prd.chrony_leap = Some(chrony::LeapInUse::Unset);
+        let r = assess(&p, prd, Role::Auto, None);
+        assert_eq!(finding(&r, "system clock").level, Level::Pass);
+    }
+
+    #[test]
+    fn a_card_source_that_chrony_never_reached_is_not_a_pass() {
+        let s = settings("timehat");
+        let mut rd = readings("pmc-leading.txt", "ts2phc-journal.txt");
+        rd.chrony_sources = Ok(chrony::parse_sources(
+            "^,*,203.0.113.45,2,10,377,9,-0.001,-0.001,0.038\n#,?,GNSS,0,0,0,-,0.000000000,0.000000000,0.000000000\n",
+        )
+        .unwrap());
+        let r = assess(&s, rd.clone(), Role::Auto, None);
+        let f = finding(&r, "system clock");
+        assert_eq!(f.level, Level::Warn, "{f:?}");
+        assert!(f.detail.contains("reach 0"), "{}", f.detail);
+        // Reached: fine.
+        rd.chrony_sources = Ok(chrony::parse_sources(
+            "#,*,GNSS,0,0,377,1,0.000000012,0.000000012,0.000000100\n",
+        )
+        .unwrap());
+        let r = assess(&s, rd, Role::Auto, None);
+        assert_eq!(finding(&r, "system clock").level, Level::Pass);
+    }
+
+    #[test]
+    fn the_leap_file_gets_a_warning_before_it_expires() {
+        let s = settings("timehat");
+        let mut rd = readings("pmc-leading.txt", "ts2phc-journal.txt");
+        let now = rd.unix_now;
+        let ntp = |unix: i64| unix + 2_208_988_800;
+        let table =
+            |expires: i64| LeapTable::parse(&format!("#@\t{}\n3692217600\t37\n", ntp(expires)));
+        rd.leaps = Some(Ok(table(now + 30 * 86_400)));
+        let r = assess(&s, rd.clone(), Role::Auto, None);
+        let f = finding(&r, "leap seconds");
+        assert_eq!(f.level, Level::Warn);
+        assert!(
+            f.detail.contains("expires in 29 days") || f.detail.contains("expires in 30 days"),
+            "{}",
+            f.detail
+        );
+        assert!(f.detail.contains("tzdata"), "{}", f.detail);
+        rd.leaps = Some(Ok(table(now + 90 * 86_400)));
+        let r = assess(&s, rd.clone(), Role::Auto, None);
+        assert!(r.findings.iter().all(|f| f.what != "leap seconds"));
     }
 
     #[test]
