@@ -1,0 +1,25 @@
+[package]
+name = "anyway-clock-aes70"
+description = "The AES70 face of Anyway Clock: shows a linuxptp grandmaster on Anyway Route's routing page, with its true quality, and takes its clock role from there"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "README.md"
+publish = false
+
+[dependencies]
+anyway-clock-core = { path = "../../crates/anyway-clock-core" }
+# Anyway Control's device core, released versions only and pinned as the
+# crates pin each other: the API changes from beta to beta.
+anyway-control-device = "=0.1.0-beta.15"
+anyway-control-discovery = { version = "=0.1.0-beta.15", features = ["server-web"] }
+anyway-control-face = { version = "=0.1.0-beta.15", features = ["std"] }
+anyway-control-net = { version = "=0.1.0-beta.15", features = ["device", "web"] }
+# One thread: the net crate needs a tokio runtime, not its worker threads.
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "signal", "sync", "time"] }
+
+[dev-dependencies]
+anyway-control-client = "=0.1.0-beta.15"
+anyway-control-net = { version = "=0.1.0-beta.15", features = ["controller"] }

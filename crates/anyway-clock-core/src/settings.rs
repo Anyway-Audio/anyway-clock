@@ -152,6 +152,16 @@ struct File {
     st2059: Option<St2059File>,
     #[serde(default)]
     ntp: Option<NtpFile>,
+    #[serde(default)]
+    aes70: Option<Aes70File>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Aes70File {
+    enabled: Option<bool>,
+    name: Option<String>,
+    read_only: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -294,6 +304,18 @@ pub struct Chrony {
     pub phc: String,
 }
 
+/// This clock on a routing page (`[aes70]`), read by the program
+/// `anyway-clock-aes70`; nothing else looks at it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Aes70 {
+    /// Whether the face runs at all. Off by default.
+    pub enabled: bool,
+    /// The name shown; `None`: the machine's host name.
+    pub name: Option<String>,
+    /// Other machines may look, and not set the role.
+    pub read_only: bool,
+}
+
 /// This clock as an NTP server for other machines (`[ntp]`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Ntp {
@@ -388,6 +410,8 @@ pub struct Settings {
     pub linuxptp: Linuxptp,
     /// NTP for other machines.
     pub ntp: Ntp,
+    /// The AES70 face.
+    pub aes70: Aes70,
     /// On a GNSS clock: how long after boot priority1 stays at its start
     /// value (255) when GNSS has not locked. Once GNSS locks it rises at
     /// once.
@@ -678,6 +702,20 @@ impl Settings {
             serve: n.serve.unwrap_or(false),
             allow: check_networks(n.allow.unwrap_or_default())?,
         };
+        let a = f.aes70.unwrap_or_default();
+        let aes70 = Aes70 {
+            enabled: a.enabled.unwrap_or(false),
+            name: a.name,
+            read_only: a.read_only.unwrap_or(false),
+        };
+        if let Some(name) = &aes70.name {
+            // A DNS-SD instance name holds 63 bytes (RFC 6763 4.1.1).
+            if name.trim().is_empty() || name.len() > 63 || name.chars().any(char::is_control) {
+                return Err(Error(format!(
+                    "aes70.name {name:?}: 1 to 63 bytes, no control characters"
+                )));
+            }
+        }
         if ntp.serve && ntp.allow.is_empty() {
             return Err(Error(
                 "ntp.serve = true needs the client networks in ntp.allow".into(),
@@ -749,6 +787,7 @@ impl Settings {
             chrony,
             linuxptp,
             ntp,
+            aes70,
             first_lock_wait: Duration::from_secs(first_lock_wait),
         })
     }
@@ -1043,5 +1082,22 @@ mod tests {
             "profile = \"plain-pi\"\ninterface = \"eth0\"\n[gnss]\nbaud = 9600\n"
         )
         .is_err());
+    }
+
+    #[test]
+    fn the_aes70_face_is_off_until_asked_for() {
+        let base = "profile = \"timehat\"\ninterface = \"eth1\"\n";
+        assert_eq!(Settings::parse(base).unwrap().aes70, Aes70::default());
+        let s = Settings::parse(&format!(
+            "{base}[aes70]\nenabled = true\nname = \"Roof clock\"\nread_only = true\n"
+        ))
+        .unwrap();
+        assert!(s.aes70.enabled && s.aes70.read_only);
+        assert_eq!(s.aes70.name.as_deref(), Some("Roof clock"));
+        for bad in [" ", "a\\nb", &"x".repeat(64)] {
+            let e = Settings::parse(&format!("{base}[aes70]\nname = \"{bad}\"\n")).unwrap_err();
+            assert!(e.0.contains("aes70.name"), "{e}");
+        }
+        assert!(Settings::parse(&format!("{base}[aes70]\nport = 1\n")).is_err());
     }
 }

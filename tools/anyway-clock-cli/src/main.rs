@@ -42,6 +42,10 @@ Usage:
       Keep the role and apply it now if allowed: a higher rank (priority1 1
       or 2) is taken only once the clock is locked; a lower one at once.
       `serve` applies a waiting role when the lock comes.
+  anyway-clock pin --request [--state DIR]
+      Read one line from standard input (primary, backup or auto), keep that
+      role and answer `kept ROLE` or `refused WHY`. `serve` applies it, by
+      the same rule. For anyway-clock-role.socket (docs/aes70-face.md).
   anyway-clock serve [--config FILE] [--metrics ADDR:PORT] [--apply-quality]
                      [--metrics-identities] [--interval SECONDS]
                      [--without-failsafe]
@@ -216,6 +220,34 @@ fn pin_command(common: &Common, role: Role) -> Result<ExitCode, String> {
     }
 }
 
+/// `pin --request`: keeps the role that the one line of `from` names, and
+/// answers on `to`. ptp4l is not touched: `serve` does that, by the rule it
+/// has for every kept role.
+fn pin_request(
+    role_path: &Path,
+    from: impl std::io::Read,
+    mut to: impl std::io::Write,
+) -> Result<ExitCode, String> {
+    use std::io::BufRead;
+    let mut line = String::new();
+    // The longest role and its line end, with room to see that it is longer.
+    let read = std::io::BufReader::new(from.take(16)).read_line(&mut line);
+    let kept = match read {
+        Err(e) => Err(format!("the request did not read: {e}")),
+        Ok(_) => match line.strip_suffix('\n').and_then(Role::parse) {
+            None => Err("not auto, primary or backup".to_string()),
+            Some(role) => pin::write_role(role_path, role).map(|()| role),
+        },
+    };
+    let (answer, code) = match kept {
+        Ok(role) => (format!("kept {role}"), ExitCode::SUCCESS),
+        Err(why) => (format!("refused {why}"), ExitCode::from(1)),
+    };
+    eprintln!("anyway-clock: role asked for: {answer}");
+    writeln!(to, "{answer}").map_err(|e| format!("the answer could not be given: {e}"))?;
+    Ok(code)
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
@@ -239,6 +271,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     };
     let mut out = None;
     let mut role = None;
+    let mut request = false;
     let mut serve_opts = serve::Options::default();
     let mut survey_secs = 600u64;
     let mut i = 1;
@@ -282,7 +315,8 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                     .filter(|s| (10..=86_400).contains(s))
                     .ok_or_else(|| format!("--seconds {v:?}: 10 to 86400"))?;
             }
-            r if command == "pin" && role.is_none() && !r.starts_with('-') => {
+            "--request" if command == "pin" && role.is_none() => request = true,
+            r if command == "pin" && !request && role.is_none() && !r.starts_with('-') => {
                 role =
                     Some(Role::parse(r).ok_or_else(|| format!("{r:?}: primary, backup or auto"))?);
             }
@@ -293,6 +327,11 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     match command.as_str() {
         "status" => status(&common),
         "config" => config(&common, out),
+        "pin" if request => pin_request(
+            &common.role_path(),
+            std::io::stdin().lock(),
+            std::io::stdout().lock(),
+        ),
         "pin" => pin_command(&common, role.ok_or("pin: give primary, backup or auto")?),
         "serve" => {
             let s = common.settings()?;
@@ -348,6 +387,30 @@ mod tests {
         assert!(run(&args(&["status", "--config"])).is_err());
         assert!(run(&args(&["survey", "--seconds", "1"])).is_err());
         assert!(run(&args(&["status", "--seconds", "60"])).is_err());
+    }
+
+    #[test]
+    fn a_role_asked_for_is_kept_or_refused_with_the_old_one_left() {
+        let dir = std::env::temp_dir().join(format!("anyway-clock-ask-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("role");
+        let ask = |text: &str| {
+            let mut out = Vec::new();
+            let _ = pin_request(&path, text.as_bytes(), &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(ask("primary\n"), "kept primary\n");
+        assert_eq!(pin::read_role(&path), Ok(Role::Primary));
+        // No line end: a request cut short is no request.
+        for bad in ["", "backup", "leader\n", "\n", "backup and more\n"] {
+            assert!(ask(bad).starts_with("refused "), "{bad:?}");
+            assert_eq!(pin::read_role(&path), Ok(Role::Primary), "{bad:?}");
+        }
+        assert_eq!(ask("auto\n"), "kept auto\n");
+        assert_eq!(pin::read_role(&path), Ok(Role::Auto));
+        assert!(run(&args(&["pin", "--request", "primary"])).is_err());
+        assert!(run(&args(&["pin", "primary", "--request"])).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
