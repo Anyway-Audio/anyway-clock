@@ -8,7 +8,7 @@
   itself under Clocks with its name, state, class and accuracy, and takes a
   role (primary, backup, automatic) from there; `read_only = true` only
   shows it. A program of its own, `anyway-clock-aes70`, now in the archives.
-  The role selector on the page needs a Route newer than 0.1.0-beta.15.
+  The role selector on the page needs a Route newer than 0.1.0-beta.9.
 - New: `anyway-clock pin --request`, for that program.
 - Provisioning no longer restarts the clock for a `clock.toml` in which only
   comments, empty lines or `[aes70]` changed.

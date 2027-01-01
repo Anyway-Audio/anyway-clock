@@ -97,12 +97,10 @@ and more than 5 in 5 seconds are refused.
 
 ## What Anyway Route needs
 
-Route's pages up to 0.1.0-beta.15 find the clock, list it and show its role,
-but offer the role selector only on devices with an audio engine
-(`clock_settable` in crates/anyway-route-core/src/view/clocks.rs asks for
-`has_engine`). Until that changes, set the role with `anyway-clock pin`, or
-pin an engine from the page: the page sets the clock that was primary back
-to automatic.
+A Route newer than 0.1.0-beta.9. Pages up to that version find the clock, list
+it and show its role, but offer no role selector for it: there, set the role
+with `anyway-clock pin`, or pin an engine from the page, which sets the clock
+that was primary back to automatic.
 
 ## Not there yet
 
