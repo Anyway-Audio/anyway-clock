@@ -15,6 +15,12 @@ ran with the real programs in network namespaces.
   `anyway-clock-pulse-guard`, starts it again when it runs and hears no
   pulse for a minute (then 2, 4, 8 and 16). Run provisioning again to get
   both. Until then: `sudo systemctl restart anyway-ts2phc`.
+- plain-pi: a Pi 5 that led from its own port did not answer followers that
+  speak PTP 2.1 (ptp4l 4.4, Anyway), and they did not lock. Provisioning now
+  sets `stamp_all = true` under `[linuxptp]` where the port can stamp every
+  packet. A CM4's port cannot; whether it has the fault is not known.
+  Measured with that ptp4l option by hand on a Pi 5, not yet with this
+  release's own files.
 - New, off by default: the clock on Anyway Route's routing page, over AES70
   ([docs/aes70-face.md](docs/aes70-face.md)). With `enabled = true` in
   `[aes70]` of `clock.toml`, and provisioning run again, the clock lists

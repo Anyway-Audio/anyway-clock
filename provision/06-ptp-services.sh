@@ -66,8 +66,17 @@ if [ "$profile" = timehat ]; then
     cp "$tmp" "$tmp2"
     clock_with_phc "$tmp2" "$link" "$tmp"
 fi
+# A Pi's own port: its PTP filter left the requests of PTP 2.1 followers
+# without a timestamp, and ptp4l does not answer those. Every packet is
+# stamped instead, where the port can.
+if [ "$profile" = plain-pi ] && ethtool -T "$iface" | stamps_all; then
+    cp "$tmp" "$tmp2"
+    clock_with_key "$tmp2" linuxptp stamp_all true "$tmp"
+fi
+# Checked before it is installed: a bad file stops here, and the one the
+# services read stays.
+/usr/local/bin/anyway-clock config --config "$tmp" >/dev/null
 install_if_changed 0644 "$tmp" "$ETC_DIR/clock.toml" && log "settings installed: $ETC_DIR/clock.toml"
-# Renders and checks the settings in one go: a bad file stops here.
 /usr/local/bin/anyway-clock config --config "$ETC_DIR/clock.toml" --out "$ETC_DIR"
 
 # chrony.conf is a whole file (servers, drift file, step rule): it replaces

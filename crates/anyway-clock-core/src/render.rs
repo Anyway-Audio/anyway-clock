@@ -73,6 +73,9 @@ pub fn ptp4l(s: &Settings) -> String {
     kv("network_transport", "UDPv4".into());
     kv("delay_mechanism", "E2E".into());
     kv("time_stamping", "hardware".into());
+    if s.linuxptp.stamp_all {
+        kv("hwts_filter", "full".into());
+    }
     kv("twoStepFlag", "1".into());
     kv("dscp_event", s.dscp.to_string());
     kv("dscp_general", s.dscp.to_string());
@@ -466,6 +469,22 @@ mod tests {
         assert_eq!(v("chronyd (chrony) version 3.5-pre1"), Some((3, 5)));
         assert_eq!(v("chronyd (chrony) version DEVELOPMENT"), None);
         assert_eq!(v(""), None);
+    }
+
+    #[test]
+    fn every_packet_is_stamped_only_when_the_settings_say_so() {
+        let says = |extra: &str| {
+            let s = Settings::parse(&format!(
+                "profile = \"plain-pi\"\ninterface = \"eth0\"\n{extra}"
+            ))
+            .unwrap();
+            ptp4l(&s)
+                .lines()
+                .any(|l| l.split_whitespace().eq(["hwts_filter", "full"]))
+        };
+        assert!(says("[linuxptp]\nstamp_all = true\n"));
+        assert!(!says("[linuxptp]\nstamp_all = false\n"));
+        assert!(!says(""));
     }
 
     #[test]
