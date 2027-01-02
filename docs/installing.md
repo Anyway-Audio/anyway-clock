@@ -12,7 +12,7 @@ On the Pi. Releases are listed at
 <https://github.com/Anyway-Audio/anyway-clock/releases>.
 
 ```sh
-VERSION=0.1.0-beta.1
+VERSION=0.1.0-beta.2
 NAME=anyway-clock-$VERSION-aarch64-unknown-linux-gnu     # x86_64-... on a PC
 URL=https://github.com/Anyway-Audio/anyway-clock/releases/download/v$VERSION
 curl -fLO $URL/$NAME.tar.gz
@@ -86,8 +86,10 @@ same; a key it does not know is refused by name.
 
 ```sh
 sudo systemctl disable --now anyway-clock anyway-clock-failsafe.timer \
-  anyway-clock-ntp-gate.path anyway-clock-record.timer anyway-ptp4l anyway-ts2phc
-sudo rm /usr/local/bin/anyway-clock
+  anyway-clock-ntp-gate.path anyway-clock-pulse-guard.timer \
+  anyway-clock-record.timer anyway-ptp4l anyway-ts2phc
+sudo systemctl disable --now anyway-clock-aes70 anyway-clock-role.socket  # only with [aes70]
+sudo rm -f /usr/local/bin/anyway-clock /usr/local/bin/anyway-clock-aes70
 ```
 
 The clock is then silent. The firewall, SSH and chrony settings stay as

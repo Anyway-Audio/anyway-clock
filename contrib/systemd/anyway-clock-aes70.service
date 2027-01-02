@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+#
+# The clock on Anyway Route's routing page (docs/aes70-face.md). Installed
+# by provisioning only when clock.toml says [aes70] enabled = true; without
+# that the program ends at once.
+#
+# It listens to the local subnets, so it holds no right over the clock: a
+# user of its own (contrib/sysusers.d/anyway-clock-aes70.conf), not in the
+# group ptp4l's read-write socket is open to, and no capability. It reads
+# ptp4l's read-only socket, and asks anyway-clock-role.socket for a role.
+[Unit]
+Description=Anyway Clock on the routing page (AES70)
+Wants=network-online.target anyway-clock-role.socket
+After=network-online.target anyway-ptp4l.service anyway-clock-role.socket
+# The clock does not wait for it, and it gives up for nothing.
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/bin/anyway-clock-aes70 run --config /etc/anyway-clock/clock.toml
+# Off in clock.toml: it ends with 0 and stays ended.
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=5
+User=anyway-clock-aes70
+Group=anyway-clock-aes70
+# pmc's own socket: group-writable, in a folder whose group is ptp4l's
+# (contrib/tmpfiles.d/anyway-clock-aes70.conf), so that ptp4l can answer.
+UMask=0007
+Environment=XDG_RUNTIME_DIR=/run/anyway-clock-aes70
+ReadWritePaths=/run/anyway-clock-aes70
+# The clock comes first on a small board.
+Nice=5
+MemoryMax=64M
+TasksMax=32
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

@@ -62,8 +62,8 @@ match 169.254.2.31 tools/anyway-clock-cli/src/http.rs 1 -- an invented address o
 match 172.16.0.1 tools/anyway-clock-cli/src/http.rs 1 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
 match 192.168.0.010 tools/anyway-clock-cli/src/http.rs 1 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
 match 192.168.0.1 tools/anyway-clock-cli/src/http.rs 1 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
-match 192.168.0.10 tools/anyway-clock-cli/src/http.rs 3 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
-match 192.168.0.77 tools/anyway-clock-cli/src/http.rs 1 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
+match 192.168.0.10 tools/anyway-clock-cli/src/http.rs 7 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
+match 192.168.0.77 tools/anyway-clock-cli/src/http.rs 2 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
 match 192.168.1.77 tools/anyway-clock-cli/src/http.rs 1 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
 match a.b.local tools/anyway-clock-cli/src/http.rs 1 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
 match -a.local tools/anyway-clock-cli/src/http.rs 1 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
@@ -72,10 +72,18 @@ match clock.local tools/anyway-clock-cli/src/http.rs 1 -- an invented address or
 match fd00::1 tools/anyway-clock-cli/src/http.rs 2 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
 match fd00::9 tools/anyway-clock-cli/src/http.rs 1 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
 match fd01::9 tools/anyway-clock-cli/src/http.rs 1 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
-match fe80::1 tools/anyway-clock-cli/src/http.rs 3 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
-match fe80::2 tools/anyway-clock-cli/src/http.rs 1 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
+match fe80::1 tools/anyway-clock-cli/src/http.rs 5 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
+match fe80::2 tools/anyway-clock-cli/src/http.rs 3 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
+match 169.254.1.1 tools/anyway-clock-cli/src/http.rs 4 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
+match 169.254.7.7 tools/anyway-clock-cli/src/http.rs 2 -- an invented address or name (no machine's) for the metrics listener's Host and peer rule tests: they need local ones, since public and documentation ones are refused
 match fe80::1 tools/anyway-ntpd/tests/review.rs 1 -- an invented address (no machine's), on a dummy interface in the test's own network namespace: a link-local answer needs a link-local address
 match fe80::1/64 tools/anyway-ntpd/tests/review.rs 1 -- an invented address (no machine's), on a dummy interface in the test's own network namespace: a link-local answer needs a link-local address
 
 # The commercial-enquiry address, owner-approved on 2026-12-17 (also on anyway.audio).
 match licensing@anyway.audio COMMERCIAL.md 2 -- the commercial-licensing contact address, owner-approved
+
+match 169.254.7.1 scripts/test-aes70-route.sh 1 -- an invented address (no machine's) in a private network namespace: Anyway Route lists only devices at local addresses, so a documentation one would be left out
+match 169.254.7.2 scripts/test-aes70-route.sh 3 -- an invented address (no machine's) in a private network namespace: Anyway Route lists only devices at local addresses, so a documentation one would be left out
+match 169.254.7.1 scripts/test-firewall.sh 6 -- an invented address (no machine's) in a private network namespace: the rule under test lets local addresses in and documentation ones not
+match 169.254.7.2 scripts/test-firewall.sh 6 -- an invented address (no machine's) in a private network namespace: the rule under test lets local addresses in and documentation ones not
+match 02-00-5e-ff-fe-10-00-01 tools/anyway-clock-aes70/src/clock.rs 4 -- an invented clock identity (locally administered), to show the form AES70 writes

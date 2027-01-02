@@ -19,7 +19,7 @@ body:
     attributes:
       label: Version or commit
       description: "`anyway-clock version`, or `git rev-parse --short HEAD`."
-      placeholder: anyway-clock 0.1.0-beta.1, or commit 1a2b3c4
+      placeholder: anyway-clock 0.1.0-beta.2, or commit 1a2b3c4
     validations:
       required: true
   - type: input

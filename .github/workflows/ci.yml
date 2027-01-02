@@ -79,6 +79,12 @@ jobs:
         env:
           ANYWAY_NETNS: require
         run: cargo test --workspace --locked --no-fail-fast
+      # Each crate for crates.io is built from its package alone.
+      - name: The crates for crates.io
+        run: |
+          python3 -I scripts/workspace-crates.py self-test
+          python3 -I scripts/workspace-crates.py order
+          cargo package --locked -p anyway-ntp -p anyway-clock-core
 
   # The real units under a real systemd: a Debian 13 container with the
   # distribution's linuxptp and chrony, the hardware alone stood in for
@@ -100,7 +106,9 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build
-        run: cargo build --release --locked -p anyway-clock-cli -p anyway-ntpd
+        run: |
+          cargo build --release --locked -p anyway-clock-cli -p anyway-ntpd
+          cargo build --release --locked -p anyway-clock-aes70 --bins --example ask
       - name: The units, the guard and serve under systemd
         run: ANYWAY_TEST_ENGINE="sudo podman" ANYWAY_TEST_RUN_OPTS="--privileged" scripts/test-units.sh
       # A static (musl) build: it runs in the Debian 13 container whatever
@@ -257,6 +265,8 @@ jobs:
         run: scripts/test-failsafe.sh
       - name: Fail-safe guard under dash
         run: ANYWAY_TEST_SH=dash scripts/test-failsafe.sh
+      - name: Pulse guard, under sh and dash
+        run: scripts/test-pulse-guard.sh && ANYWAY_TEST_SH=dash scripts/test-pulse-guard.sh
       # The firewall's PTP management rules, loaded in a private network
       # namespace and sent PTP-shaped packets over a veth pair. sudo only
       # because the runner's AppArmor refuses unprivileged user namespaces;

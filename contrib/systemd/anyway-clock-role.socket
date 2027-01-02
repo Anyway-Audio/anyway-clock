@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+#
+# The one thing anyway-clock-aes70 may ask of the clock: a role to keep
+# (primary, backup or auto). Open to root and to that program's group; each
+# connection starts anyway-clock-role@.service.
+[Unit]
+Description=Anyway Clock: a role to keep, asked for over AES70
+
+[Socket]
+ListenStream=/run/anyway-clock-role.sock
+SocketUser=root
+SocketGroup=anyway-clock-aes70
+SocketMode=0660
+Accept=yes
+MaxConnections=2
+
+[Install]
+WantedBy=sockets.target

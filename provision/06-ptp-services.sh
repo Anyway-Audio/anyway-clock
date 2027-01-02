@@ -14,24 +14,26 @@ load_site_env
 profile="$(site_profile)"
 
 iface="$(resolve_iface)" || die "PTP interface not found; finish the earlier steps and reboot first"
+# Fingerprint of everything a service reads, before and after, so a re-run
+# that changes nothing restarts nothing (a restart drops the grandmaster
+# and starts it again at class 248). Without [aes70]: no service of this
+# step reads it, and turning the face on must not stop the clock. Taken before
+# the program is replaced: a new program is a change too.
+fingerprint() {
+    fingerprint_of /usr/local/bin/anyway-clock /usr/local/sbin/anyway-clock-failsafe \
+        <(clock_without_aes70 "$ETC_DIR/clock.toml") "$ETC_DIR"/ptp4l.conf \
+        "$ETC_DIR"/ts2phc.conf /etc/systemd/system/anyway-*.service \
+        /etc/systemd/system/anyway-*.timer /etc/systemd/system/anyway-*.path \
+        /etc/systemd/system/anyway-clock.service.d/*.conf
+}
+before="$(fingerprint)"
+
 bin="$(anyway_clock_bin)" ||
     die "no anyway-clock program: use a release (docs/installing.md), or build it (cargo build --release --locked, or for aarch64 elsewhere) and set ANYWAY_CLOCK_BIN in site.env"
 if [ "$(readlink -f "$bin")" != /usr/local/bin/anyway-clock ]; then
     install_if_changed 0755 "$bin" /usr/local/bin/anyway-clock && log "installed $bin as /usr/local/bin/anyway-clock"
 fi
 log "$(/usr/local/bin/anyway-clock version)"
-
-# Fingerprint of everything a service reads, before and after, so a re-run
-# that changes nothing restarts nothing (a restart drops the grandmaster
-# and starts it again at class 248).
-fingerprint() {
-    fingerprint_of /usr/local/bin/anyway-clock /usr/local/sbin/anyway-clock-failsafe \
-        "$ETC_DIR"/clock.toml "$ETC_DIR"/ptp4l.conf \
-        "$ETC_DIR"/ts2phc.conf /etc/systemd/system/anyway-*.service \
-        /etc/systemd/system/anyway-*.timer /etc/systemd/system/anyway-*.path \
-        /etc/systemd/system/anyway-clock.service.d/*.conf
-}
-before="$(fingerprint)"
 
 install -d -m 0755 "$ETC_DIR"
 tmp="$(mktemp)"
@@ -89,6 +91,10 @@ fi
 # shell script on purpose: it works with a bad anyway-clock or clock.toml.
 install_if_changed 0755 "$REPO_ROOT/contrib/failsafe/anyway-clock-failsafe" /usr/local/sbin/anyway-clock-failsafe &&
     log "fail-safe installed: /usr/local/sbin/anyway-clock-failsafe"
+if [ "$profile" = timehat ]; then
+    install_if_changed 0755 "$REPO_ROOT/contrib/pulse-guard/anyway-clock-pulse-guard" /usr/local/sbin/anyway-clock-pulse-guard &&
+        log "pulse guard installed: /usr/local/sbin/anyway-clock-pulse-guard"
+fi
 
 units=(anyway-ptp4l anyway-clock)
 [ "$profile" = timehat ] && units=(anyway-ts2phc "${units[@]}")
@@ -103,6 +109,17 @@ guard_changed=0
 for u in "${guard_units[@]}"; do
     install_if_changed 0644 "$UNITS/$u" "/etc/systemd/system/$u" && guard_changed=1
 done
+
+# timehat: ts2phc is started again when it runs and hears no pulse.
+pulse_changed=0
+if [ "$profile" = timehat ]; then
+    for u in anyway-clock-pulse-guard.service anyway-clock-pulse-guard.timer; do
+        install_if_changed 0644 "$UNITS/$u" "/etc/systemd/system/$u" && pulse_changed=1
+    done
+elif [ -e /etc/systemd/system/anyway-clock-pulse-guard.timer ]; then
+    systemctl disable --now anyway-clock-pulse-guard.timer >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/anyway-clock-pulse-guard.timer /etc/systemd/system/anyway-clock-pulse-guard.service
+fi
 
 # SERVE_ARGS from site.env: a drop-in that adds them to `serve`.
 dropin=/etc/systemd/system/anyway-clock.service.d/10-site.conf
@@ -143,6 +160,14 @@ if [ "$guard_changed" -eq 1 ]; then
     log "fail-safe units (re)started"
 else
     systemctl start anyway-clock-failsafe.timer anyway-clock-ntp-gate.path
+fi
+if [ "$profile" = timehat ]; then
+    systemctl enable anyway-clock-pulse-guard.timer >/dev/null
+    if [ "$pulse_changed" -eq 1 ]; then
+        systemctl restart anyway-clock-pulse-guard.timer
+    else
+        systemctl start anyway-clock-pulse-guard.timer
+    fi
 fi
 
 if "$(dirname "$0")/04-nic-check.sh" >/dev/null 2>&1; then

@@ -202,6 +202,39 @@ ntp_clients_from_clock() {
     return "$rc"
 }
 
+# Whether clock.toml ($1) turns the AES70 face on: `enabled = true` in its
+# [aes70] section.
+aes70_enabled() {
+    awk '
+        /^[[:space:]]*\[/ { inside = ($0 ~ /^[[:space:]]*\[aes70\][[:space:]]*(#.*)?$/) }
+        inside && /^[[:space:]]*enabled[[:space:]]*=[[:space:]]*true[[:space:]]*(#.*)?$/ { on = 1 }
+        END { exit !on }' "$1"
+}
+
+# clock.toml ($1) without its [aes70] section, comments and empty lines:
+# what the clock's own services read.
+clock_without_aes70() {
+    [ -r "$1" ] || return 0
+    awk '
+        /^[[:space:]]*(#.*)?$/ { next }
+        /^[[:space:]]*\[/ { inside = ($0 ~ /^[[:space:]]*\[aes70\][[:space:]]*(#.*)?$/) }
+        !inside { print }' "$1"
+}
+
+# nftables.conf ($1) to $2 with the AES70 ports open, in place of the
+# template's "# @AES70@" line: to private and link-local source addresses
+# (RFC 1918, RFC 3927) only. The program itself narrows that to the subnets
+# the machine is in.
+nft_with_aes70() {
+    awk '
+        /^[[:space:]]*# @AES70@$/ {
+            sub(/# @AES70@/, "")
+            print $0 "tcp dport { 65000, 65001 } ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } ct state new accept"
+            next
+        }
+        { print }' "$1" > "$2"
+}
+
 # The anyway-clock program: ANYWAY_CLOCK_BIN from site.env, else a release
 # build in this repository, else the one of an unpacked release, else one on
 # PATH.

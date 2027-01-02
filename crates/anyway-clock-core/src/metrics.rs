@@ -478,7 +478,7 @@ mod tests {
 
     fn cx(identities: bool) -> Context<'static> {
         Context {
-            version: "0.1.0-beta.1",
+            version: "0.1.0-beta.2",
             uptime_s: 12.7,
             start_time_s: 1_797_729_000,
             priority1_changes: 1,
@@ -536,7 +536,7 @@ mod tests {
         let t = format(&s, &r, &cx(false));
         well_formed(&t);
         for want in [
-            "anyway_clock_info{version=\"0.1.0-beta.1\"} 1\n",
+            "anyway_clock_info{version=\"0.1.0-beta.2\"} 1\n",
             "anyway_clock_uptime_seconds 12\n",
             "anyway_clock_port_state{state=\"follower\"} 1\n",
             "anyway_clock_port_state{state=\"leader\"} 0\n",

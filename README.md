@@ -101,7 +101,7 @@ against recorded output and a ptp4l in a private network namespace.
 - [docs/proving.md](docs/proving.md): five steps before it leads a network
 - [docs/design.md](docs/design.md): why a companion now, what would justify a Rust servo later
 - [docs/metrics.md](docs/metrics.md): every metric
-- [docs/aes70-face.md](docs/aes70-face.md): the next step, a clock on the routing page
+- [docs/aes70-face.md](docs/aes70-face.md): the clock on Anyway Route's routing page (off by default)
 - [Wiki](https://github.com/Anyway-Audio/anyway-clock/wiki)
 
 ## Credits

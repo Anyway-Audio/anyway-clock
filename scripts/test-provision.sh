@@ -137,6 +137,20 @@ enable_uart=1' || true
     same "every interval set merges overlaps" "$(grep -c 'flags interval' "$nf"),$(grep -c '^[[:space:]]*auto-merge$' "$nf")" "4,4"
     same "UDP 123 only from the NTP client sets" \
         "$(grep -c 'udp dport 123' "$nf"),$(grep -c 'udp dport 123 ip6\? saddr @ntp_clients[46] accept' "$nf")" "2,2"
+    # The AES70 face: its one setting, and what turning it on changes.
+    printf 'profile = "timehat"\nenabled = true\n[ntp]\nserve = true\n[aes70] # the page\nname = "x"\nenabled = true # on\n[gnss]\nbaud = 1\n' > "$work/aes-on.toml"
+    sed 's/^enabled = true # on/# enabled = true/' "$work/aes-on.toml" > "$work/aes-off.toml"
+    if aes70_enabled "$work/aes-on.toml"; then ok "aes70: on"; else bad "aes70: on"; fi
+    if aes70_enabled "$work/aes-off.toml"; then bad "aes70: off when commented out"; else ok "aes70: off when commented out"; fi
+    for e in "$top"/examples/*.toml; do
+        if aes70_enabled "$e"; then bad "aes70: off in $(basename "$e")"; else ok "aes70: off in $(basename "$e")"; fi
+    done
+    same "aes70: the clock's own settings are the same, on or off" \
+        "$(clock_without_aes70 "$work/aes-on.toml")" "$(clock_without_aes70 "$work/aes-off.toml")"
+    same "aes70: the other sections stay" "$(clock_without_aes70 "$work/aes-on.toml" | grep -c 'serve\|baud\|^enabled')" 3
+    nft_with_aes70 "$nf" "$work/nft-aes70.conf"
+    same "aes70: one rule, in place of its mark" "$(diff "$nf" "$work/nft-aes70.conf" | grep -c '^[<>]')" 2
+    same "the ports are shut in the template" "$(grep -vc '^ *#' "$nf") $(grep -v '^ *#' "$nf" | grep -c 6500)" "$(grep -vc '^ *#' "$nf") 0"
     # The program renders ntp-allow.txt; a fake one stands in here.
     fake="$work/fake-anyway-clock"
     printf '#!/bin/sh\n# config --config FILE --out DIR\nmkdir -p "$5"; printf "# header\\n\\n192.0.2.0/24\\n2001:db8::/32\\n" > "$5/ntp-allow.txt"\n' > "$fake"
@@ -153,6 +167,13 @@ enable_uart=1' || true
 
     # The first installation: none of the files is there, and the script
     # runs under pipefail (cat's failure ended 06 on the first run).
+    # An upgrade must restart the services: the program is fingerprinted
+    # before the new one takes its place.
+    first="$(grep -nE '^before=|^ +install_if_changed 0755 "\$bin"' "$REPO_ROOT/provision/06-ptp-services.sh" | head -1)"
+    case "$first" in
+        *before=*) ok "the services' fingerprint is taken before the program is replaced" ;;
+        *) bad "the services' fingerprint is taken before the program is replaced" ;;
+    esac
     fp_none="$( (set -o pipefail; fingerprint_of "$work/none-1" "$work/none-d"/*.service) 2>&1 )" && rc=0 || rc=$?
     same "fingerprint of files that are not there: succeeds" "$rc" 0
     same "fingerprint of files that are not there: the empty one" "$fp_none" "$(printf '' | sha256sum)"

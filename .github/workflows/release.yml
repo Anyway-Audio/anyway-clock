@@ -127,7 +127,7 @@ jobs:
           RUSTUP_TOOLCHAIN: ${{ env.RUST_TOOLCHAIN }}
         run: |
           rustc -Vv
-          cargo build --release --locked -p anyway-clock-cli --target "$TARGET"
+          cargo build --release --locked -p anyway-clock-cli -p anyway-clock-aes70 --target "$TARGET"
       - name: Pack
         id: pack
         run: |
@@ -217,7 +217,9 @@ jobs:
           cd "$name"
           out=$(./anyway-clock version)
           [ "$out" = "anyway-clock $VERSION" ] || { echo "::error::it says '$out'"; exit 1; }
-          for f in provision/provision.sh contrib/failsafe/anyway-clock-failsafe monitor/anyway-clock-record; do
+          out=$(./anyway-clock-aes70 version)
+          [ "$out" = "anyway-clock-aes70 $VERSION" ] || { echo "::error::it says '$out'"; exit 1; }
+          for f in provision/provision.sh contrib/failsafe/anyway-clock-failsafe contrib/pulse-guard/anyway-clock-pulse-guard monitor/anyway-clock-record; do
             [ -x "$f" ] || { echo "::error::$f cannot be run"; exit 1; }
           done
           for example in examples/*.toml; do

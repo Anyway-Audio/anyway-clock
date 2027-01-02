@@ -17,3 +17,10 @@ servers = ["pool.ntp.org"]
 [ntp]
 serve = true
 allow = ["192.0.2.0/24"]
+
+# The clock on Anyway Route's routing page, where its role can be set by any
+# machine of the local subnets (docs/aes70-face.md). Off by default.
+# [aes70]
+# enabled = true
+# name = "Roof clock"   # default: the host name
+# read_only = true      # show it, take no role

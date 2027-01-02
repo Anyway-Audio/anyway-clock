@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+## 0.1.0-beta.2
+
+The clock on Anyway Route's routing page, off by default, and the two
+libraries on crates.io. Not tried yet: the AES70 face on a Raspberry Pi; it
+ran with the real programs in network namespaces.
+
+- timehat: after a restart of the Pi the clock could stay without GNSS for
+  ever, with a good fix at the receiver. ts2phc started before the port was
+  up, and the card forgets the request for the pulse when the port comes up.
+  ts2phc now starts after the network, and a new timer,
+  `anyway-clock-pulse-guard`, starts it again when it runs and hears no
+  pulse for a minute (then 2, 4, 8 and 16). Run provisioning again to get
+  both. Until then: `sudo systemctl restart anyway-ts2phc`.
+- New, off by default: the clock on Anyway Route's routing page, over AES70
+  ([docs/aes70-face.md](docs/aes70-face.md)). With `enabled = true` in
+  `[aes70]` of `clock.toml`, and provisioning run again, the clock lists
+  itself under Clocks with its name, state, class and accuracy, and takes a
+  role (primary, backup, automatic) from there; `read_only = true` only
+  shows it. A program of its own, `anyway-clock-aes70`, now in the archives.
+  The role selector on the page needs a Route newer than 0.1.0-beta.9.
+- New: `anyway-clock pin --request`, for that program.
+- The two libraries, `anyway-ntp` and `anyway-clock-core`, go to crates.io
+  with this release. The programs stay in the archives.
+- Provisioning no longer restarts the clock for a `clock.toml` in which only
+  comments, empty lines or `[aes70]` changed.
+- Fixed: an upgrade that brought a new program and nothing else left the old
+  one running until the next restart. Provisioning now restarts the services.
+
 ## 0.1.0-beta.1
 
 The first release: an archive for arm64 and one for x86-64 Linux, with the

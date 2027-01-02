@@ -9,8 +9,10 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 readme = "README.md"
-# Not published yet: a first crates.io publish needs the owner's per-crate OK.
-publish = false
+
+# Its API may still change between betas; scripts/workspace-crates.py reads this.
+[package.metadata.anyway]
+stability = "settling"
 
 [dependencies]
 getrandom = "0.4.4"

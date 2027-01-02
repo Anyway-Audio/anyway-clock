@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Chase Fiore
 
-"""Writes the licence notices of the crates linked into the `anyway-clock` program.
+"""Writes the licence notices of the crates linked into a release's programs,
+`anyway-clock` and `anyway-clock-aes70`.
 
 Usage: python3 scripts/third-party-notices.py --target TRIPLE [-o FILE]
 
 Run from the repository (it runs `cargo metadata --locked --filter-platform
 TRIPLE`, which downloads the crates' sources if they are not there yet).
-It walks the normal dependencies of `anyway-clock-cli` for that target (not dev
+It walks the normal dependencies of both programs' packages for that target (not dev
 or build dependencies, and not proc-macro crates or their dependencies,
 which run in the compiler and are not linked), and for each crate from a
 registry writes its name, version, licence expression and repository, then
@@ -17,7 +18,7 @@ Identical texts are written once, with every crate that carries them.
 The project's own crates are under LICENSE and are not listed.
 
 Python 3.11 or later, standard library only. Exit status 0 on success, 1
-if `cargo metadata` fails or `anyway-clock-cli` is not in its output.
+if `cargo metadata` fails or one of the packages is not in its output.
 """
 
 import argparse
@@ -28,7 +29,7 @@ import re
 import subprocess
 import sys
 
-ROOT_PACKAGE = "anyway-clock-cli"
+ROOT_PACKAGES = ("anyway-clock-cli", "anyway-clock-aes70")
 LICENCE_FILE = re.compile(r"^(licen[cs]e|copying|notice|copyright|unlicense)", re.I)
 
 
@@ -45,9 +46,9 @@ def metadata(target):
 def linked_packages(meta):
     packages = {p["id"]: p for p in meta["packages"]}
     nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
-    roots = [p["id"] for p in meta["packages"] if p["name"] == ROOT_PACKAGE and p["source"] is None]
-    if len(roots) != 1:
-        raise SystemExit(f"third-party-notices: {ROOT_PACKAGE} not found once in cargo metadata")
+    roots = [p["id"] for p in meta["packages"] if p["name"] in ROOT_PACKAGES and p["source"] is None]
+    if len(roots) != len(ROOT_PACKAGES):
+        raise SystemExit(f"third-party-notices: {ROOT_PACKAGES} not found once each in cargo metadata")
     seen = set()
     stack = list(roots)
     while stack:
@@ -118,11 +119,11 @@ def main():
     crates = sorted(linked_packages(meta), key=lambda p: (p["name"], p["version"]))
 
     lines = [
-        "Third-party software in the `anyway-clock` program",
+        "Third-party software in the programs `anyway-clock` and `anyway-clock-aes70`",
         "",
-        f"Target: {args.target}. The `anyway-clock` program is under the GNU Affero",
-        "General Public License, version 3 or later (LICENSE). It is linked with",
-        "the crates below, each under its own licence. Each crate's licence",
+        f"Target: {args.target}. Both programs are under the GNU Affero",
+        "General Public License, version 3 or later (LICENSE). They are linked with",
+        "crates among those below, each under its own licence. Each crate's licence",
         "expression is as its manifest gives it; the texts follow the list,",
         "each identical text once.",
         "",

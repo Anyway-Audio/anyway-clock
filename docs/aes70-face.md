@@ -1,67 +1,117 @@
-# Next step: an AES70 face
+# The clock on the routing page (AES70)
 
-Design note. Not built.
+`anyway-clock-aes70` puts this clock on Anyway Route's routing page, under
+**Clocks**, by itself: its name, what it does, its class and accuracy as
+ptp4l announces them, and its role (primary, backup or automatic), which
+can be set from there.
 
-## Goal
+It is **off** unless `clock.toml` says otherwise:
 
-The appliance shows on Anyway Route's routing page under **Clocks**, with
-its rank, its true quality and a role selector, like an engine. Today the
-page lists it only as a clock "Anyway cannot set", with the hint to edit
-`priority1` by hand.
+```toml
+[aes70]
+enabled = true
+# name = "Roof clock"   # default: the host name
+# read_only = true      # show the clock, take no role from the network
+```
+
+Then run provisioning again (`sudo ./provision/provision.sh`). That installs
+and starts the program and opens its ports; ptp4l, ts2phc and `serve` are
+not restarted. With `enabled = false` the next run takes it all away; the
+role kept stays.
+
+Any AES70 controller can use it, not only Anyway Route.
 
 ## Shape
 
-A small program, or a `serve` option, that runs Anyway Control's device
-core (`anyway-control-face`) on top of `anyway-clock-core`:
+A program and a unit of its own, so that a clock without it has no AES70
+code running and a fault in it cannot reach the clock. It runs the device
+core of Anyway Control (the crates on crates.io). In use it took 5.7 MB of
+memory (release build, x86-64); the unit caps it at 64 MB.
 
-- **Discovery:** the device core's DNS-SD record, as the engines announce,
-  so the page finds it.
-- **Object:** the device core's AnywayDevice clock surface, as Anyway Route
-  documents it (docs/aes70.md, AnywayDevice, "A clock state", "A device
-  clock"):
-  - `GetClock()`, and the `Clock` property's change events;
-  - `SetClockSettings(domain, priority1, priority2, neverLead)`.
-- **No new AES70 class or method.** The page needs nothing new.
+| Part | What it does | Runs as |
+|---|---|---|
+| `anyway-clock-aes70.service` | reads ptp4l's read-only socket once a second; serves AES70 on TCP 65000 (OCP.1) and 65001 (WebSocket); announces both by DNS-SD | `anyway-clock-aes70`, no capability |
+| `anyway-clock-role.socket` | the one thing that program may ask for: a role to keep | root's, open to the group `anyway-clock-aes70` |
+| `anyway-clock-role@.service` | `anyway-clock pin --request`: writes the role to `/var/lib/anyway-clock/role`, answers, ends | `anyway-clock`, no network, no way to ptp4l |
+| `anyway-clock.service` (`serve`, as before) | applies the role kept | `anyway-clock` |
 
-## GetClock from what anyway-clock already reads
+The program is not in the group `anyway-clock`, which ptp4l's read-write
+socket is open to. So it can announce nothing, and change nothing but the
+role.
+
+## What it reports
+
+The surface is the one the engines have (AnywayDevice, `GetClock` and the
+`Clock` property; Anyway Route's docs/aes70.md). No class or method is new.
 
 | Field | From |
 |---|---|
 | Domain | DEFAULT_DATA_SET domainNumber |
-| Role | 1 leading when PARENT_DATA_SET grandmasterIdentity is its own; 2 following when the port is TIME_RECEIVER; 3 alone otherwise while ptp4l answers; 0 when it does not |
-| Locked | `pin::lock` (GNSS, or following within the limit, or leading) |
-| Leader identity, priority1, class, accuracy, variance | PARENT_DATA_SET, identity written as eight bytes joined by `-` |
-| Own identity and dataset | DEFAULT_DATA_SET |
-| Offset | the TIME_STATUS_NP offset, while following |
-| Jitter | unknown (bit clear) |
-| Steadiness | the computed offsetScaledLogVariance, when the oscillator is stated |
-| Timestamping | 2, hardware |
-| Settings: Priority1, Priority2, NeverLead | the kept role's priority1, priority2, false |
+| Role | 1 leading, when it is its own grandmaster and its port serves; 2 following; 3 alone, otherwise; 0 when ptp4l does not answer |
+| Locked | following within the limit, or leading; not while the port is UNCALIBRATED |
+| Leader identity, priority1, class, accuracy, variance | PARENT_DATA_SET |
+| Own identity and dataset | DEFAULT_DATA_SET: what is announced, never better |
+| Offset | TIME_STATUS_NP, while following |
+| Jitter, steadiness | unknown: neither is measured |
+| Timestamping | hardware, the only kind `anyway-clock config` writes |
+| Settings | the role kept: priority1 1, 2, or 250 for automatic, as the engines say it. The own dataset has the value in force (128 or 250) |
 
-## SetClockSettings to a role
+GNSS shows as class 6 with its accuracy, and in the clock's history as
+"locked to a primary reference (GNSS)". AES70 has no field here for the
+source's name.
 
-| priority1 asked | Role kept |
+## Setting the role
+
+`SetClockSettings(domain, priority1, priority2, neverLead)`:
+
+| priority1 | Role kept |
 |---|---|
 | 1 | primary |
 | 2 | backup |
-| 250 | auto (the appliance then announces its own automatic value, 128) |
-| anything else | ParameterOutOfRange |
+| 250 | automatic |
 
-domain must be the appliance's, neverLead false; priority2 is taken as
-asked. The role goes to the role file and `serve` applies it by the same
-retake-once-locked rule. The engines' event log kind 7, "clock role set",
-is worth matching.
+Anything else is refused with ParameterOutOfRange: another priority1,
+another domain, `neverLead`, and a priority2 other than the one in
+`clock.toml` (there is no way to change that on a running clock).
 
-## Open questions, for the owner
+The role is on the disk before the answer goes out, so it stands over a
+restart. It is the same file `anyway-clock pin` writes, applied by the same
+rule (docs/proving.md): a higher rank only once the clock is locked, a lower
+one at once. ptp4l is never restarted or stepped for it. What a change of
+grandmaster does to the devices that follow is the same as with
+`anyway-clock pin`.
 
-1. **Automatic shows as 128, not 250.** Engines report 250 when
-   automatic; the appliance's automatic is 128. Does the page read "not 1
-   or 2" as automatic? If it reads only 250, the face reports 250 in the
-   settings and 128 in the own dataset, as engines already do while a
-   role is pending.
-2. **Trust.** Like the engines, the face has no login: anyone on the
-   network could pin the grandmaster. Same rule as the engines (a trusted
-   network), or a switch to make the face read-only?
-3. **One program or two.** `serve` with the face inside keeps one process;
-   a separate program keeps the AES70 dependency out of a metrics-only
-   install.
+## Who can reach it
+
+As with the engines there is no login: any machine of the clock's own
+subnets can set the role. `read_only = true` refuses every other
+machine; a program on the clock itself can still set it. Each change
+is in the journal and in the device's history with the address it came from,
+and more than 5 in 5 seconds are refused.
+
+- **The program** takes connections from the subnets this machine has an
+  address in, over IPv4, and from no others. A web page may open the
+  WebSocket only from a local address.
+- **The firewall** (provision/files/nftables.conf) opens TCP 65000 and 65001
+  to private and link-local IPv4 addresses, only while `enabled = true`. On
+  a LAN with public addresses add a rule by hand.
+
+## What Anyway Route needs
+
+A Route newer than 0.1.0-beta.9. Pages up to that version find the clock, list
+it and show its role, but offer no role selector for it: there, set the role
+with `anyway-clock pin`, or pin an engine from the page, which sets the clock
+that was primary back to automatic.
+
+## Not there yet
+
+- Name and location cannot be changed over AES70: `name` is in `clock.toml`.
+- IPv6, and AES70 over TLS.
+
+## Tests
+
+`cargo test -p anyway-clock-aes70` (against a stand-in for `pmc`),
+scripts/test-units.sh part P (the real units and ptp4l in a container),
+scripts/test-firewall.sh, and scripts/test-aes70-route.sh: the real
+`anyway-route` and its page's own code against the real ptp4l, in network
+namespaces.

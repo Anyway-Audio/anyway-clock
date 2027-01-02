@@ -135,9 +135,18 @@ impl ClientSocket {
                 match std::fs::DirBuilder::new().mode(0o750).create(&dir) {
                     Ok(()) => {
                         // The mode asked for, whatever the umask took off.
+                        // Left alone when it is right: a base with the
+                        // set-group-ID bit (anyway-clock-aes70's) hands its
+                        // group and the bit on, and a chmod by a user
+                        // outside that group would clear it (chmod(2)).
                         use std::os::unix::fs::PermissionsExt;
-                        let _ =
-                            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750));
+                        let mode = std::fs::metadata(&dir).map(|m| m.permissions().mode());
+                        if !mode.is_ok_and(|m| m & 0o777 == 0o750) {
+                            let _ = std::fs::set_permissions(
+                                &dir,
+                                std::fs::Permissions::from_mode(0o750),
+                            );
+                        }
                         let path = dir.join("s");
                         return Ok(ClientSocket { dir, path });
                     }

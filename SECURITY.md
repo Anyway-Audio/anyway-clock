@@ -31,7 +31,7 @@ projects: report their bugs to them.
 
 ## Supported versions
 
-Anyway Clock is beta (`0.1.0-beta.1`) and its crates are not published.
+Anyway Clock is beta (`0.1.0-beta.2`), its two crates on crates.io too.
 Fixes go to `main` and the next release; there are no backports.
 
 ## What to expect

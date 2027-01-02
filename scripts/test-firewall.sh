@@ -160,6 +160,38 @@ dropped="$(nft list counter inet anyway_clock ptp_management_dropped | awk '/pac
 want=$((4 + 102 - mgmt))
 same "the drop counter counts every dropped management message" "$dropped" "$want"
 
+# The AES70 ports: shut in the rules above, and opened by clock.toml's
+# [aes70] to private and link-local sources only. Documentation addresses
+# are neither, so the network's side takes two link-local ones.
+ip addr add 169.254.7.1/16 dev clk0
+nsenter -t "$peer" -n ip addr add 169.254.7.2/16 dev net0
+python3 -I - "$work/aes70.ready" <<'PY' &
+import socket, sys, time
+socks = [socket.create_server(("0.0.0.0", p)) for p in (65000, 65001, 65002)]
+open(sys.argv[1], "w").close()
+time.sleep(20)
+PY
+aes=$!
+for _ in $(seq 50); do [ -e "$work/aes70.ready" ] && break; sleep 0.1; done
+# reach SOURCE DESTINATION PORT: whether a connection is made within 0.5 s.
+reach() {
+    nsenter -t "$peer" -n python3 -I -c '
+import socket, sys
+try:
+    socket.create_connection((sys.argv[2], int(sys.argv[3])), 0.5, (sys.argv[1], 0)).close()
+    print("yes")
+except OSError:
+    print("no")' "$@"
+}
+same "AES70 off: 65000 and 65001 are shut" "$(reach 169.254.7.2 169.254.7.1 65000) $(reach 169.254.7.2 169.254.7.1 65001)" "no no"
+nft_with_aes70 "$work/nft.conf" "$work/aes70.conf"
+nft -f "$work/aes70.conf"
+ok "the rules with AES70 load"
+same "AES70 on: 65000 and 65001 are open to the link" "$(reach 169.254.7.2 169.254.7.1 65000) $(reach 169.254.7.2 169.254.7.1 65001)" "yes yes"
+same "AES70 on: nothing else is" "$(reach 169.254.7.2 169.254.7.1 65002)" no
+same "AES70 on: and not to other addresses" "$(reach 192.0.2.2 192.0.2.1 65000)" no
+kill "$aes" 2>/dev/null || true
+
 # Overlapping managers (a prefix and an address in it) still load.
 nft_with_managers "$top/provision/files/nftables.conf" "192.0.2.0/24 192.0.2.2" "$work/overlap.conf"
 nft -c -f "$work/overlap.conf"
