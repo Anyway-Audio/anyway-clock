@@ -12,7 +12,7 @@ On the Pi. Releases are listed at
 <https://github.com/Anyway-Audio/anyway-clock/releases>.
 
 ```sh
-VERSION=0.1.0-beta.1
+VERSION=0.1.0-beta.2
 NAME=anyway-clock-$VERSION-aarch64-unknown-linux-gnu     # x86_64-... on a PC
 URL=https://github.com/Anyway-Audio/anyway-clock/releases/download/v$VERSION
 curl -fLO $URL/$NAME.tar.gz

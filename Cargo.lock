@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "anyway-clock-aes70"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "anyway-clock-core",
  "anyway-control-client",
@@ -17,7 +17,7 @@ dependencies = [
 
 [[package]]
 name = "anyway-clock-cli"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "anyway-clock-core",
  "if-addrs",
@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "anyway-clock-core"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "anyway-ntp",
  "anyway-stream-proto",
@@ -148,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "anyway-ntp"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "getrandom",
  "md-5",
@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "anyway-ntpd"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "anyway-clock-discipline",
  "anyway-ntp",

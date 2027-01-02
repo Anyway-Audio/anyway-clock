@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.1.0-beta.2
+
+The clock on Anyway Route's routing page, off by default, and the two
+libraries on crates.io. Not tried yet: the AES70 face on a Raspberry Pi; it
+ran with the real programs in network namespaces.
+
 - New, off by default: the clock on Anyway Route's routing page, over AES70
   ([docs/aes70-face.md](docs/aes70-face.md)). With `enabled = true` in
   `[aes70]` of `clock.toml`, and provisioning run again, the clock lists
