@@ -14,17 +14,11 @@ load_site_env
 profile="$(site_profile)"
 
 iface="$(resolve_iface)" || die "PTP interface not found; finish the earlier steps and reboot first"
-bin="$(anyway_clock_bin)" ||
-    die "no anyway-clock program: use a release (docs/installing.md), or build it (cargo build --release --locked, or for aarch64 elsewhere) and set ANYWAY_CLOCK_BIN in site.env"
-if [ "$(readlink -f "$bin")" != /usr/local/bin/anyway-clock ]; then
-    install_if_changed 0755 "$bin" /usr/local/bin/anyway-clock && log "installed $bin as /usr/local/bin/anyway-clock"
-fi
-log "$(/usr/local/bin/anyway-clock version)"
-
 # Fingerprint of everything a service reads, before and after, so a re-run
 # that changes nothing restarts nothing (a restart drops the grandmaster
 # and starts it again at class 248). Without [aes70]: no service of this
-# step reads it, and turning the face on must not stop the clock.
+# step reads it, and turning the face on must not stop the clock. Taken before
+# the program is replaced: a new program is a change too.
 fingerprint() {
     fingerprint_of /usr/local/bin/anyway-clock /usr/local/sbin/anyway-clock-failsafe \
         <(clock_without_aes70 "$ETC_DIR/clock.toml") "$ETC_DIR"/ptp4l.conf \
@@ -33,6 +27,13 @@ fingerprint() {
         /etc/systemd/system/anyway-clock.service.d/*.conf
 }
 before="$(fingerprint)"
+
+bin="$(anyway_clock_bin)" ||
+    die "no anyway-clock program: use a release (docs/installing.md), or build it (cargo build --release --locked, or for aarch64 elsewhere) and set ANYWAY_CLOCK_BIN in site.env"
+if [ "$(readlink -f "$bin")" != /usr/local/bin/anyway-clock ]; then
+    install_if_changed 0755 "$bin" /usr/local/bin/anyway-clock && log "installed $bin as /usr/local/bin/anyway-clock"
+fi
+log "$(/usr/local/bin/anyway-clock version)"
 
 install -d -m 0755 "$ETC_DIR"
 tmp="$(mktemp)"

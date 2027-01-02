@@ -263,6 +263,24 @@ fn a_controller_reads_the_clock_and_has_its_role_kept() {
     });
 }
 
+/// "Done" only for a role that is kept: one changed at the machine since the
+/// last look is not taken for the one asked for.
+#[test]
+fn a_role_changed_at_the_machine_a_moment_ago_is_set_again() {
+    let face = Face::start("aes70-since", "[aes70]\nenabled = true\n");
+    face.keep_roles();
+    on_one_thread(async {
+        let c = connect_tcp(face.tcp.as_str(), Default::default())
+            .await
+            .unwrap();
+        let domain = clock(&c).await.clock.domain;
+        set(&c, domain, 2, 128, false).await.unwrap();
+        std::fs::write(face.dir.join("role"), "primary\n").unwrap();
+        set(&c, domain, 2, 128, false).await.unwrap();
+        assert_eq!(face.role(), "backup\n");
+    });
+}
+
 #[test]
 fn a_controller_that_hurries_is_told_not_yet() {
     let face = Face::start("aes70-burst", "[aes70]\nenabled = true\n");

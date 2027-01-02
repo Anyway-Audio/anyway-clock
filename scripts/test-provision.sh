@@ -167,6 +167,13 @@ enable_uart=1' || true
 
     # The first installation: none of the files is there, and the script
     # runs under pipefail (cat's failure ended 06 on the first run).
+    # An upgrade must restart the services: the program is fingerprinted
+    # before the new one takes its place.
+    first="$(grep -nE '^before=|^ +install_if_changed 0755 "\$bin"' "$REPO_ROOT/provision/06-ptp-services.sh" | head -1)"
+    case "$first" in
+        *before=*) ok "the services' fingerprint is taken before the program is replaced" ;;
+        *) bad "the services' fingerprint is taken before the program is replaced" ;;
+    esac
     fp_none="$( (set -o pipefail; fingerprint_of "$work/none-1" "$work/none-d"/*.service) 2>&1 )" && rc=0 || rc=$?
     same "fingerprint of files that are not there: succeeds" "$rc" 0
     same "fingerprint of files that are not there: the empty one" "$fp_none" "$(printf '' | sha256sum)"

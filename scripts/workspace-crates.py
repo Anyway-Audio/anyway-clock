@@ -168,7 +168,9 @@ def main():
         if command == "new-names" and index_versions(name) is not None:
             continue
         lines.append(line)
-    print("\n".join(lines))
+    # Nothing to say is no line at all, not an empty one.
+    for line in lines:
+        print(line)
 
 
 if __name__ == "__main__":

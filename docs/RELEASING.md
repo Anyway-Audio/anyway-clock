@@ -21,7 +21,8 @@ order, `scripts/workspace-crates.py order` reads from the manifests.
 5. Check one file as [verifying-downloads.md](verifying-downloads.md) says.
 6. The crates: `gh workflow run publish.yml -f tag=v<version> -f dry_run=false`.
    The owner approves the `release` environment once. A run that failed part
-   of the way is started again with the same tag and does what is left.
+   of the way is started again with the same tag and does what is left. When
+   every crate left is a new name, this step is not needed: go to the next part.
 
 A release is never changed after it is out: what is wrong goes into the next.
 
@@ -52,5 +53,5 @@ On crates.io, for each crate: Settings, Trusted Publishing, Add, GitHub:
 On GitHub: the environment `release`, with the owner as required reviewer and
 `main` as its only branch (the run is started on `main`, and given the tag).
 
-Before the first release: a ruleset for the tags `v*` that lets only
-the owner create, move or delete them, as in the other Anyway repositories.
+Two rulesets for the tags `v*`: one that stops them being moved or deleted
+(active), and one that lets only the owner create them.

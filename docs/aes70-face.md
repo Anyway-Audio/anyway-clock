@@ -84,7 +84,8 @@ grandmaster does to the devices that follow is the same as with
 ## Who can reach it
 
 As with the engines there is no login: any machine of the clock's own
-subnets can set the role. `read_only = true` refuses all of it. Each change
+subnets can set the role. `read_only = true` refuses every other
+machine; a program on the clock itself can still set it. Each change
 is in the journal and in the device's history with the address it came from,
 and more than 5 in 5 seconds are refused.
 

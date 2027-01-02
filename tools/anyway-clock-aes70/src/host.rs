@@ -100,6 +100,17 @@ impl Clock {
             self.notices.push(Notice::Clock);
         }
         self.entry = entry;
+        self.look_at_role(first);
+        let line = clock::line(&self.entry);
+        if line != self.said {
+            self.note(line.clone(), Source::device());
+            self.said = line;
+        }
+        !self.notices.is_empty()
+    }
+
+    /// The role kept, read again. `first`: nothing was known to differ from.
+    fn look_at_role(&mut self, first: bool) {
         let role = match pin::read_role(&self.paths.role) {
             Ok(r) => {
                 self.role_error = None;
@@ -114,19 +125,12 @@ impl Clock {
             }
         };
         if role != self.role {
-            // Before the first look nothing was known to differ from.
             if !first {
                 self.note_role(role, Source::device());
             }
             self.role = role;
             self.notices.push(Notice::Clock);
         }
-        let line = clock::line(&self.entry);
-        if line != self.said {
-            self.note(line.clone(), Source::device());
-            self.said = line;
-        }
-        !self.notices.is_empty()
     }
 
     fn note(&mut self, line: String, source: Source) {
@@ -163,6 +167,9 @@ impl Clock {
     }
 
     fn set_clock(&mut self, src: &ChangeSource, want: ClockSettings) -> Result<Applied, Refused> {
+        // What is kept now, not at the last look: the machine itself may have
+        // changed it since, and "done" is said only for a role that is kept.
+        self.look_at_role(self.said.is_empty());
         // The role is all there is to set: the rest must be as it is.
         let kept = self.kept();
         let role = clock::role_of(want.priority1).ok_or(Refused::OutOfRange)?;

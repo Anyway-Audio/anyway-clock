@@ -119,8 +119,8 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       # A full `cargo publish --dry-run` of a crate needs its workspace
       # dependencies on crates.io at the new version already, so only the
-      # first crate in the order could pass one; this lists and builds
-      # each package's files instead.
+      # first crate in the order could pass one; this lists
+      # each package's files instead (CI builds them, on every change).
       - name: Package each crate
         run: |
           while read -r name _version manifest _rest; do
@@ -153,8 +153,23 @@ jobs:
         env:
           TAG: ${{ inputs.tag }}
         run: scripts/check-release-tag.sh "$TAG"
+      # crates.io gives a token only when a crate of this repository has a
+      # trusted publisher. With nothing but new names left there is none to
+      # ask for, and the run goes on to the owner's command.
+      - name: Whether this run has a crate to publish
+        id: plan
+        run: |
+          set -euo pipefail
+          python3 -I scripts/workspace-crates.py unpublished | cut -d' ' -f1 | sort > "$RUNNER_TEMP/unpublished"
+          python3 -I scripts/workspace-crates.py new-names | cut -d' ' -f1 | sort > "$RUNNER_TEMP/new"
+          if [ -n "$(comm -23 "$RUNNER_TEMP/unpublished" "$RUNNER_TEMP/new")" ]; then
+            echo "any=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "any=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Authenticate with crates.io (trusted publishing)
         id: auth
+        if: ${{ steps.plan.outputs.any == 'true' }}
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
       - name: Publish, in dependency order
         env:
@@ -163,7 +178,7 @@ jobs:
         run: |
           set -euo pipefail
           list=$(python3 -I scripts/workspace-crates.py unpublished)
-          new=$(python3 -I scripts/workspace-crates.py new-names | cut -d' ' -f1)
+          new=$(cat "$RUNNER_TEMP/new")
           published=()
           left=()
           while read -r name version manifest _rest; do
@@ -179,7 +194,10 @@ jobs:
             cargo publish --locked --manifest-path "$manifest" </dev/null
             published+=("$name@$version")
           done <<<"$list"
-          printf '%s\n' "${published[@]}" > "$RUNNER_TEMP/published"
+          : > "$RUNNER_TEMP/published"
+          if [ "${#published[@]}" -gt 0 ]; then
+            printf '%s\n' "${published[@]}" > "$RUNNER_TEMP/published"
+          fi
           if [ "${#left[@]}" -gt 0 ]; then
             command="cargo publish --locked$(printf ' -p %s' "${left[@]}")"
             echo "::warning title=New crate names::not published by this run: ${left[*]}. The owner runs, at this tag: $command"
