@@ -68,6 +68,7 @@ What runs afterwards:
 | Unit | What |
 |---|---|
 | `anyway-ts2phc` | timehat: steers the i226's clock to the GNSS pulse |
+| `anyway-clock-pulse-guard.timer` | timehat: starts `anyway-ts2phc` again when it runs and hears no pulse |
 | `anyway-ptp4l` | serves PTP from the card's clock (`free_running 1` on timehat) |
 | `chrony` | the system clock: the card's clock (`refclock PHC`, TAI to UTC) on timehat, NTP on plain-pi |
 | `anyway-clock` | `serve --apply-quality`: the honest quality, the pinned role, metrics if asked |

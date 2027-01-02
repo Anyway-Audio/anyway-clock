@@ -8,8 +8,15 @@
 # asks the port which clock is its own (NET_ADMIN), and reads the
 # receiver's serial port. It opens no network port. The devices are not
 # limited here: the serial port's name is the site's (gnss.tty).
+#
+# After the network: ts2phc asks the card for the pulse once, at its start,
+# and igc forgets that when the card is reset, as bringing the port up does.
+# Started before, it waited for ever (2027-01-01, a real TimeHAT). For a
+# reset at a later time: anyway-clock-pulse-guard.timer.
 [Unit]
 Description=GNSS to network card clock (ts2phc, configured by anyway-clock)
+Wants=network-online.target anyway-clock-pulse-guard.timer
+After=network-online.target
 Before=anyway-ptp4l.service
 StartLimitIntervalSec=0
 

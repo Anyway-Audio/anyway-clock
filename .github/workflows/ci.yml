@@ -257,6 +257,8 @@ jobs:
         run: scripts/test-failsafe.sh
       - name: Fail-safe guard under dash
         run: ANYWAY_TEST_SH=dash scripts/test-failsafe.sh
+      - name: Pulse guard, under sh and dash
+        run: scripts/test-pulse-guard.sh && ANYWAY_TEST_SH=dash scripts/test-pulse-guard.sh
       # The firewall's PTP management rules, loaded in a private network
       # namespace and sent PTP-shaped packets over a veth pair. sudo only
       # because the runner's AppArmor refuses unprivileged user namespaces;

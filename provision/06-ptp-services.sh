@@ -89,6 +89,10 @@ fi
 # shell script on purpose: it works with a bad anyway-clock or clock.toml.
 install_if_changed 0755 "$REPO_ROOT/contrib/failsafe/anyway-clock-failsafe" /usr/local/sbin/anyway-clock-failsafe &&
     log "fail-safe installed: /usr/local/sbin/anyway-clock-failsafe"
+if [ "$profile" = timehat ]; then
+    install_if_changed 0755 "$REPO_ROOT/contrib/pulse-guard/anyway-clock-pulse-guard" /usr/local/sbin/anyway-clock-pulse-guard &&
+        log "pulse guard installed: /usr/local/sbin/anyway-clock-pulse-guard"
+fi
 
 units=(anyway-ptp4l anyway-clock)
 [ "$profile" = timehat ] && units=(anyway-ts2phc "${units[@]}")
@@ -103,6 +107,17 @@ guard_changed=0
 for u in "${guard_units[@]}"; do
     install_if_changed 0644 "$UNITS/$u" "/etc/systemd/system/$u" && guard_changed=1
 done
+
+# timehat: ts2phc is started again when it runs and hears no pulse.
+pulse_changed=0
+if [ "$profile" = timehat ]; then
+    for u in anyway-clock-pulse-guard.service anyway-clock-pulse-guard.timer; do
+        install_if_changed 0644 "$UNITS/$u" "/etc/systemd/system/$u" && pulse_changed=1
+    done
+elif [ -e /etc/systemd/system/anyway-clock-pulse-guard.timer ]; then
+    systemctl disable --now anyway-clock-pulse-guard.timer >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/anyway-clock-pulse-guard.timer /etc/systemd/system/anyway-clock-pulse-guard.service
+fi
 
 # SERVE_ARGS from site.env: a drop-in that adds them to `serve`.
 dropin=/etc/systemd/system/anyway-clock.service.d/10-site.conf
@@ -143,6 +158,14 @@ if [ "$guard_changed" -eq 1 ]; then
     log "fail-safe units (re)started"
 else
     systemctl start anyway-clock-failsafe.timer anyway-clock-ntp-gate.path
+fi
+if [ "$profile" = timehat ]; then
+    systemctl enable anyway-clock-pulse-guard.timer >/dev/null
+    if [ "$pulse_changed" -eq 1 ]; then
+        systemctl restart anyway-clock-pulse-guard.timer
+    else
+        systemctl start anyway-clock-pulse-guard.timer
+    fi
 fi
 
 if "$(dirname "$0")/04-nic-check.sh" >/dev/null 2>&1; then

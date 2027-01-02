@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- timehat: after a restart of the Pi the clock could stay without GNSS for
+  ever, with a good fix at the receiver. ts2phc started before the port was
+  up, and the card forgets the request for the pulse when the port comes up.
+  ts2phc now starts after the network, and a new timer,
+  `anyway-clock-pulse-guard`, starts it again when it runs and hears no
+  pulse for a minute (then 2, 4, 8 and 16). Run provisioning again to get
+  both. Until then: `sudo systemctl restart anyway-ts2phc`.
+
 ## 0.1.0-beta.1
 
 The first release: an archive for arm64 and one for x86-64 Linux, with the

@@ -68,8 +68,10 @@ anyway-clock config --config /etc/anyway-clock/clock.toml --out /etc/anyway-cloc
 install -D -m 0644 /src/contrib/sysusers.d/anyway-clock.conf /etc/sysusers.d/anyway-clock.conf
 systemd-sysusers /etc/sysusers.d/anyway-clock.conf
 install -m 0755 /src/contrib/failsafe/anyway-clock-failsafe /usr/local/sbin/anyway-clock-failsafe
+install -m 0755 /src/contrib/pulse-guard/anyway-clock-pulse-guard /usr/local/sbin/anyway-clock-pulse-guard
 for u in anyway-ptp4l.service anyway-ts2phc.service anyway-clock.service anyway-clock-failsafe.service \
-    anyway-clock-failsafe.timer anyway-clock-ntp-gate.service anyway-clock-ntp-gate.path; do
+    anyway-clock-failsafe.timer anyway-clock-ntp-gate.service anyway-clock-ntp-gate.path \
+    anyway-clock-pulse-guard.service anyway-clock-pulse-guard.timer; do
     install -m 0644 "/src/contrib/systemd/$u" "/etc/systemd/system/$u"
 done
 # The stand-ins.
@@ -78,8 +80,12 @@ dropin anyway-ptp4l.service '[Service]\nExecStart=\nExecStart=/usr/sbin/ptp4l -f
 dropin anyway-ts2phc.service '[Service]\nExecStart=\nExecStart=/usr/local/bin/fake-ts2phc\nSyslogIdentifier=ts2phc\n'
 cat > /usr/local/bin/fake-ts2phc <<'SH'
 #!/bin/sh
+# /run/fake-deaf: the card forgot the pulse of the ts2phc that runs; a new
+# start asks for it again (the file is this start's, or an earlier one's).
+deaf() { [ -e /run/fake-deaf ] && [ "$(stat -c %Y /run/fake-deaf)" -ge "$born" ]; }
+born="$(date +%s)"
 while :; do
-    [ -e /run/fake-pulse ] && echo "/dev/ptp1 offset          3 s2 freq   -8719"
+    [ -e /run/fake-pulse ] && ! deaf && echo "/dev/ptp1 offset          3 s2 freq   -8719"
     sleep 1
 done
 SH
@@ -158,6 +164,27 @@ same "E the pulse is back: not class 6 at once" "$(class)" 187
 same "E the pulse is back: the card is still noselect" "$(card)" "N----"
 back E
 expect "E chrony has the card again" 15 is_card "-----"
+
+# --- E2. the card forgets the pulse (a reset): ts2phc runs and hears
+# nothing, until the guard starts it again.
+same "E2 ts2phc waits for the network" "$(systemctl show -p After --value anyway-ts2phc | tr ' ' '\n' | grep -cx network-online.target)" 1
+same "E2 the guard's timer came with ts2phc" "$(systemctl is-active anyway-clock-pulse-guard.timer)" active
+ts2phc_start() { systemctl show -p InvocationID --value anyway-ts2phc; }
+first="$(ts2phc_start)"
+systemctl start anyway-clock-pulse-guard.service
+same "E2 a ts2phc that hears the pulse is left alone" "$(ts2phc_start)" "$first"
+touch /run/fake-deaf
+new_start() { [ "$(ts2phc_start)" != "$first" ]; }
+sleep 30
+same "E2 not started again after 30 s" "$(ts2phc_start)" "$first"
+expect "E2 started again" 75 new_start
+back E2
+second="$(ts2phc_start)"
+rm /run/fake-deaf
+systemctl start anyway-clock-pulse-guard.service
+same "E2 and then left alone" "$(ts2phc_start)" "$second"
+same "E2 it said so once" "$(journalctl -b -q --no-pager -o cat -u anyway-clock-pulse-guard | grep -c 'restarted')" 1
+expect "E2 chrony has the card again" 15 is_card "-----"
 
 # --- F. a ptp4l that does not answer, and `systemctl stop anyway-clock`:
 # the stop hook asks for the restart and does not wait for it (waiting
@@ -315,7 +342,7 @@ ntpd_expect() {
 }
 # The others go first: ptp4l runs with -S here and so counts as one that
 # steers the system clock.
-systemctl stop anyway-clock-failsafe.timer anyway-clock anyway-clock-failsafe anyway-ts2phc anyway-ptp4l chrony
+systemctl stop anyway-clock-pulse-guard.timer anyway-clock-failsafe.timer anyway-clock anyway-clock-failsafe anyway-ts2phc anyway-ptp4l chrony
 # A unit that is stopped is not a program that has ended: see
 # test-units.sh. One chronyd that steers would be found below, and rightly.
 same "O every chronyd was without control of the clock" \
