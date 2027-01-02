@@ -41,6 +41,11 @@ receiver's pulse error (`receiver_accuracy_ns`). Leave the
 oscillator figures out unless you have them from a data sheet or a
 measurement ([oscillators.md](oscillators.md)).
 
+plain-pi: begin from `examples/plain-pi.toml` instead. If
+`ethtool -T eth0` lists `all` under "Hardware Receive Filter Modes" (a Pi 5
+does, a CM4 does not), set `stamp_all = true` under `[linuxptp]`: followers
+that speak PTP 2.1 are not answered without it.
+
 ## 4. Configs
 
 ```sh
@@ -97,10 +102,7 @@ that (the rendered `ptp4l.conf` names another socket), sets that ptp4l
 back to class 248 and refuses to run until the configs are rendered
 again and these units are installed.
 
-plain-pi: skip `anyway-ts2phc` and `anyway-clock-pulse-guard.timer`. If
-`ethtool -T eth0` lists `all` under "Hardware Receive Filter Modes" (a Pi 5
-does, a CM4 does not), set `stamp_all = true` under `[linuxptp]`: followers
-that speak PTP 2.1 are not answered without it.
+plain-pi: skip `anyway-ts2phc` and `anyway-clock-pulse-guard.timer`.
 
 Do not leave out the guard: without it a stopped or broken `serve` leaves
 ptp4l announcing the last class it was given (see

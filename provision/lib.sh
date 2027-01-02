@@ -126,7 +126,7 @@ clock_with_key() {
         function emit() { print k " = " v "   # added by provisioning"; done = 1 }
         /^[[:space:]]*\[/ {
             if (inc && !has && !done) emit()
-            inc = ($0 ~ ("^[[:space:]]*\\[" t "\\][[:space:]]*(#.*)?$"))
+            inc = ($0 ~ ("^[[:space:]]*\\[[[:space:]]*" t "[[:space:]]*\\][[:space:]]*(#.*)?$"))
             seen = seen || inc
         }
         inc && $0 ~ ("^[[:space:]]*" k "[[:space:]]*=") { has = 1 }

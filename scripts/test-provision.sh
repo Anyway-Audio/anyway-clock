@@ -110,6 +110,9 @@ enable_uart=1' || true
     same "clock_with_key keeps a stated stamp_all" "$(cat "$work/c4.out")" "$(cat "$work/c4.toml")"
     clock_with_key "$work/c2.toml" linuxptp stamp_all true "$work/c5.out"
     same "clock_with_key adds [linuxptp]" "$(tail -2 "$work/c5.out")" "$(printf '[linuxptp]\nstamp_all = true   # added by provisioning')"
+    printf '[ linuxptp ]\npmc = "pmc"\n' > "$work/c6.toml"
+    clock_with_key "$work/c6.toml" linuxptp stamp_all true "$work/c6.out"
+    same "clock_with_key knows a table with spaces in its brackets" "$(grep -c linuxptp "$work/c6.out"),$(grep -c '^stamp_all' "$work/c6.out")" "1,1"
     modes() { printf 'Hardware Transmit Timestamp Modes:\n\toff\n\ton\nHardware Receive Filter Modes:\n\tnone\n'; printf '\t%s\n' "$@"; }
     modes ptpv2-event all | stamps_all && ok "stamps_all: a port that can" || bad "stamps_all: a port that can"
     modes 'all                   (HWTSTAMP_FILTER_ALL)' | stamps_all && ok "stamps_all: an older ethtool's words" || bad "stamps_all: an older ethtool's words"
