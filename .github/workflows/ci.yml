@@ -79,6 +79,12 @@ jobs:
         env:
           ANYWAY_NETNS: require
         run: cargo test --workspace --locked --no-fail-fast
+      # Each crate for crates.io is built from its package alone.
+      - name: The crates for crates.io
+        run: |
+          python3 -I scripts/workspace-crates.py self-test
+          python3 -I scripts/workspace-crates.py order
+          cargo package --locked -p anyway-ntp -p anyway-clock-core
 
   # The real units under a real systemd: a Debian 13 container with the
   # distribution's linuxptp and chrony, the hardware alone stood in for

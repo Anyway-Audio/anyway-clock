@@ -7,8 +7,10 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 readme = "README.md"
-# Not published yet: a first crates.io publish needs the owner's per-crate OK.
-publish = false
+
+# Its API may still change between betas; scripts/workspace-crates.py reads this.
+[package.metadata.anyway]
+stability = "settling"
 
 [dependencies]
 # From Anyway Base (https://github.com/Anyway-Audio/anyway-base), the
@@ -19,4 +21,4 @@ anyway-stream-proto = "0.1.0-beta.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
-anyway-ntp = { path = "../anyway-ntp" }
+anyway-ntp = { path = "../anyway-ntp", version = "0.1.0-beta.1" }

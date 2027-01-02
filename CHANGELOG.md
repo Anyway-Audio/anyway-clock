@@ -10,6 +10,8 @@
   shows it. A program of its own, `anyway-clock-aes70`, now in the archives.
   The role selector on the page needs a Route newer than 0.1.0-beta.9.
 - New: `anyway-clock pin --request`, for that program.
+- The two libraries, `anyway-ntp` and `anyway-clock-core`, go to crates.io
+  with this release. The programs stay in the archives.
 - Provisioning no longer restarts the clock for a `clock.toml` in which only
   comments, empty lines or `[aes70]` changed.
 
