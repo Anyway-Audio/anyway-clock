@@ -77,13 +77,15 @@ sudo install -D -m 644 contrib/sysusers.d/anyway-clock.conf /etc/sysusers.d/anyw
 sudo systemd-sysusers /etc/sysusers.d/anyway-clock.conf
 # The guard that lowers ptp4l's class when serve is not there to judge it.
 sudo install -m 755 contrib/failsafe/anyway-clock-failsafe /usr/local/sbin/
+# timehat: starts ts2phc again when it runs and hears no pulse.
+sudo install -m 755 contrib/pulse-guard/anyway-clock-pulse-guard /usr/local/sbin/
 sudo install -m 644 contrib/systemd/*.service contrib/systemd/*.timer /etc/systemd/system/
 sudo install -m 644 contrib/systemd/*.path /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable anyway-clock-failsafe.timer anyway-clock-ntp-gate.path anyway-ts2phc anyway-ptp4l anyway-clock
+sudo systemctl enable anyway-clock-failsafe.timer anyway-clock-ntp-gate.path anyway-clock-pulse-guard.timer anyway-ts2phc anyway-ptp4l anyway-clock
 # restart, not `enable --now`: a unit that is running keeps its old
 # definition until it is restarted.
-sudo systemctl restart anyway-clock-failsafe.timer anyway-clock-ntp-gate.path anyway-ts2phc anyway-ptp4l anyway-clock
+sudo systemctl restart anyway-clock-failsafe.timer anyway-clock-ntp-gate.path anyway-clock-pulse-guard.timer anyway-ts2phc anyway-ptp4l anyway-clock
 sudo systemctl restart chrony
 ```
 
@@ -95,7 +97,7 @@ that (the rendered `ptp4l.conf` names another socket), sets that ptp4l
 back to class 248 and refuses to run until the configs are rendered
 again and these units are installed.
 
-plain-pi: skip `anyway-ts2phc`.
+plain-pi: skip `anyway-ts2phc` and `anyway-clock-pulse-guard.timer`.
 
 Do not leave out the guard: without it a stopped or broken `serve` leaves
 ptp4l announcing the last class it was given (see

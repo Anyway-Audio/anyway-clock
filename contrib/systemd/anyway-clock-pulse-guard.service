@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+#
+# Restarts a ts2phc that runs and hears no pulse
+# (contrib/pulse-guard/anyway-clock-pulse-guard; timehat profile only).
+# Root: it reads another unit's journal and restarts it.
+[Unit]
+Description=Anyway Clock: ts2phc starts again when no pulse arrives
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/anyway-clock-pulse-guard
+TimeoutStartSec=20
+# What it says (only when it acts) is a warning; the start and finish
+# lines of a unit run every 30 s are not kept.
+SyslogLevel=warning
+LogLevelMax=notice
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+# How many starts were in vain.
+RuntimeDirectory=anyway-clock-pulse-guard
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes

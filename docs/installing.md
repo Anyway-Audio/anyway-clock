@@ -86,7 +86,8 @@ same; a key it does not know is refused by name.
 
 ```sh
 sudo systemctl disable --now anyway-clock anyway-clock-failsafe.timer \
-  anyway-clock-ntp-gate.path anyway-clock-record.timer anyway-ptp4l anyway-ts2phc
+  anyway-clock-ntp-gate.path anyway-clock-pulse-guard.timer \
+  anyway-clock-record.timer anyway-ptp4l anyway-ts2phc
 sudo systemctl disable --now anyway-clock-aes70 anyway-clock-role.socket  # only with [aes70]
 sudo rm -f /usr/local/bin/anyway-clock /usr/local/bin/anyway-clock-aes70
 ```

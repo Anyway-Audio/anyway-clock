@@ -104,6 +104,16 @@ the same library, and a later Rust servo can.
   default is 500 ms, for the patched igc, which stamps rising edges only.
   The stock igc stamps both, and ts2phc tells them apart by this figure
   alone (ts2phc(8)): it must then be the receiver's real pulse width.
+- **A pulse the card forgot is asked for again.** ts2phc asks the card for
+  the pulse once, when it starts; igc clears that when the card is reset,
+  which bringing the port up does, and tells nobody. Seen on 2027-01-01 on
+  a real TimeHAT after a restart of the Pi: ts2phc had started before the
+  port was up and waited for 15 minutes beside a receiver with a good fix; a
+  restart of ts2phc ended it. `anyway-ts2phc.service` therefore starts after
+  the network, and `anyway-clock-pulse-guard.timer` looks every 30 s: a
+  ts2phc that runs and has logged no sample for a minute is started again,
+  then after 2, 4, 8 and 16 minutes. It does not know whether the antenna is
+  the cause; without a pulse a new start takes nothing away.
 - **GNSS sanity** (`sanity.rs`, SMPTE ER 1009 5.3). Three signs that the
   GNSS time may be spoofed or jammed: the fix more than
   `gnss.position_limit_m` from the surveyed position (`[gnss.survey]`,

@@ -1,0 +1,59 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+#
+# Starts ts2phc again when it runs and hears no pulse.
+#
+# ts2phc asks the card for the pulse once, when it starts. The i226's
+# driver forgets that when the card is reset, which bringing the port up
+# does, and tells nobody: ts2phc then waits for ever while the receiver has
+# its fix. anyway-ts2phc.service starts after the network for that reason;
+# this is for a reset at any later time.
+#
+# Run as root by anyway-clock-pulse-guard.timer every 30 s. It cannot tell
+# a forgotten pulse from a lost antenna, and need not: without a pulse a
+# new start costs nothing. Each start in vain doubles the wait for the next,
+# from 1 minute to 16.
+#
+# All times are since boot: a step of the system clock changes nothing.
+set -u
+unit=anyway-ts2phc.service
+state="${RUNTIME_DIRECTORY:-/run/anyway-clock-pulse-guard}/tries"
+uptime_file="${ANYWAY_TEST_UPTIME:-/proc/uptime}"
+
+# Running, and since when (microseconds).
+shown="$(systemctl show -p ActiveState -p ActiveEnterTimestampMonotonic "$unit")" || exit 0
+printf '%s\n' "$shown" | grep -qx 'ActiveState=active' || exit 0
+since="$(printf '%s\n' "$shown" | sed -n 's/^ActiveEnterTimestampMonotonic=\([0-9][0-9]*\)$/\1/p')"
+[ -n "$since" ] || exit 0
+since=$((since / 1000000))
+read -r now _ < "$uptime_file" || exit 0
+now="${now%%.*}"
+
+# A journal that cannot be read is no reason to act.
+lines="$(journalctl -b -q --no-pager -o short-monotonic -n 200 -u "$unit")" || exit 0
+# The last sample's time; 0: none. ("holdover" is ts2phc coasting.)
+last="$(printf '%s\n' "$lines" | awk '
+    / offset +-?[0-9]+ s[0-9]/ && !/holdover/ {
+        t = $0; sub(/^\[ */, "", t); sub(/[.\]].*/, "", t); last = t
+    }
+    END { print last + 0 }')"
+
+if [ "$last" -ge "$since" ] && [ $((now - last)) -lt 60 ]; then
+    rm -f "$state"
+    exit 0
+fi
+
+tries=0
+[ -r "$state" ] && read -r tries < "$state"
+case "$tries" in [0-4]) ;; *) tries=0 ;; esac
+wait=$((60 << tries))
+# Silent since its start or its last sample, whichever is later.
+from="$since"
+[ "$last" -gt "$from" ] && from="$last"
+[ $((now - from)) -ge "$wait" ] || exit 0
+
+[ "$tries" -lt 4 ] && tries=$((tries + 1))
+echo "$tries" > "$state"
+echo "no pulse for $((now - from)) s: $unit restarted; next try after $((60 << tries)) s without one"
+systemctl --no-block try-restart "$unit"
