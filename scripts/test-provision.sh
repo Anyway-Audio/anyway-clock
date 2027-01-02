@@ -105,6 +105,16 @@ enable_uart=1' || true
     clock_with_phc "$work/c3.toml" /dev/ptp-eth1 "$work/c3.out"
     same "clock_with_phc keeps a stated phc" "$(cat "$work/c3.out")" "$(cat "$work/c3.toml")"
 
+    printf '[linuxptp]\nstamp_all = false\n' > "$work/c4.toml"
+    clock_with_key "$work/c4.toml" linuxptp stamp_all true "$work/c4.out"
+    same "clock_with_key keeps a stated stamp_all" "$(cat "$work/c4.out")" "$(cat "$work/c4.toml")"
+    clock_with_key "$work/c2.toml" linuxptp stamp_all true "$work/c5.out"
+    same "clock_with_key adds [linuxptp]" "$(tail -2 "$work/c5.out")" "$(printf '[linuxptp]\nstamp_all = true   # added by provisioning')"
+    modes() { printf 'Hardware Transmit Timestamp Modes:\n\toff\n\ton\nHardware Receive Filter Modes:\n\tnone\n'; printf '\t%s\n' "$@"; }
+    modes ptpv2-event all | stamps_all && ok "stamps_all: a port that can" || bad "stamps_all: a port that can"
+    modes 'all                   (HWTSTAMP_FILTER_ALL)' | stamps_all && ok "stamps_all: an older ethtool's words" || bad "stamps_all: an older ethtool's words"
+    modes ptpv2-event | stamps_all && bad "stamps_all: a port that cannot" || ok "stamps_all: a port that cannot"
+
     nf="$top/provision/files/nftables.conf"
     nft_with_managers "$nf" "192.0.2.20, 198.51.100.0/24 2001:db8::20" "$work/nft.conf"
     same "managers: IPv4 set" "$(grep -c 'elements = { 192.0.2.20, 198.51.100.0/24 }' "$work/nft.conf")" 1

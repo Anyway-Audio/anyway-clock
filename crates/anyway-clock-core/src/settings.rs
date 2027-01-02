@@ -243,6 +243,7 @@ struct LinuxptpFile {
     uds_ro: Option<String>,
     pmc: Option<String>,
     ts2phc_unit: Option<String>,
+    stamp_all: Option<bool>,
 }
 
 /// `gnss.pulse_width_ns` when the settings do not say: ts2phc's own
@@ -375,6 +376,13 @@ pub struct Linuxptp {
     pub pmc: String,
     /// The systemd unit ts2phc runs as.
     pub ts2phc_unit: String,
+    /// The port stamps every packet it receives (`hwts_filter full`), not
+    /// only those its own filter takes for PTP. A Pi 5's port left the
+    /// requests of PTP 2.1 followers unstamped, so they were not answered
+    /// (measured 2027-01-02). Only for a port that can (`ethtool -T` lists
+    /// the receive filter "all"): with another, a CM4's, ptp4l would not
+    /// start.
+    pub stamp_all: bool,
 }
 
 /// Every setting, defaults filled in.
@@ -741,6 +749,7 @@ impl Settings {
             uds_ro: None,
             pmc: None,
             ts2phc_unit: None,
+            stamp_all: None,
         });
         let linuxptp = Linuxptp {
             uds: l.uds.unwrap_or_else(|| "/run/anyway-ptp4l/ptp4l".into()),
@@ -749,6 +758,7 @@ impl Settings {
                 .unwrap_or_else(|| "/run/anyway-ptp4l/ptp4l-ro".into()),
             pmc: l.pmc.unwrap_or_else(|| "pmc".into()),
             ts2phc_unit: l.ts2phc_unit.unwrap_or_else(|| "anyway-ts2phc".into()),
+            stamp_all: l.stamp_all.unwrap_or(false),
         };
         check_name("linuxptp.uds", &linuxptp.uds)?;
         check_name("linuxptp.uds_ro", &linuxptp.uds_ro)?;

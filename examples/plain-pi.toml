@@ -9,6 +9,13 @@ timing = "media"
 [oscillator]
 kind = "xo"
 
+# Stamp every packet, not only those the port takes for PTP: without it a
+# Pi 5 does not answer PTP 2.1 followers. Provisioning sets it where
+# `ethtool -T` lists the receive filter "all"; a CM4 cannot, and ptp4l would
+# not start there.
+# [linuxptp]
+# stamp_all = true
+
 [chrony]
 servers = ["pool.ntp.org"]
 

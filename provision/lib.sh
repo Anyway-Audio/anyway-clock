@@ -119,23 +119,34 @@ phc_index() {
         }'
 }
 
-# Give clock.toml's [chrony] table `phc = "<path>"` unless it names one:
-# chrony before 4.7 takes only a device path for `refclock PHC`.
-clock_with_phc() {
-    local src="$1" path="$2" dst="$3"
-    awk -v p="$path" '
-        function emit() { print "phc = \"" p "\"   # added by provisioning"; done = 1 }
+# clock.toml ($1) with `KEY = VALUE` ($3, $4) in its table [$2], unless it
+# names the key there already, written to $5.
+clock_with_key() {
+    awk -v t="$2" -v k="$3" -v v="$4" '
+        function emit() { print k " = " v "   # added by provisioning"; done = 1 }
         /^[[:space:]]*\[/ {
             if (inc && !has && !done) emit()
-            inc = ($0 ~ /^[[:space:]]*\[chrony\][[:space:]]*(#.*)?$/)
+            inc = ($0 ~ ("^[[:space:]]*\\[" t "\\][[:space:]]*(#.*)?$"))
             seen = seen || inc
         }
-        inc && /^[[:space:]]*phc[[:space:]]*=/ { has = 1 }
+        inc && $0 ~ ("^[[:space:]]*" k "[[:space:]]*=") { has = 1 }
         { print }
         END {
             if (inc && !has && !done) emit()
-            else if (!seen) { print ""; print "[chrony]"; emit() }
-        }' "$src" > "$dst"
+            else if (!seen) { print ""; print "[" t "]"; emit() }
+        }' "$1" > "$5"
+}
+
+# Chrony before 4.7 takes only a device path for `refclock PHC`.
+clock_with_phc() { clock_with_key "$1" chrony phc "\"$2\"" "$3"; }
+
+# Whether `ethtool -T` (stdin) says the port can stamp every packet it
+# receives: the receive filter "all". A CM4's port cannot.
+stamps_all() {
+    awk '/Receive Filter Modes/ { f = 1; next }
+         /^[^[:space:]]/ { f = 0 }
+         f && $1 == "all" { found = 1 }
+         END { exit !found }'
 }
 
 # The firewall with its PTP manager sets filled: nftables.conf ($1) with
